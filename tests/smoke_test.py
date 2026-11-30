@@ -2546,6 +2546,12 @@ def test_chat_history_ui_wiring():
     js = (static / "app.js").read_text()
     for want in ("/chat/history", "loadChatHistory"):
         assert want in js, f"app.js missing {want}"
+    # Export chat: appbar button downloads the transcript as .md,
+    # reusing the same /chat/history endpoint (PWA only).
+    html = (static / "index.html").read_text()
+    assert 'id="exportChatBtn"' in html, "index.html missing export button"
+    for want in ("exportChat", "text/markdown"):
+        assert want in js, f"app.js missing {want}"
     dart_api = (ROOT / "mobile_app" / "lib" / "api.dart").read_text()
     assert "getChatHistory" in dart_api, "api.dart missing getChatHistory"
     assert "ChatHistoryMessage" in dart_api
