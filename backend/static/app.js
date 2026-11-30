@@ -62,6 +62,7 @@
   var chatsClose = document.getElementById("chatsClose");
   var chatsList = document.getElementById("chatsList");
   var newChatBtn2 = document.getElementById("newChatBtn2");
+  var exportChatBtn = document.getElementById("exportChatBtn");
 
   var toastEl = document.getElementById("toast");
   var toastTimer = null;
@@ -939,6 +940,56 @@
       });
   }
 
+  function exportFileStamp(d) {
+    function pad(n) { return (n < 10 ? "0" : "") + n; }
+    return d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) +
+      "-" + pad(d.getHours()) + pad(d.getMinutes());
+  }
+
+  function exportChat() {
+    if (!exportChatBtn || exportChatBtn.disabled) return;
+    exportChatBtn.disabled = true;
+    var url = "/chat/history" +
+      (currentConversationId ? "?conversation_id=" + currentConversationId : "");
+    apiFetch(url)
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        var messages = ((d && d.messages) || []).filter(function (m) {
+          return m.role === "user" || m.role === "agent";
+        });
+        if (!messages.length) {
+          showToast("Nothing to export yet — send a message first.", true);
+          return;
+        }
+        var title = "New chat";
+        conversations.forEach(function (c) {
+          if (c.id === (d.conversation_id || currentConversationId) && c.title) {
+            title = c.title;
+          }
+        });
+        var lines = ["# " + title, "",
+          "Exported from Linda on " + new Date().toLocaleString() + ".", ""];
+        messages.forEach(function (m) {
+          var who = m.role === "user" ? "You" : "Linda";
+          var when = m.created_at ? " — " + formatChatDate(m.created_at) : "";
+          lines.push("## " + who + when, "", String(m.text || ""), "");
+        });
+        var blob = new Blob([lines.join("\n")], { type: "text/markdown" });
+        var a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "linda-chat-" + exportFileStamp(new Date()) + ".md";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+        showToast("Chat exported as .md");
+      })
+      .catch(function () {
+        showToast("Couldn't export the chat — try again.", true);
+      })
+      .then(function () { exportChatBtn.disabled = false; });
+  }
+
   function formatChatDate(iso) {
     try {
       var d = new Date(iso);
@@ -1066,6 +1117,7 @@
   chatsClose.addEventListener("click", function () { closeModal(chatsModal); });
   newChatBtn.addEventListener("click", newConversation);
   newChatBtn2.addEventListener("click", newConversation);
+  if (exportChatBtn) exportChatBtn.addEventListener("click", exportChat);
 
   // Composer grows as you type (up to 120px). The grow logic lives in
   // one place so typing and sending can never disagree about height.
