@@ -12,6 +12,9 @@ Covers, without touching any real service:
   * task stop (running task stops cleanly at the next checkpoint)
   * brain error handling when Ollama is unreachable
   * brain retry: one retry on a transient 500, none on a permanent 404
+  * brain router: provider=gemini + key set picks Gemini even when
+    Ollama is down; provider=ollama picks Ollama; gemini without a
+    key fails cleanly (local stubs, no live API calls)
   * kaggle tool's no-credentials error (no real API call)
   * browser tool headless launch (skipped if Chromium is not installed)
   * settings endpoints: read, write + live apply, key masking, validation
@@ -794,6 +797,102 @@ def test_gemini_empty_reply_gives_up_cleanly():
         (brain.GEMINI_API_URL, settings.model_provider,
          settings.gemini_api_key, settings.gemini_model) = orig
         server.shutdown()
+
+
+def test_brain_router_picks_gemini():
+    """Brain router dispatch (backlog #7): with MODEL_PROVIDER=gemini and
+    a key set, chat() goes to Gemini even when Ollama is down; with
+    provider=ollama it goes to Ollama; with provider=gemini but no key
+    it fails cleanly without any HTTP call. All endpoints are local
+    stubs — no live API calls."""
+    import json as _json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from backend.app.config import settings
+
+    calls = {"gemini": 0, "ollama": 0}
+
+    class GeminiHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            calls["gemini"] += 1
+            length = int(self.headers.get("Content-Length", 0))
+            self.rfile.read(length)
+            body = _json.dumps({"candidates": [
+                {"content": {"parts": [{"text": "router-gemini-ok"}]}}
+            ]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    class OllamaHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            calls["ollama"] += 1
+            length = int(self.headers.get("Content-Length", 0))
+            self.rfile.read(length)
+            body = _json.dumps(
+                {"message": {"content": "router-ollama-ok"}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    gemini_server = ThreadingHTTPServer(("127.0.0.1", 0), GeminiHandler)
+    threading.Thread(target=gemini_server.serve_forever, daemon=True).start()
+    ollama_server = ThreadingHTTPServer(("127.0.0.1", 0), OllamaHandler)
+    threading.Thread(target=ollama_server.serve_forever, daemon=True).start()
+    orig = (brain.GEMINI_API_URL, settings.model_provider,
+            settings.gemini_api_key, settings.gemini_model,
+            settings.ollama_url, settings.ollama_model)
+    try:
+        # 1. Provider=gemini + key set, Ollama DOWN (closed port):
+        #    the router must pick Gemini and succeed anyway.
+        brain.GEMINI_API_URL = (
+            f"http://127.0.0.1:{gemini_server.server_address[1]}")
+        settings.model_provider = "gemini"
+        settings.gemini_api_key = "test-key"
+        settings.gemini_model = "gemini-test-model"
+        settings.ollama_url = "http://127.0.0.1:9"  # closed port = down
+        assert brain.describe().startswith("Gemini"), brain.describe()
+        out = brain.chat([{"role": "user", "content": "hi"}], timeout=10)
+        assert out == "router-gemini-ok", out
+        assert calls["gemini"] == 1 and calls["ollama"] == 0, calls
+
+        # 2. Provider=gemini but NO key: clean BrainError, no HTTP call.
+        settings.gemini_api_key = ""
+        try:
+            brain.chat([{"role": "user", "content": "hi"}], timeout=10)
+        except brain.BrainError as e:
+            assert "key not set" in str(e), str(e)
+            assert not e.transient, "missing-key error must not be transient"
+        else:
+            raise AssertionError(
+                "BrainError was NOT raised without a Gemini key")
+        assert calls["gemini"] == 1, calls  # unchanged: no request sent
+
+        # 3. Provider=ollama: the router picks Ollama, Gemini untouched.
+        settings.model_provider = "ollama"
+        settings.ollama_url = (
+            f"http://127.0.0.1:{ollama_server.server_address[1]}")
+        settings.ollama_model = "qwen2.5:3b"
+        assert brain.describe().startswith("Ollama"), brain.describe()
+        out = brain.chat([{"role": "user", "content": "hi"}], timeout=10)
+        assert out == "router-ollama-ok", out
+        assert calls["ollama"] == 1 and calls["gemini"] == 1, calls
+    finally:
+        (brain.GEMINI_API_URL, settings.model_provider,
+         settings.gemini_api_key, settings.gemini_model,
+         settings.ollama_url, settings.ollama_model) = orig
+        gemini_server.shutdown()
+        ollama_server.shutdown()
 
 
 def test_browser_live_view():
@@ -2659,6 +2758,7 @@ if __name__ == "__main__":
     check("gemini_reply_extraction", test_gemini_reply_extraction)
     check("gemini_empty_reply_retried", test_gemini_empty_reply_retried)
     check("gemini_empty_reply_gives_up", test_gemini_empty_reply_gives_up_cleanly)
+    check("brain_router_gemini", test_brain_router_picks_gemini)
     check("browser_live_view", test_browser_live_view)
     check("browser_tool_arg_aliases", test_browser_tool_arg_aliases)
     check("pwa_browser_live_wiring", test_pwa_browser_live_wiring)
