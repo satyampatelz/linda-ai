@@ -2,7 +2,7 @@
 
 > **What this guide does:** Run Linda's backend on Oracle's **free** cloud server (VM), so it **works 24×7 — even when your phone or laptop is off**. You just chat; the work keeps happening in the cloud.
 >
-> **Cost: ₹0.** Oracle's Always Free tier is free forever — creating an account only needs **debit/credit card verification** (no money is charged; it just checks that you are a real person).
+> **Cost: ₹0.** Oracle's Always Free tier is free forever — creating an account only needs **debit/credit card verification** (it just checks that you are a real person; a small temporary verification hold may appear on the card and is removed automatically — it is not a charge).
 >
 > **Time:** first time ~30–45 min (account + VM + deploy).
 
@@ -19,11 +19,11 @@
 
 ## Step 1 — Create an Oracle Cloud account
 
-1. Open in your browser: [cloud.oracle.com](https://cloud.oracle.com) → **Start for free** (or **Sign up**).
-2. Fill in email, password, name, country (India) → **Verify** (a code will arrive by email).
+1. Open in your browser: [oracle.com/cloud/free](https://www.oracle.com/cloud/free/) → **Start for free** (this takes you to the signup page, [signup.oraclecloud.com](https://signup.oraclecloud.com)).
+2. Fill in email, password, name, country (India) → **Verify my email** (a verification link will arrive by email; it is valid for 30 minutes).
 3. **Choose Home Region: Mumbai (ap-mumbai-1)** — it is closest to you, so it will be fastest.
    > ⚠️ **Home Region never changes** — once chosen, it is permanent. Don't forget to select Mumbai.
-4. Enter card details (for verification — **no money is charged**).
+4. Enter card details (for verification — a small temporary hold may appear and is removed automatically; it is **not a charge**).
 5. Account created — now **Sign in** at [cloud.oracle.com](https://cloud.oracle.com).
 
 ---
@@ -32,7 +32,7 @@
 
 1. Top-left **☰ menu → Compute → Instances** → **Create Instance**.
 2. Give it a name, like `linda-server`.
-3. **Image:** choose **Ubuntu 24.04** (Canonical Ubuntu 24.04, minimal or normal — either works).
+3. **Image:** choose **Canonical Ubuntu 24.04** — pick the **aarch64** (ARM) build, minimal or normal — either works.
 4. **Shape:** **Change Shape** → **Ampere** tab → **VM.Standard.A1.Flex** → set the sliders:
    - **OCPUs: 2**
    - **Memory: 12 GB**
@@ -48,8 +48,10 @@
 Ampere (ARM) free VMs often show **"Out of capacity"** — it means there is no free space in the region right now. Don't worry:
 
 - **Try again** — at night or early morning (odd hours) the chances of getting capacity are higher.
+- **Try another availability domain** (if the region shows more than one in the Placement section) — each one is a separate pool.
+- **Try a smaller A1** (1 OCPU / 6 GB) — it is still the same free shape, just smaller, and often easier to get. Linda runs fine on it.
 - **Don't change region** — Always Free resources are only available in your home region (Mumbai).
-- **Don't change shape** — AMD micro instances (1 GB RAM) are too small for Linda; wait for A1.
+- **Don't switch to AMD micro** — those instances (1 GB RAM) are too small for Linda; wait for A1.
 - Some people take 1–2 days — keep trying; demand is high because it is free.
 
 ---
@@ -71,11 +73,11 @@ Without this, your phone/server won't be able to connect from the internet.
 On the laptop, in a terminal (PowerShell/WSL), from the project folder:
 
 ```powershell
-# 1. Make Linda's zip (if you don't have one already)
-#    You already have linda-ai-v0.3.zip — use that one.
+# 1. Take Linda's latest zip (the one you downloaded, e.g. linda-ai-vX.Y.Z.zip).
 
-# 2. Send the zip to the VM (replace PUBLIC_IP with your IP)
-scp -i <your-private-key.pem> linda-ai-v0.3.zip ubuntu@<PUBLIC_IP>:~/
+# 2. Send the zip to the VM (replace PUBLIC_IP with your IP,
+#    and the zip name with your file's actual name)
+scp -i <your-private-key.pem> linda-ai-vX.Y.Z.zip ubuntu@<PUBLIC_IP>:~/
 ```
 
 Then log in to the VM:
@@ -88,7 +90,7 @@ Inside the VM:
 
 ```bash
 sudo apt-get update -qq && sudo apt-get install -y -qq unzip
-unzip -o linda-ai-v0.3.zip
+unzip -o linda-ai-vX.Y.Z.zip
 ls linda-ai   # the project folder should show up
 ```
 
@@ -105,7 +107,7 @@ cd ~/linda-ai
 bash deploy/deploy.sh
 ```
 
-**The first time**, this script will install Docker, create `deploy/.env`, generate a random **API_TOKEN** — then **stop** and ask you to fill in 2 things. Now edit `.env`:
+**The first time**, this script will install Docker, create `deploy/.env`, generate a random **API_TOKEN** — then **stop** and ask you to fill in 2 things. (If Docker was just installed, the script tells you to log out and log back in once, so the docker group takes effect — do that, then continue.) Now edit `.env`:
 
 ```bash
 nano deploy/.env
@@ -135,10 +137,10 @@ Open `https://<DOMAIN>/health` in your browser — if you see `{"status": "onlin
 
 ## Step 6 — Connect the phone app to the cloud
 
-1. Install the Flutter app (linda-v0.3.apk) on your phone.
+1. Install the Flutter app (the latest Linda APK) on your phone.
 2. Open **Settings** in the app:
    - **Server URL:** `https://<DOMAIN>` (e.g. `https://123.45.67.89.nip.io`)
-   - **API token:** shown at the end of the deploy (or check it on the VM with `grep API_TOKEN ~/linda-ai/deploy/.env`)
+   - **API token (cloud server only):** shown at the end of the deploy (or check it on the VM with `grep API_TOKEN ~/linda-ai/deploy/.env`)
 3. Save → open Chat → send `hi`. The agent will answer from the cloud. 🎉
 
 **The same agent also runs from your laptop:** open `https://<DOMAIN>` in your laptop's browser — the same PWA chat UI will open, showing the same tasks. Give a task on the laptop, see the result on the phone (and the other way round) — both talk to the same agent.
@@ -147,15 +149,19 @@ Open `https://<DOMAIN>/health` in your browser — if you see `{"status": "onlin
 
 ## Idle reclamation — keep the VM from being shut down
 
-Oracle's policy: if an Always Free instance stays below **20%** usage in CPU, network **and** memory — all three, at the 95th percentile — for **7 days**, Oracle can **reclaim** (delete) it.
+Oracle's policy: if an Always Free instance stays below **20%** usage in CPU (95th percentile), network **and** memory (memory counts on A1 shapes) — all of them — for **7 days**, Oracle can **reclaim** (delete) it.
 
 How to avoid it:
 - **deploy.sh sets up a keep-alive cron** — the server's `/health` is checked every 5 min, which keeps the VM "alive".
 - **Regular use is the best protection** — get the agent to do work every day, and the VM never stays idle.
-- **Honest note:** a keep-alive ping alone is no guarantee — if the VM sits completely unused for a week, it can still be reclaimed. If that happens, don't worry: create the VM again (Steps 2–5, ~15 min) and run `deploy.sh` again. It is a good idea to keep a backup of your data (`data/` + `workspace/`):
+- **Honest note:** a keep-alive ping alone is no guarantee — if the VM sits completely unused for a week, it can still be reclaimed. If that happens, don't worry: create the VM again (Steps 2–5, ~15 min) and run `deploy.sh` again. It is a good idea to keep a backup of your data. On the cloud VM, `data/` + `workspace/` live in **Docker volumes** (`linda_data`, `linda_workspace`), not in plain folders — back them up like this:
   ```bash
-  # Download a backup from the VM (on the laptop):
-  scp -i <key.pem> -r ubuntu@<PUBLIC_IP>:~/linda-ai/data ./linda-backup-data
+  # On the VM — pack both volumes into one file:
+  cd ~/linda-ai/deploy
+  docker compose exec linda tar czf /tmp/linda-backup.tar.gz -C /app data workspace
+  docker compose cp linda:/tmp/linda-backup.tar.gz ~/linda-backup.tar.gz
+  # Then, on the laptop — download it:
+  scp -i <key.pem> ubuntu@<PUBLIC_IP>:~/linda-backup.tar.gz ./
   ```
 
 ---
