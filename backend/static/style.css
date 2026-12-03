@@ -405,9 +405,23 @@ body::after {
   -webkit-user-drag: none;
 }
 .browser-live.controlled img { cursor: pointer; }
-.browser-live-controls { padding: 9px 11px 11px; }
+.browser-live-controls {
+  display: flex; gap: 7px; padding: 9px 11px 11px;
+}
+.browser-live-controls .btn {
+  padding: 9px 6px; border-radius: 11px; font-size: 12.5px;
+  white-space: nowrap;
+}
+.browser-live-controls .btn:disabled { opacity: 0.5; cursor: default; }
+.btn-open {
+  background: var(--glass-strong); color: var(--text);
+  border: 1px solid var(--glass-border); box-shadow: var(--shadow-card);
+}
+.btn-stop-task {
+  background: linear-gradient(135deg, #f87171 0%, #dc2626 100%); color: #fff;
+  box-shadow: 0 4px 12px rgba(220, 38, 38, 0.30);
+}
 .btn-control {
-  width: 100%; padding: 9px 14px; border-radius: 11px;
   background: var(--gradient-accent); color: #fff; font-weight: 600;
   box-shadow: 0 4px 14px rgba(124, 108, 240, 0.30);
 }

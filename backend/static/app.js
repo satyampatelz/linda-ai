@@ -12,6 +12,8 @@
   var browserLiveStatus = document.getElementById("browserLiveStatus");
   var browserLiveUrl = document.getElementById("browserLiveUrl");
   var browserControlBtn = document.getElementById("browserControlBtn");
+  var browserOpenBtn = document.getElementById("browserOpenBtn");
+  var browserStopBtn = document.getElementById("browserStopBtn");
   var browserTypeRow = document.getElementById("browserTypeRow");
   var browserTypeInput = document.getElementById("browserTypeInput");
   var browserTypeSend = document.getElementById("browserTypeSend");
@@ -653,6 +655,45 @@
       .catch(function () { showToast("Could not switch browser control.", true); });
   });
 
+  // "Open browser": the full-screen live view (same lightbox as
+  // tapping the image in watch mode).
+  browserOpenBtn.addEventListener("click", function () {
+    if (!liveShotObjectUrl) {
+      refreshBrowserFrame();
+      showToast("Loading the live view…");
+      return;
+    }
+    shotLightboxImg.src = liveShotObjectUrl;
+    shotLightbox.classList.remove("hidden");
+  });
+
+  // "Stop task": stops the running task from the panel (the panel
+  // doesn't know the task id — the server stops whatever is running).
+  // Enabled only while a task is running; the label swaps to "…"
+  // while the request is in flight, like the composer's stop button.
+  function syncBrowserStopBtn() {
+    browserStopBtn.disabled = !currentTaskId;
+  }
+  browserStopBtn.addEventListener("click", function () {
+    stopSpeaking(); // a running reply stops talking too
+    if (!currentTaskId) return;
+    browserStopBtn.disabled = true;
+    browserStopBtn.textContent = "…";
+    apiFetch("/browser/stop", { method: "POST" })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        browserStopBtn.textContent = "Stop task";
+        if (d && d.message) showToast(d.message, !d.ok);
+        // The task ends as "stopped" and finishTaskUI re-syncs state.
+      })
+      .catch(function () {
+        browserStopBtn.textContent = "Stop task";
+        syncBrowserStopBtn();
+        showToast("The stop request didn't reach the server — try again.", true);
+      });
+  });
+  syncBrowserStopBtn();
+
   // Watch mode: tap enlarges. Control mode: tap clicks in the page.
   browserLiveImg.addEventListener("click", function (e) {
     if (browserControlled) {
@@ -765,6 +806,8 @@
     stopBtn.classList.add("hidden");
     stopBtn.disabled = false;
     stopBtn.innerHTML = STOP_ICON;
+    browserStopBtn.textContent = "Stop task";
+    syncBrowserStopBtn();
     inputEl.focus();
     // If this task asked for messaging credentials, show the secure box.
     checkMessagingPending();
@@ -840,6 +883,8 @@
     stepsEl.innerHTML = "";
     sendBtn.disabled = true;
     stopBtn.classList.remove("hidden");
+    browserStopBtn.textContent = "Stop task";
+    syncBrowserStopBtn();
 
     apiFetch("/chat", {
       method: "POST",
@@ -856,11 +901,13 @@
         }
         if (res.d.conversation_id) currentConversationId = res.d.conversation_id;
         currentTaskId = res.d.task_id;
+        syncBrowserStopBtn();
         startPolling();
       })
       .catch(function (err) {
         stopPolling();
         currentTaskId = null;
+        syncBrowserStopBtn();
         if (agentBubble) {
           var errText = "Error: " + (err.message || "couldn't reach the server. Is it running?");
           agentBubble.innerHTML = "<p>" + escapeHtml(errText) + "</p>";
