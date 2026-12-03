@@ -251,6 +251,17 @@ class TaskStore:
             self._stop_requested.add(task_id)
             return True
 
+    def request_stop_all(self) -> list:
+        """Ask every running task to stop at its next checkpoint — the
+        browser panel's "Stop task" button doesn't know the task id,
+        and the UI only ever runs one task at a time anyway. Returns
+        the ids that were flagged (empty when nothing is running)."""
+        with self._lock:
+            ids = [tid for tid, t in self._tasks.items()
+                   if t["status"] in ("running", "waiting_approval")]
+            self._stop_requested.update(ids)
+            return ids
+
     def stop_requested(self, task_id: str) -> bool:
         with self._lock:
             return task_id in self._stop_requested

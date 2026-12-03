@@ -22,6 +22,7 @@ API:
   GET  /browser/state           browser panel state (open/url/title/control)
   POST /browser/control         {"action": "take"|"release"} panel Take control
   POST /browser/input           forward a panel click/type/key/scroll (control mode only)
+  POST /browser/stop            panel "Stop task" — stop the running task
   GET  /memory                  saved facts
   GET  /messaging/pending       outstanding secure-box credential requests
   POST /messaging/credentials   save a messaging token/ID from the secure box
@@ -453,6 +454,26 @@ def browser_input(req: BrowserInputRequest):
     except Exception:  # noqa: BLE001 — panel input is best-effort
         logger.warning("Browser panel input failed", exc_info=True)
     return browser_tool.live_state()
+
+
+@app.post("/browser/stop")
+def browser_stop():
+    """The browser panel's "Stop task" button: ask the running task
+    to stop at its next checkpoint (same mechanism as
+    POST /tasks/{id}/stop, but the panel doesn't know the task id —
+    the UI only ever runs one task at a time). Also wakes a loop
+    sitting on an approval, and the agent loop checks the flag while
+    waiting for the user to give back browser control, so a stop
+    lands even mid-wait."""
+    stopped = task_store.request_stop_all()
+    for task_id in stopped:
+        approvals.cancel_for_task(task_id)
+    if not stopped:
+        return {"ok": False, "stopped": 0,
+                "message": "No task is running — nothing to stop."}
+    return {"ok": True, "stopped": len(stopped),
+            "message": "Stopping the task — it will stop as "
+                       "soon as the current step finishes."}
 
 
 @app.get("/tasks")
