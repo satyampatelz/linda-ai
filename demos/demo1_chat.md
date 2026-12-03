@@ -4,8 +4,7 @@ Show your friends this first: Linda is not just a chatbot, it plans work.
 
 ## Setup
 1. Run `run.bat` (or `bash run.sh`), open `http://127.0.0.1:8000` in the browser.
-2. Ollama must be running (`ollama serve`) and the model downloaded (`ollama pull qwen2.5:3b`).
-   If the local model feels slow, turn on the Gemini free tier in Settings (⚙️) — the demo will run faster.
+2. A free Gemini API key must be set in Settings (⚙️) — Linda's brain is Gemini (free tier, needs internet). The Status panel shows if the key is valid.
 
 ## What to say
 Paste this in chat:
@@ -23,5 +22,5 @@ Then try this:
 - Every step's result shows live in the UI, nothing is hidden.
 
 ## If something gets stuck
-- "Couldn't connect to Ollama" → open the Ollama app or run `ollama serve`.
-- Answer is slow → Qwen 3B takes 10–20 seconds to load the first time, then gets faster.
+- "Gemini API key not set" → add a free key in Settings (⚙️) from aistudio.google.com.
+- Answer is slow → check your internet; the free tier can also rate-limit for a short while.
