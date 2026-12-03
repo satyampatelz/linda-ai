@@ -1,11 +1,8 @@
 """Model router — the agent's brain.
 
-Two providers, picked by MODEL_PROVIDER in .env:
-  * "ollama" (default) — local model on your own laptop, free, no API key.
-  * "gemini"           — Google Gemini free-tier API via plain HTTPS (httpx).
-
-Both expose the same chat() function, so the agent never cares which one
-is behind it. Add a new provider by adding one more _chat_* function.
+One provider: Google Gemini's free-tier API via plain HTTPS (httpx).
+The API key lives in .env (GEMINI_API_KEY) and is set from the Settings
+screen in the app. An internet connection is needed for the brain.
 """
 import logging
 import time
@@ -57,83 +54,12 @@ def chat(messages: list, temperature: float = 0.2, timeout: int = 180) -> str:
 
 
 def _chat_once(messages: list, temperature: float, timeout: int) -> str:
-    if settings.model_provider == "gemini":
-        return _chat_gemini(messages, temperature, timeout=90)
-    return _chat_ollama(messages, temperature, timeout)
+    return _chat_gemini(messages, temperature, timeout=90)
 
 
 def describe() -> str:
     """Human-readable description of the active brain, for the UI status line."""
-    if settings.model_provider == "gemini":
-        return f"Gemini ({settings.gemini_model})"
-    return f"Ollama ({settings.ollama_model})"
-
-
-# ---------------------------------------------------------------------------
-# Ollama (local)
-# ---------------------------------------------------------------------------
-def _chat_ollama(messages: list, temperature: float, timeout: int) -> str:
-    url = f"{settings.ollama_url}/api/chat"
-    try:
-        # trust_env=False: Ollama is on localhost — it must never go through
-        # a system HTTP proxy, and some proxy configs break httpx parsing.
-        with httpx.Client(timeout=timeout, trust_env=False) as client:
-            resp = client.post(
-                url,
-                json={
-                    "model": settings.ollama_model,
-                    "messages": messages,
-                    "stream": False,
-                    "options": {"temperature": temperature},
-                },
-            )
-    except httpx.ConnectError:
-        raise BrainError(
-            f"Couldn't connect to Ollama ({settings.ollama_url}). "
-            "Is Ollama running? Open the Ollama app or run 'ollama serve' in the terminal, "
-            f"then download the model with 'ollama pull {settings.ollama_model}'. "
-            "Or pick the Gemini brain in Settings (⚙️).",
-            transient=True,
-        )
-    except httpx.TimeoutException:
-        raise BrainError(
-            "Ollama took too long to reply (timeout). "
-            "If the model is loading for the first time, wait a bit and try again.",
-            transient=True,
-        )
-    except BrainError:
-        raise
-    except Exception as e:  # noqa: BLE001 — any transport/config error, cleanly
-        logger.exception("Ollama transport error")
-        raise BrainError(
-            "An error occurred while talking to Ollama. Is Ollama running? "
-            "Check by tapping Status in the header.",
-            transient=True,
-        )
-
-    if resp.status_code == 404:
-        raise BrainError(
-            f"Model '{settings.ollama_model}' not found in Ollama. "
-            f"Run this in the terminal: ollama pull {settings.ollama_model}"
-        )
-    if resp.status_code >= 500:
-        raise BrainError(
-            f"Ollama server error ({resp.status_code}). Restart Ollama and "
-            "try again.",
-            transient=True,
-        )
-    if resp.status_code != 200:
-        raise BrainError(
-            f"Ollama error {resp.status_code}. Restart Ollama and try again."
-        )
-
-    try:
-        return resp.json()["message"]["content"]
-    except (KeyError, ValueError):
-        logger.warning("Unparseable Ollama response: %s", resp.text[:500])
-        raise BrainError(
-            "Couldn't understand Ollama's reply. Restart Ollama and try again."
-        )
+    return f"Gemini ({settings.gemini_model})"
 
 
 # ---------------------------------------------------------------------------
@@ -199,7 +125,7 @@ def _chat_gemini(messages: list, temperature: float, timeout: int) -> str:
         raise BrainError(
             "Gemini API key not set. Open Settings (⚙️) in the app and add a "
             "Gemini key — a free key is available at aistudio.google.com "
-            "(needs a Google account, no card). Or pick the Ollama brain in Settings."
+            "(needs a Google account, no card)."
         )
 
     system_text, contents = _to_gemini_contents(messages)
@@ -234,9 +160,9 @@ def _chat_gemini(messages: list, temperature: float, timeout: int) -> str:
         empty_attempts = 0
         while True:
             try:
-                # trust_env=False: ignore proxy env vars (same as the Ollama
-                # path) — a malformed NO_PROXY entry (e.g. bracketed IPv6)
-                # otherwise crashes Client construction before any request.
+                # trust_env=False: ignore proxy env vars — a malformed
+                # NO_PROXY entry (e.g. bracketed IPv6) otherwise crashes
+                # Client construction before any request.
                 with httpx.Client(timeout=timeout, trust_env=False) as client:
                     resp = client.post(
                         url,
@@ -287,7 +213,7 @@ def _chat_gemini(messages: list, temperature: float, timeout: int) -> str:
             if resp.status_code == 429:
                 raise BrainError(
                     "Gemini free-tier quota is used up (rate limit). Try again in a "
-                    "little while, or pick the Ollama brain in Settings (⚙️).",
+                    "little while.",
                     transient=True,
                 )
             if resp.status_code >= 500:
@@ -354,6 +280,5 @@ def _chat_gemini(messages: list, temperature: float, timeout: int) -> str:
     raise BrainError(
         f"Gemini couldn't find any of these models for your key: "
         f"{', '.join(candidates)}. They may have been retired from the free "
-        "tier. Open Settings (⚙️) and set a current Gemini model name, or "
-        "pick the Ollama brain (works offline, no key)."
+        "tier. Open Settings (⚙️) and set a current Gemini model name."
     )

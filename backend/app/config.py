@@ -45,8 +45,6 @@ load_dotenv(ENV_PATH)
 # (v0.7) — they come only from .env, and auto-reply is switched ON/OFF
 # by talking to Linda in chat, never from Settings.
 SETTABLE_KEYS = {
-    "model_provider": "MODEL_PROVIDER",
-    "ollama_model": "OLLAMA_MODEL",
     "gemini_api_key": "GEMINI_API_KEY",
     "gemini_model": "GEMINI_MODEL",
     "approval_mode": "APPROVAL_MODE",
@@ -94,9 +92,9 @@ class Settings:
     # always live on the instance — refresh() updates instance attributes,
     # so direct assignment (tests, one-off overrides) and refresh() can
     # never disagree about which value is current.
-    model_provider = "ollama"
-    ollama_url = "http://127.0.0.1:11434"
-    ollama_model = "qwen2.5:3b"
+    # The brain is Google Gemini's free-tier API (needs GEMINI_API_KEY,
+    # no card). Leftover keys in an old .env (MODEL_PROVIDER, OLLAMA_*)
+    # are simply never read, so startup can't crash on them.
     gemini_api_key = ""
     gemini_model = "gemini-2.5-flash"
     approval_mode = "auto"
@@ -123,9 +121,7 @@ class Settings:
     instagram_app_secret = ""
 
     def __init__(self):
-        # --- Brain / model router ---------------------------------------
-        # "ollama" = local model on your own laptop (free, private, no key).
-        # "gemini" = Google Gemini free-tier API (needs GEMINI_API_KEY, no card).
+        # --- Brain settings (Gemini key/model, approval, browser) -------
         self.refresh()
         # --- Paths (server-level, not in the Settings UI) ---------------
         self.workspace_dir = Path(
@@ -145,9 +141,6 @@ class Settings:
         current (environment) values.
         """
         load_dotenv(ENV_PATH, override=True)
-        self.model_provider = os.getenv("MODEL_PROVIDER", "ollama").strip().lower()
-        self.ollama_url = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
-        self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
         self.gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
         # Free-tier model (verified Nov 2026). If Google ever rejects this id,
         # try gemini-3.8-flash or gemini-3.5-flash-lite — both also have a free tier.
@@ -188,9 +181,6 @@ class Settings:
         and its tokens live in .env only — the Settings UI shows neither.
         """
         return {
-            "model_provider": self.model_provider,
-            "ollama_url": self.ollama_url,
-            "ollama_model": self.ollama_model,
             "gemini_api_key_masked": mask_secret(self.gemini_api_key),
             "gemini_key_set": bool(self.gemini_api_key),
             "gemini_model": self.gemini_model,
@@ -227,7 +217,7 @@ def save_settings(values: dict) -> None:
     apply them live. Only keys in SETTABLE_KEYS are written; everything
     else in .env (comments, HOST/PORT, etc.) is left untouched.
 
-    `values` uses the UI field names (e.g. "model_provider"); a value of
+    `values` uses the UI field names (e.g. "gemini_model"); a value of
     None means "leave this key alone". An empty string for gemini_api_key
     clears the key.
     """

@@ -2,8 +2,8 @@
 
 Each check returns a dict:
   {"id", "label", "status", "detail", "hint"}
-status is "ok" | "fail" | "skip" (skip = not relevant right now, e.g. the
-Gemini check when Ollama is the active brain). Every failed check carries a
+status is "ok" | "fail" | "skip" (skip = not relevant right now, e.g. an
+optional feature that isn't set up). Every failed check carries a
 short English "how to fix it" hint. Nothing here ever raises — a check
 that itself errors reports "fail" with a hint.
 
@@ -40,64 +40,7 @@ def _check(check_id, label, status, detail="", hint=""):
 # ---------------------------------------------------------------------------
 # Individual checks
 # ---------------------------------------------------------------------------
-def check_ollama_reachable():
-    try:
-        with httpx.Client(timeout=CHECK_TIMEOUT, trust_env=False) as client:
-            resp = client.get(f"{settings.ollama_url}/api/tags")
-    except Exception:  # noqa: BLE001 — unreachable for any reason
-        return _check(
-            "ollama_reachable", "Ollama is running", "fail",
-            "Couldn't connect to Ollama.",
-            "Open the Ollama app, or run 'ollama serve' in the terminal. "
-            "If Ollama isn't installed, install it from ollama.com.",
-        )
-    if resp.status_code != 200:
-        return _check(
-            "ollama_reachable", "Ollama is running", "fail",
-            f"Ollama replied: HTTP {resp.status_code}.",
-            "Restart Ollama (close the app and open it again).",
-        )
-    return _check(
-        "ollama_reachable", "Ollama is running", "ok",
-        f"Connected: {settings.ollama_url}",
-    )
-
-
-def check_ollama_model(ollama_ok: bool):
-    if not ollama_ok:
-        return _check(
-            "ollama_model", f"Model '{settings.ollama_model}' downloaded",
-            "skip", "Ollama isn't running, so this couldn't be checked.",
-        )
-    try:
-        with httpx.Client(timeout=CHECK_TIMEOUT, trust_env=False) as client:
-            resp = client.get(f"{settings.ollama_url}/api/tags")
-        names = [m.get("name", "") for m in resp.json().get("models", [])]
-    except Exception:  # noqa: BLE001
-        return _check(
-            "ollama_model", f"Model '{settings.ollama_model}' downloaded",
-            "fail", "Couldn't get the model list.",
-            "Restart Ollama, then check Status again.",
-        )
-    wanted = settings.ollama_model
-    if wanted in names or f"{wanted}:latest" in names:
-        return _check(
-            "ollama_model", f"Model '{wanted}' downloaded", "ok",
-            f"{wanted} is ready.",
-        )
-    return _check(
-        "ollama_model", f"Model '{wanted}' downloaded", "fail",
-        "Model not downloaded.",
-        f"Run this in the terminal: ollama pull {wanted}  (~1.9 GB, once).",
-    )
-
-
 def check_gemini_key():
-    if settings.model_provider != "gemini":
-        return _check(
-            "gemini_key", "Gemini key set + valid", "skip",
-            "The Ollama brain is active right now — no Gemini key needed.",
-        )
     if not settings.gemini_api_key:
         return _check(
             "gemini_key", "Gemini key set + valid", "fail",
@@ -331,15 +274,6 @@ def check_workspace_writable():
 def run_all_checks() -> dict:
     """Run every check. Never raises — a broken check reports 'fail'."""
     checks = []
-    try:
-        ollama = check_ollama_reachable()
-    except Exception:  # noqa: BLE001 — safety net, should not happen
-        ollama = _check("ollama_reachable", "Ollama is running", "fail",
-                        "The check itself couldn't run.",
-                        "Open the Ollama app or run 'ollama serve'.")
-    checks.append(ollama)
-    ollama_ok = ollama["status"] == "ok"
-
     for fn in (check_gemini_key, check_git, check_chromium,
                check_workspace_writable, check_gmail,
                check_whatsapp_autoreply,
@@ -350,22 +284,12 @@ def run_all_checks() -> dict:
             checks.append(_check(fn.__name__, fn.__name__, "fail",
                                  "The check itself couldn't run.",
                                  "Restart the server and try again."))
-    try:
-        checks.insert(1, check_ollama_model(ollama_ok))
-    except Exception:  # noqa: BLE001
-        checks.insert(1, _check("ollama_model", "Ollama model", "fail",
-                                "The check itself couldn't run.",
-                                "Restart Ollama."))
 
     failed = [c for c in checks if c["status"] == "fail"]
     return {
         "all_ok": not failed,
-        "provider": settings.model_provider,
-        "model": (
-            settings.gemini_model
-            if settings.model_provider == "gemini"
-            else settings.ollama_model
-        ),
+        "provider": "gemini",
+        "model": settings.gemini_model,
         "gemini_key_set": bool(settings.gemini_api_key),
         "checks": checks,
     }

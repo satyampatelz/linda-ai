@@ -8,8 +8,8 @@ no separate frontend build step needed.
 
 API:
   GET  /health                  backend + model status (always public)
-  GET  /health/detailed         setup checks (Ollama, Gemini, git, browser…)
-  GET  /config                  active provider/model/approval mode (no secrets)
+  GET  /health/detailed         setup checks (Gemini, git, browser…)
+  GET  /config                  active model/approval mode (no secrets)
   GET  /settings                current settings (Gemini key masked)
   POST /settings                save settings to .env, applied live, no restart
   POST /chat        {"message"} start a task, returns {"task_id"}
@@ -208,8 +208,6 @@ class SettingsRequest(BaseModel):
     """Partial update — only the fields present are changed. Sending
     gemini_api_key as "" clears the stored key; omitting it keeps it."""
 
-    model_provider: str | None = None
-    ollama_model: str | None = None
     gemini_api_key: str | None = None
     gemini_model: str | None = None
     approval_mode: str | None = None
@@ -219,13 +217,6 @@ class SettingsRequest(BaseModel):
     # only, and auto-reply is switched ON/OFF by talking to Linda in
     # chat — Settings has nothing to do with messaging any more.
 
-    @field_validator("model_provider")
-    @classmethod
-    def _check_provider(cls, v):
-        if v is not None and v.strip().lower() not in ("ollama", "gemini"):
-            raise ValueError("model_provider must be 'ollama' or 'gemini'.")
-        return v.strip().lower() if v is not None else None
-
     @field_validator("approval_mode")
     @classmethod
     def _check_approval(cls, v):
@@ -233,7 +224,7 @@ class SettingsRequest(BaseModel):
             raise ValueError("approval_mode must be 'auto' or 'ask'.")
         return v.strip().lower() if v is not None else None
 
-    @field_validator("ollama_model", "gemini_model")
+    @field_validator("gemini_model")
     @classmethod
     def _check_model_name(cls, v):
         if v is not None:
@@ -280,12 +271,8 @@ def health_basic():
         "status": "online",
         "app": settings.app_name,
         "version": settings.app_version,
-        "provider": settings.model_provider,
-        "model": (
-            settings.gemini_model
-            if settings.model_provider == "gemini"
-            else settings.ollama_model
-        ),
+        "provider": "gemini",
+        "model": settings.gemini_model,
         "brain": brain.describe(),
         "approval_mode": settings.approval_mode,
         "browser_headless": settings.browser_headless,
@@ -302,7 +289,7 @@ def config():
     return {
         "app": settings.app_name,
         "version": settings.app_version,
-        "provider": settings.model_provider,
+        "provider": "gemini",
         "brain": brain.describe(),
         "approval_mode": settings.approval_mode,
         "browser_headless": settings.browser_headless,
