@@ -1377,8 +1377,9 @@ class _Composer extends StatelessWidget {
 final Map<String, Future<Uint8List?>> _shotFutures = {};
 
 /// In-chat browser panel (v0.11) — mirrors the PWA: the agent's browser
-/// lives inside the chat. Watch mode shows the live page; "Take
-/// control" hands it to the user (taps + typing forwarded into the
+/// lives inside the chat. Three buttons: "Open browser" (full-screen
+/// live view), "Stop task" (stop the running task), "Take control"
+/// (hands the browser to the user — taps + typing forwarded into the
 /// page, agent waits), "Give back to Linda" returns it. Polls
 /// /browser/state every second and refreshes the frame ~700ms while
 /// open. Coordinates map onto the browser's 1280x800 viewport.
@@ -1399,6 +1400,7 @@ class _BrowserPanelState extends State<_BrowserPanel> {
   Uint8List? _frame;
   Timer? _stateTimer;
   Timer? _frameTimer;
+  bool _stopping = false;
   final TextEditingController _typeController = TextEditingController();
 
   bool get _controlled => _state?.userControlled ?? false;
@@ -1451,6 +1453,54 @@ class _BrowserPanelState extends State<_BrowserPanel> {
   Future<void> _toggleControl() async {
     final s = await widget.api.browserControl(_controlled ? 'release' : 'take');
     _applyState(s);
+  }
+
+  /// "Stop task": ask the server to stop the running task.
+  Future<void> _stopTask() async {
+    if (_stopping) return;
+    setState(() => _stopping = true);
+    final res = await widget.api.browserStop();
+    if (!mounted) return;
+    setState(() => _stopping = false);
+    final message = (res?['message'] as String?) ??
+        "The stop request didn't reach the server — try again.";
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: res?['ok'] == true ? null : LindaTheme.danger,
+      ),
+    );
+  }
+
+  /// "Open browser": the live view, full screen (tap to close).
+  Future<void> _openBrowser() async {
+    if (_frame == null) await _fetchFrame();
+    if (!mounted) return;
+    final frame = _frame;
+    if (frame == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Loading the live view…')),
+      );
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => Dialog.fullscreen(
+        backgroundColor: const Color(0xD10F1223),
+        child: GestureDetector(
+          onTap: () => Navigator.of(dialogContext).pop(),
+          child: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(18),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: Image.memory(frame, fit: BoxFit.contain),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _sendInput(Map<String, dynamic> input) async {
@@ -1567,13 +1617,62 @@ class _BrowserPanelState extends State<_BrowserPanel> {
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(11, 9, 11, 11),
-            child: FilledButton(
-              onPressed: () => unawaited(_toggleControl()),
-              style: FilledButton.styleFrom(
-                backgroundColor:
-                    controlled ? LindaTheme.green : LindaTheme.accent,
-              ),
-              child: Text(controlled ? 'Give back to Linda' : 'Take control'),
+            child: Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: () => unawaited(_openBrowser()),
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 10,
+                      ),
+                    ),
+                    child: const FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text('Open browser'),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: FilledButton(
+                    onPressed:
+                        _stopping ? null : () => unawaited(_stopTask()),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: LindaTheme.danger,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 10,
+                      ),
+                    ),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(_stopping ? '…' : 'Stop task'),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: FilledButton(
+                    onPressed: () => unawaited(_toggleControl()),
+                    style: FilledButton.styleFrom(
+                      backgroundColor:
+                          controlled ? LindaTheme.green : LindaTheme.accent,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 10,
+                      ),
+                    ),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        controlled ? 'Give back to Linda' : 'Take control',
+                      ),
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
           if (controlled)
