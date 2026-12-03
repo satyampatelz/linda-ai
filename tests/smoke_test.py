@@ -83,6 +83,11 @@ Covers, without touching any real service:
     key/scroll into a stub page), /browser/state + /browser/control +
     /browser/input endpoints (input rejected with 409 while the agent
     has control), and the panel wiring in the PWA + Flutter app
+  * browser panel buttons (Open browser / Stop task / Take control):
+    the agent loop honours a stop requested mid-task (stub brain that
+    would keep calling tools), POST /browser/stop stops the running
+    task without knowing its id (clean no-op when idle), and the
+    three buttons are wired in the served PWA + Flutter panel
 
 Exit code 0 = all passed (skips are fine, they print SKIP).
 """
@@ -388,7 +393,7 @@ def test_pwa_voice_wiring():
                  "Listening…", "autoSpeakEnabled"):
         assert want in js, f"app.js missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v23" in sw, "service worker cache not bumped to v23"
+    assert "linda-shell-v24" in sw, "service worker cache not bumped to v24"
     # The Flutter app declares the voice packages.
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "speech_to_text:" in pubspec, "pubspec missing speech_to_text"
@@ -1133,6 +1138,133 @@ def test_pwa_browser_panel_wiring():
     )
     for want in ("BrowserState", "browserControl", "browserInput",
                  "Take control", "Give back to Linda"):
+        assert want in dart, f"Flutter missing {want}"
+
+
+def test_agent_loop_stop_flag():
+    """The panel's "Stop task" path at the agent level: a stub brain
+    that would keep calling tools forever is stopped mid-loop via
+    request_stop_all(); the task ends cleanly as "stopped" with the
+    stop message, and a fresh task is never pre-stopped."""
+    step1_done = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def stub_chat(messages, temperature=0.2, timeout=180):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            step1_done.set()
+            return ('{"thought": "t", "action": "files_write", '
+                    '"args": {"path": "panel-stop/x.txt", "content": "x"}}')
+        release.wait(timeout=15)
+        # Would keep working forever if the loop didn't honour stop.
+        return ('{"thought": "t", "action": "files_write", '
+                '"args": {"path": "panel-stop/y.txt", "content": "y"}}')
+
+    original = brain.chat
+    brain.chat = stub_chat
+    try:
+        task_id = agent.task_store.create("panel stop loop test")
+        # A fresh task carries no stop flag.
+        assert not agent.task_store.stop_requested(task_id)
+        thread = threading.Thread(
+            target=agent.run_task, args=(task_id, "panel stop loop test"),
+            daemon=True)
+        thread.start()
+        assert step1_done.wait(timeout=10), "agent never started step 1"
+        time.sleep(0.5)  # let the loop reach step 2 (blocked in brain)
+        flagged = agent.task_store.request_stop_all()
+        assert flagged == [task_id], flagged
+        release.set()
+        thread.join(timeout=15)
+        assert not thread.is_alive(), "agent loop did not exit after stop"
+        task = agent.task_store.get(task_id)
+        assert task["status"] == "stopped", task
+        assert "Task stopped" in (task["result"] or ""), task
+        # The flag is consumed — it can't leak into the next task.
+        assert not agent.task_store.stop_requested(task_id)
+    finally:
+        brain.chat = original
+        release.set()
+
+
+def test_browser_stop_endpoint():
+    """POST /browser/stop: clean no-op when nothing runs, and it stops
+    a running task (the panel doesn't know the task id)."""
+    client = _client()
+    resp = client.post("/browser/stop")
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["ok"] is False and data["stopped"] == 0, data
+    assert data["message"], data
+
+    step1_done = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def stub_chat(messages, temperature=0.2, timeout=180):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            step1_done.set()
+            return ('{"thought": "t", "action": "files_write", '
+                    '"args": {"path": "panel-stop2/x.txt", "content": "x"}}')
+        release.wait(timeout=15)
+        return '{"thought": "t", "action": "finish", "answer": "done"}'
+
+    original = brain.chat
+    brain.chat = stub_chat
+    try:
+        resp = client.post("/chat", json={"message": "browser stop test"})
+        assert resp.status_code == 200, resp.text
+        task_id = resp.json()["task_id"]
+        assert step1_done.wait(timeout=10), "agent never started step 1"
+        time.sleep(0.5)  # let the loop reach step 2 (blocked in brain)
+        resp = client.post("/browser/stop")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["ok"] is True and data["stopped"] == 1, data
+        release.set()
+        task = None
+        for _ in range(50):
+            task = client.get(f"/tasks/{task_id}").json()
+            if task["status"] in ("stopped", "done", "error"):
+                break
+            time.sleep(0.2)
+        assert task is not None and task["status"] == "stopped", task
+        assert "Task stopped" in (task["result"] or ""), task
+    finally:
+        brain.chat = original
+        release.set()
+
+
+def test_browser_panel_buttons_wiring():
+    """The panel's three buttons are wired everywhere: "Open browser"
+    + "Stop task" next to "Take control" in the served HTML, the
+    /browser/stop call + lightbox open in app.js, the service-worker
+    cache bumped to v24, and the same three buttons + browserStop()
+    in the Flutter app."""
+    client = _client()
+    resp = client.get("/")
+    assert resp.status_code == 200, resp.text
+    for want in ('id="browserOpenBtn"', 'id="browserStopBtn"',
+                 'id="browserControlBtn"',
+                 "Open browser", "Stop task", "Take control"):
+        assert want in resp.text, f"served index.html missing {want}"
+    static = ROOT / "backend" / "static"
+    js = (static / "app.js").read_text()
+    for want in ("/browser/stop", "browserOpenBtn", "browserStopBtn",
+                 "syncBrowserStopBtn"):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    for want in (".btn-open", ".btn-stop-task"):
+        assert want in css, f"style.css missing {want}"
+    sw = (static / "sw.js").read_text()
+    assert "linda-shell-v24" in sw, "service worker cache not bumped to v24"
+    dart = "".join(
+        p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
+    )
+    for want in ("Open browser", "Stop task", "browserStop",
+                 "/browser/stop"):
         assert want in dart, f"Flutter missing {want}"
 
 
@@ -2749,6 +2881,9 @@ if __name__ == "__main__":
     check("browser_user_input_forwarding", test_browser_user_input_forwarding)
     check("browser_panel_endpoints", test_browser_panel_endpoints)
     check("pwa_browser_panel_wiring", test_pwa_browser_panel_wiring)
+    check("agent_loop_stop_flag", test_agent_loop_stop_flag)
+    check("browser_stop_endpoint", test_browser_stop_endpoint)
+    check("browser_panel_buttons_wiring", test_browser_panel_buttons_wiring)
     check("kaggle_no_creds", test_kaggle_no_creds)
     check("browser_headless", test_browser_headless)
     check("health_endpoint", test_health_endpoint)
