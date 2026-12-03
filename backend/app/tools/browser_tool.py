@@ -102,32 +102,41 @@ class BrowserSession:
         return self._page
 
     # -- actions ------------------------------------------------------
+    def _snapshot(self, page) -> str:
+        """Page text + first links — what the model needs to act next."""
+        text = page.inner_text("body")
+        links = page.eval_on_selector_all(
+            "a[href]",
+            "els => els.slice(0, 30).map(a => (a.innerText.trim() || a.href).slice(0, 80) + ' -> ' + a.href)",
+        )
+        out = text[:MAX_TEXT_CHARS]
+        if links:
+            out += "\n\nLinks (first 30):\n" + "\n".join(links)
+        return out
+
     def open(self, url: str) -> str:
         page = self._ensure_page()
         if not url.startswith(("http://", "https://", "file://", "data:")):
             url = "https://" + url
         page.goto(url, timeout=30000)
         page.wait_for_timeout(1200)
-        return f"Opened: {page.title()} ({page.url})"
+        # Include the page snapshot: with only "Opened: <title>" the model
+        # has nothing to act on and often finishes right after opening.
+        return f"Opened: {page.title()} ({page.url})\n\n{self._snapshot(page)}"
 
     def read(self) -> str:
         page = self._ensure_page()
-        text = page.inner_text("body")
-        links = page.eval_on_selector_all(
-            "a[href]",
-            "els => els.slice(0, 30).map(a => (a.innerText.trim() || a.href).slice(0, 80) + ' -> ' + a.href)",
-        )
-        out = f"Page: {page.title()} ({page.url})\n\n{text[:MAX_TEXT_CHARS]}"
-        if links:
-            out += "\n\nLinks (first 30):\n" + "\n".join(links)
-        return out
+        return f"Page: {page.title()} ({page.url})\n\n{self._snapshot(page)}"
 
     def click(self, selector: str) -> str:
         page = self._ensure_page()
         # Playwright accepts CSS selectors and "text=..." out of the box.
         page.click(selector, timeout=8000)
         page.wait_for_timeout(1000)
-        return f"Clicked: {selector} — now on page: {page.title()} ({page.url})"
+        return (
+            f"Clicked: {selector} — now on page: {page.title()} ({page.url})"
+            f"\n\n{self._snapshot(page)}"
+        )
 
     def type(self, selector: str, text: str) -> str:
         page = self._ensure_page()
