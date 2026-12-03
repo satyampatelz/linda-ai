@@ -35,8 +35,6 @@
   var settingsClose = document.getElementById("settingsClose");
   var settingsSave = document.getElementById("settingsSave");
   var settingsMsg = document.getElementById("settingsMsg");
-  var setProvider = document.getElementById("setProvider");
-  var setOllamaModel = document.getElementById("setOllamaModel");
   var setGeminiKey = document.getElementById("setGeminiKey");
   var setGeminiModel = document.getElementById("setGeminiModel");
   var setApproval = document.getElementById("setApproval");
@@ -389,8 +387,6 @@
     apiFetch("/settings")
       .then(function (r) { return r.json(); })
       .then(function (s) {
-        setProvider.value = s.model_provider || "ollama";
-        setOllamaModel.value = s.ollama_model || "";
         setGeminiModel.value = s.gemini_model || "";
         setApproval.value = s.approval_mode || "auto";
         setBrowser.value = s.browser_headless ? "headless" : "visible";
@@ -409,8 +405,6 @@
     // Server API token lives in this browser only — never sent to /settings.
     setToken(setApiToken.value.trim());
     var payload = {
-      model_provider: setProvider.value,
-      ollama_model: setOllamaModel.value.trim(),
       gemini_model: setGeminiModel.value.trim(),
       approval_mode: setApproval.value,
       browser_headless: setBrowser.value === "headless",
@@ -484,15 +478,11 @@
       skip: '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="12" cy="12" r="9.2" fill="#94A3C8"/><path d="M8 12 h8" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/></svg>'
     };
     // Active-brain summary at the top, so the user can tell at a glance
-    // which brain is answering and whether the Gemini key is set.
+    // which model is answering and whether the Gemini key is set.
     if (data.provider) {
-      var brainName = data.provider === "gemini" ? "Gemini" : "Ollama";
-      var brainLine = "Active brain: " + brainName +
+      var brainLine = "Active brain: Gemini" +
         (data.model ? " (" + data.model + ")" : "");
-      var keyLine = data.provider === "gemini"
-        ? (data.gemini_key_set ? "Gemini key: set" : "Gemini key: not set")
-        : (data.gemini_key_set ? "Gemini key: set (not active)"
-                                : "Gemini key: not set");
+      var keyLine = data.gemini_key_set ? "Gemini key: set" : "Gemini key: not set";
       html += "<div class='health-row ok'>" +
         "<div class='health-head'><span class='health-icon'>" +
         HEALTH_ICONS.ok + "</span>" + escapeHtml(brainLine) + "</div>" +

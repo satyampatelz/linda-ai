@@ -129,23 +129,9 @@
         <p class="modal-note">Change everything here — no need to edit any file. Applies as soon as you save, no restart needed.</p>
 
         <label class="field">
-          <span class="field-label">Brain — which model answers?</span>
-          <select id="setProvider">
-            <option value="ollama">Ollama — local model on your laptop (free, private)</option>
-            <option value="gemini">Gemini — Google free-tier API (smarter)</option>
-          </select>
-        </label>
-
-        <label class="field">
-          <span class="field-label">Ollama model name</span>
-          <input id="setOllamaModel" type="text" placeholder="qwen2.5:3b" autocomplete="off">
-          <span class="field-hint">The model must be downloaded first: <code>ollama pull qwen2.5:3b</code></span>
-        </label>
-
-        <label class="field">
-          <span class="field-label">Gemini API key <span class="field-optional">(only for the Gemini brain)</span></span>
+          <span class="field-label">Gemini API key</span>
           <input id="setGeminiKey" type="password" placeholder="No key set yet" autocomplete="off">
-          <span class="field-hint">Free key: <b>aistudio.google.com</b> → Get API key (no card needed). Leave blank to keep the current key.</span>
+          <span class="field-hint">Linda's brain is Google Gemini (free tier, needs internet). Free key: <b>aistudio.google.com</b> → Get API key (no card needed). Leave blank to keep the current key.</span>
         </label>
 
         <label class="field">
