@@ -202,8 +202,6 @@ class HealthCheck {
 
 class AppSettings {
   AppSettings({
-    required this.modelProvider,
-    required this.ollamaModel,
     required this.geminiModel,
     required this.geminiKeySet,
     required this.geminiKeyMasked,
@@ -216,8 +214,6 @@ class AppSettings {
 
   factory AppSettings.fromJson(Map<String, dynamic> j) {
     return AppSettings(
-      modelProvider: (j['model_provider'] as String?) ?? 'ollama',
-      ollamaModel: (j['ollama_model'] as String?) ?? '',
       geminiModel: (j['gemini_model'] as String?) ?? '',
       geminiKeySet: (j['gemini_key_set'] as bool?) ?? false,
       geminiKeyMasked: (j['gemini_api_key_masked'] as String?) ?? '',
@@ -227,8 +223,6 @@ class AppSettings {
     );
   }
 
-  final String modelProvider;
-  final String ollamaModel;
   final String geminiModel;
   final bool geminiKeySet;
   final String geminiKeyMasked;
