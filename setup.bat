@@ -100,10 +100,9 @@ echo.
 echo ============================================
 echo   Setup done!
 echo ============================================
-echo   If you haven't installed Ollama yet:
-echo     1. Install Ollama from ollama.com
-echo     2. In a terminal, run: ollama pull qwen2.5:3b
-echo   (Or use a Gemini free key in Settings — no card needed.)
+echo   One last thing: Linda's brain is Google Gemini (free tier).
+echo   After starting, open Settings in the app and add a free
+echo   Gemini API key from aistudio.google.com (no card needed).
 echo.
 echo   Now run run.bat, then open in your browser:
 echo     http://127.0.0.1:8000

@@ -7,6 +7,7 @@
 
 **Linda** is your own autonomous AI agent — like Muse, but fully yours, at **₹0**. Tell it what to do in chat, and it does the work: writes code, pushes to GitHub, researches the web and makes Excel reports, does Kaggle work, manages files.
 
+
 ## What it can do
 
 - **Chat + plan** — describe a task, Linda plans the steps, runs them, and shows a full step log
@@ -23,19 +24,16 @@
 
 ## Quick start (Windows 11)
 
-1. Install **Python 3.12** ([python.org](https://www.python.org/downloads/) — tick **"Add Python to PATH"**), **Ollama** ([ollama.com](https://ollama.com)), and **Git** ([git-scm.com](https://git-scm.com/downloads)).
-2. Pull the local brain (one-time, ~1.9 GB):
-   ```
-   ollama pull qwen2.5:3b
-   ```
-3. Extract this repo, then run:
+1. Install **Python 3.12** ([python.org](https://www.python.org/downloads/) — tick **"Add Python to PATH"**) and **Git** ([git-scm.com](https://git-scm.com/downloads)).
+2. Extract this repo, then run:
    ```
    setup.bat
    run.bat
    ```
-4. Open **http://127.0.0.1:8000** and start chatting.
+3. Open **http://127.0.0.1:8000**, go to **Settings**, and add a free **Gemini API key** ([aistudio.google.com](https://aistudio.google.com), no card needed) — Gemini is Linda's brain, so an internet connection is needed.
+4. Start chatting.
 
-For a smarter free brain, add a Gemini API key in **Settings** (free from [aistudio.google.com](https://aistudio.google.com), no card needed). Linux/macOS/WSL: use `setup.sh` / `run.sh`.
+Linux/macOS/WSL: use `setup.sh` / `run.sh`.
 
 ## Phone
 
@@ -52,7 +50,7 @@ For a smarter free brain, add a Gemini API key in **Settings** (free from [aistu
 
 ## Cost
 
-₹0. Local Ollama model, Gemini free tier, Playwright, FastAPI, Kaggle API — all free. No paid service anywhere in this project.
+₹0. Gemini free tier, Playwright, FastAPI, Kaggle API — all free. No paid service anywhere in this project.
 
 ## License
 
