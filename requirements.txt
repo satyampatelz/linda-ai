@@ -1,13 +1,15 @@
 # Linda — Python dependencies (all free, all pip-installable)
-fastapi>=0.115
-uvicorn[standard]>=0.30
-httpx>=0.27
-python-dotenv>=1.0
-playwright>=1.48
-kaggle>=1.6
-six>=1.16  # kaggle 2.x imports six but does not declare it
-openpyxl>=3.1
-pyyaml>=6.0
-pillow>=10.0
-google-api-python-client>=2.0  # Gmail API (v0.8, read-only)
-google-auth-oauthlib>=1.0  # Gmail OAuth one-time consent flow (v0.8)
+# Audited 3 Dec 2026: every package below is imported by the code noted
+# beside it; floors match the versions the smoke suite was run against.
+fastapi>=0.165            # backend API (backend/app/main.py, messaging/webhooks.py)
+uvicorn[standard]>=0.54   # server runner (run.py)
+httpx>=0.28               # brain/health/messaging HTTP calls (brain.py, health.py)
+python-dotenv>=1.2        # .env loading (backend/app/config.py)
+playwright>=1.65          # browser automation (tools/browser_tool.py, health.py)
+kaggle>=2.2               # Kaggle API tools (tools/kaggle_tool.py)
+six>=1.17                 # kaggle 2.x imports six but does not declare it (verified in kaggle 2.2.5)
+openpyxl>=3.1             # Excel demo export (demos/demo3_browser_excel.py)
+pyyaml>=6.0               # smoke test parses site-profiles.yaml (tests/smoke_test.py)
+google-api-python-client>=2.202  # Gmail API, read-only (backend/app/gmail/client.py)
+google-auth-oauthlib>=1.5        # Gmail OAuth consent flow (backend/app/gmail/auth.py)
+# pillow dropped in this audit: nothing imports PIL (icons are pre-generated).
