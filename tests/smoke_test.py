@@ -274,7 +274,13 @@ def test_kaggle_no_creds():
 def test_browser_headless():
     from backend.app.tools import browser_tool
     try:
-        browser_tool.browser_open("data:text/html,<h1>Hi Linda</h1><p>test page</p>")
+        opened = browser_tool.browser_open(
+            "data:text/html,<h1>Hi Linda</h1><p>test page</p>"
+        )
+        # The open observation must carry the page snapshot — with only
+        # "Opened: <title>" the model has nothing to act on and finishes
+        # right after opening (the "bass kaggle khol deta hai" bug).
+        assert "test page" in opened, opened[:300]
         text = browser_tool.browser_read()
         assert "Hi Linda" in text, text[:200]
         browser_tool.browser_close()
@@ -309,6 +315,7 @@ def test_agent_tool_discipline():
     for want in ("Never run a file you have not written or seen",
                  "Never invent a repo URL",
                  "If two different approaches to the same step both fail",
+                 "Opening a page is NEVER the whole task",
                  "Hinglish in, Hinglish out"):
         assert want in SYSTEM_PROMPT, f"prompt missing: {want}"
     from backend.app.tools import code_run
