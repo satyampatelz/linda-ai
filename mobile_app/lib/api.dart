@@ -353,6 +353,19 @@ class ApiClient {
     }
   }
 
+  /// Stop the running task from the browser panel ("Stop task").
+  /// Best-effort: returns the server's {ok, stopped, message} map, or
+  /// null on any failure.
+  Future<Map<String, dynamic>?> browserStop() async {
+    try {
+      final data = await _post('/browser/stop');
+      if (data is Map<String, dynamic>) return data;
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   dynamic _decode(http.Response resp) {
     final body = resp.body.isEmpty ? '{}' : resp.body;
     final data = jsonDecode(body);
