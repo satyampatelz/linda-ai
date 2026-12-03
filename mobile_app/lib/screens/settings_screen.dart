@@ -5,8 +5,8 @@ import '../storage.dart';
 import '../theme.dart';
 
 /// Settings tab — server connection (URL + API token, kept in secure
-/// storage) and the same server settings the PWA offers: provider,
-/// models, Gemini key, approval mode, browser mode, max steps.
+/// storage) and the same server settings the PWA offers: Gemini key
+/// and model, approval mode, browser mode, max steps.
 ///
 /// There is deliberately NO language option: the agent auto-adapts its
 /// reply language to whatever the user chats in (English default).
@@ -29,14 +29,12 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   final _urlCtrl = TextEditingController();
   final _tokenCtrl = TextEditingController();
-  final _ollamaModelCtrl = TextEditingController();
   final _geminiKeyCtrl = TextEditingController();
   final _geminiModelCtrl = TextEditingController();
   final _maxStepsCtrl = TextEditingController();
   // No messaging fields (v0.7): WhatsApp/Instagram auto-reply is
   // controlled by talking to Linda in chat; tokens live in .env only.
 
-  String _provider = 'ollama';
   String _approval = 'auto';
   String _browser = 'visible';
   bool _geminiKeySet = false;
@@ -71,7 +69,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void dispose() {
     _urlCtrl.dispose();
     _tokenCtrl.dispose();
-    _ollamaModelCtrl.dispose();
     _geminiKeyCtrl.dispose();
     _geminiModelCtrl.dispose();
     _maxStepsCtrl.dispose();
@@ -83,8 +80,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final s = await widget.api.getSettings();
       if (!mounted) return;
       setState(() {
-        _provider = s.modelProvider;
-        _ollamaModelCtrl.text = s.ollamaModel;
         _geminiModelCtrl.text = s.geminiModel;
         _geminiKeySet = s.geminiKeySet;
         _geminiKeyMasked = s.geminiKeyMasked;
@@ -133,8 +128,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     // The rest goes to the server (same as the PWA).
     final payload = <String, dynamic>{
-      'model_provider': _provider,
-      'ollama_model': _ollamaModelCtrl.text.trim(),
       'gemini_model': _geminiModelCtrl.text.trim(),
       'approval_mode': _approval,
       'browser_headless': _browser == 'headless',
@@ -231,29 +224,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             hintText: 'Not needed for a laptop server',
           ),
         ),
-        _section('Brain — which model answers?'),
-        DropdownButtonFormField<String>(
-          initialValue: _provider,
-          decoration: const InputDecoration(),
-          items: const [
-            DropdownMenuItem(
-              value: 'ollama',
-              child: Text('Ollama — local model on your laptop (free)'),
-            ),
-            DropdownMenuItem(
-              value: 'gemini',
-              child: Text('Gemini — Google free-tier API (smarter)'),
-            ),
-          ],
-          onChanged: (v) => setState(() => _provider = v ?? 'ollama'),
-        ),
+        _section('Brain — Google Gemini (free tier)'),
         _fieldLabel(
-          'Ollama model name',
-          'The model must be downloaded first: ollama pull qwen2.5:3b',
-        ),
-        TextField(controller: _ollamaModelCtrl, autocorrect: false),
-        _fieldLabel(
-          'Gemini API key (only for the Gemini brain)',
+          'Gemini API key',
           'Free key: aistudio.google.com → Get API key (no card needed). Leave blank to keep the current key.',
         ),
         TextField(
