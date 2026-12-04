@@ -334,6 +334,19 @@ def test_agent_tool_discipline():
     assert "GIT_TERMINAL_PROMPT" in src, "git calls must be non-interactive"
 
 
+def test_agent_plan_preview():
+    """Plan preview: for a task needing 3+ steps the prompt makes the
+    agent put a short numbered plan in the thought of its FIRST reply
+    (the UI shows steps live, so the user sees the plan before work
+    starts); 1-2 step tasks and direct questions skip it."""
+    from backend.app.agent import SYSTEM_PROMPT
+    for want in ("Plan preview:",
+                 "needs 3 or more steps",
+                 "thought of your FIRST reply",
+                 "For 1-2 step tasks or direct questions, skip the plan"):
+        assert want in SYSTEM_PROMPT, f"prompt missing: {want}"
+
+
 def test_api_token_auth():
     """Token set -> protected endpoints need Bearer, /health stays open.
     Token unset -> everything open, exactly like before."""
@@ -2924,6 +2937,7 @@ if __name__ == "__main__":
     check("chat_history_ui_wiring", test_chat_history_ui_wiring)
     check("pwa_chat_history_renders", test_pwa_chat_history_renders)
     check("agent_tool_discipline", test_agent_tool_discipline)
+    check("agent_plan_preview", test_agent_plan_preview)
 
     print()
     print(f"PASSED: {len(PASSED)}  FAILED: {len(FAILED)}  SKIPPED: {len(SKIPPED)}")
