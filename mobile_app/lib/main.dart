@@ -28,6 +28,7 @@ class LindaApp extends StatefulWidget {
 class _LindaAppState extends State<LindaApp> {
   ServerConfig? _config;
   late ApiClient _api;
+  bool _darkMode = false;
 
   @override
   void initState() {
@@ -37,11 +38,18 @@ class _LindaAppState extends State<LindaApp> {
 
   Future<void> _loadConfig() async {
     final config = await ServerConfig.load();
+    final darkMode = await ThemePrefs.loadDarkMode();
     if (!mounted) return;
     setState(() {
       _config = config;
       _api = ApiClient(config);
+      _darkMode = darkMode;
     });
+  }
+
+  Future<void> _setDarkMode(bool value) async {
+    setState(() => _darkMode = value);
+    await ThemePrefs.saveDarkMode(value);
   }
 
   @override
@@ -50,11 +58,15 @@ class _LindaAppState extends State<LindaApp> {
       title: 'Linda',
       debugShowCheckedModeBanner: false,
       theme: LindaTheme.light(),
+      darkTheme: LindaTheme.dark(),
+      themeMode: _darkMode ? ThemeMode.dark : ThemeMode.light,
       home: _config == null
           ? const _LoadingSplash()
           : HomeScreen(
               api: _api,
               config: _config!,
+              darkMode: _darkMode,
+              onThemeChanged: _setDarkMode,
               onConfigChanged: (config) {
                 setState(() => _config = config);
               },
@@ -94,12 +106,16 @@ class HomeScreen extends StatefulWidget {
   const HomeScreen({
     required this.api,
     required this.config,
+    required this.darkMode,
+    required this.onThemeChanged,
     required this.onConfigChanged,
     super.key,
   });
 
   final ApiClient api;
   final ServerConfig config;
+  final bool darkMode;
+  final void Function(bool darkMode) onThemeChanged;
   final void Function(ServerConfig config) onConfigChanged;
 
   @override
@@ -158,6 +174,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final dark = LindaTheme.isDark(context);
     return Scaffold(
       extendBodyBehindAppBar: true,
       appBar: AppBar(
@@ -165,18 +182,18 @@ class _HomeScreenState extends State<HomeScreen> {
           children: [
             const LindaLogo(),
             const SizedBox(width: 10),
-            const Expanded(
+            Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text('Linda'),
+                  const Text('Linda'),
                   Text(
                     'Gemini • Online',
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w400,
-                      color: LindaTheme.muted,
+                      color: LindaTheme.mutedFor(context),
                     ),
                   ),
                 ],
@@ -187,12 +204,12 @@ class _HomeScreenState extends State<HomeScreen> {
               decoration: BoxDecoration(
                 color: _online
                     ? const Color(0xFFDCFCE7)
-                    : LindaTheme.glassStrong,
+                    : LindaTheme.glassStrongFor(context),
                 borderRadius: BorderRadius.circular(999),
                 border: Border.all(
                   color: _online
                       ? const Color(0xFFBBF7D0)
-                      : Colors.white,
+                      : LindaTheme.borderFor(context),
                 ),
               ),
               child: Text(
@@ -217,6 +234,8 @@ class _HomeScreenState extends State<HomeScreen> {
               SettingsScreen(
                 api: widget.api,
                 config: widget.config,
+                darkMode: widget.darkMode,
+                onThemeChanged: widget.onThemeChanged,
                 onConfigChanged: (config) {
                   widget.onConfigChanged(config);
                   _refreshHealth();
@@ -232,9 +251,11 @@ class _HomeScreenState extends State<HomeScreen> {
         currentIndex: _tab,
         onTap: (i) => setState(() => _tab = i),
         type: BottomNavigationBarType.fixed,
-        backgroundColor: Colors.white.withValues(alpha: 0.85),
+        backgroundColor: dark
+            ? const Color(0xE61E2748)
+            : Colors.white.withValues(alpha: 0.85),
         selectedItemColor: LindaTheme.accent,
-        unselectedItemColor: LindaTheme.muted,
+        unselectedItemColor: LindaTheme.mutedFor(context),
         // Custom hand-drawn tab icons (v0.5): the selected tab shows
         // the icon in its own gradient, unselected tabs are muted.
         items: [
@@ -242,7 +263,7 @@ class _HomeScreenState extends State<HomeScreen> {
             icon: LindaIcon(
               'chat',
               size: 24,
-              color: _tab == 0 ? null : LindaTheme.muted,
+              color: _tab == 0 ? null : LindaTheme.mutedFor(context),
             ),
             label: 'Chat',
           ),
@@ -250,7 +271,7 @@ class _HomeScreenState extends State<HomeScreen> {
             icon: LindaIcon(
               'tasks',
               size: 24,
-              color: _tab == 1 ? null : LindaTheme.muted,
+              color: _tab == 1 ? null : LindaTheme.mutedFor(context),
             ),
             label: 'Tasks',
           ),
@@ -258,7 +279,7 @@ class _HomeScreenState extends State<HomeScreen> {
             icon: LindaIcon(
               'gear',
               size: 24,
-              color: _tab == 2 ? null : LindaTheme.muted,
+              color: _tab == 2 ? null : LindaTheme.mutedFor(context),
             ),
             label: 'Settings',
           ),
@@ -266,7 +287,7 @@ class _HomeScreenState extends State<HomeScreen> {
             icon: LindaIcon(
               'pulse',
               size: 24,
-              color: _tab == 3 ? null : LindaTheme.muted,
+              color: _tab == 3 ? null : LindaTheme.mutedFor(context),
             ),
             label: 'Status',
           ),
