@@ -35,6 +35,7 @@
         <img class="logo" src="/icons/icon-192.png" alt="" aria-hidden="true">
         <div class="brand-text">
           <h1>Linda</h1>
+          <span id="brandSub" class="brand-sub">Gemini • Online</span>
         </div>
       </div>
       <div class="appbar-actions">
@@ -142,6 +143,12 @@
           <button id="testGeminiBtn" class="btn btn-test-key" type="button">Test key</button>
           <span id="testGeminiMsg" class="field-hint test-key-msg hidden"></span>
           <span class="field-hint">Checks the <b>saved</b> key with one tiny call to Google. Just pasted a new key? Tap Save settings first, then Test key.</span>
+        </div>
+
+        <div class="modal-section">Connections</div>
+        <p class="modal-note">WhatsApp and Instagram auto-reply, and Gmail reading — what is connected right now. Tokens are never shown here.</p>
+        <div id="connectionsList" class="connections-list">
+          <p class="steps-empty">Loading connections…</p>
         </div>
 
         <label class="field">
