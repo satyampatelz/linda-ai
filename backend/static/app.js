@@ -14,6 +14,7 @@
   var browserControlBtn = document.getElementById("browserControlBtn");
   var browserOpenBtn = document.getElementById("browserOpenBtn");
   var browserStopBtn = document.getElementById("browserStopBtn");
+  var browserShotBtn = document.getElementById("browserShotBtn");
   var browserTypeRow = document.getElementById("browserTypeRow");
   var browserTypeInput = document.getElementById("browserTypeInput");
   var browserTypeSend = document.getElementById("browserTypeSend");
@@ -63,6 +64,7 @@
   var chatsModal = document.getElementById("chatsModal");
   var chatsClose = document.getElementById("chatsClose");
   var chatsList = document.getElementById("chatsList");
+  var chatsSearch = document.getElementById("chatsSearch");
   var newChatBtn2 = document.getElementById("newChatBtn2");
   var exportChatBtn = document.getElementById("exportChatBtn");
 
@@ -110,6 +112,9 @@
   var healthAutoShown = false;
   var currentConversationId = null; // side chat currently open
   var conversations = []; // all side chats, most recently active first
+  var lastUserText = ""; // last message the user sent (for the retry button)
+  var chatSearchQuery = ""; // chats-modal search text ("" = show all)
+  var chatSearchTimer = null;
 
   function escapeHtml(s) {
     return String(s)
@@ -143,6 +148,9 @@
     // Every message gets a copy button (agent's stays hidden until the
     // reply is final, like the speaker button).
     attachCopyButton(msg, bubble, role === "agent");
+    // Agent messages also get a retry button — hidden unless the reply
+    // is an error (unhidden at finish/history time for error replies).
+    if (role === "agent") attachRetryButton(msg, bubble);
     // HH:MM under the bubble — the stored time for history messages,
     // render time for fresh ones.
     var timeEl = document.createElement("div");
@@ -418,6 +426,31 @@
     btn.title = "Copy";
     btn.setAttribute("aria-label", "Copy message");
     btn.addEventListener("click", function () { copyBubbleText(bubbleEl, btn); });
+    msgEl.appendChild(btn);
+    return btn;
+  }
+
+  // ---- Retry button on failed/error agent replies ----
+  // Re-sends the last user message. Attached (hidden) to every agent
+  // bubble; unhidden only when the reply is an error — at task finish,
+  // on a send failure, or when restoring an error reply from history.
+  var RETRY_SVG = '<svg class="voice-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M19.5 12 a7.5 7.5 0 1 1 -2.2 -5.3" fill="none" stroke="url(#voiceGrad)" stroke-width="1.9" stroke-linecap="round"/><path d="M17.6 3.6 v3.6 h-3.6" fill="none" stroke="url(#voiceGrad)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+  function attachRetryButton(msgEl, bubbleEl) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "retry-btn hidden";
+    btn.innerHTML = RETRY_SVG;
+    btn.title = "Retry";
+    btn.setAttribute("aria-label", "Retry last message");
+    btn.addEventListener("click", function () {
+      if (currentTaskId) {
+        showToast("Wait for the current task to finish, or stop it first.", true);
+        return;
+      }
+      if (!lastUserText) return;
+      sendMessage(lastUserText);
+    });
     msgEl.appendChild(btn);
     return btn;
   }
@@ -800,6 +833,23 @@
   });
   syncBrowserStopBtn();
 
+  // "Save screenshot": download the frame currently on screen as a
+  // PNG (the blob behind liveShotObjectUrl — no extra server call).
+  browserShotBtn.addEventListener("click", function () {
+    if (!liveShotObjectUrl) {
+      refreshBrowserFrame();
+      showToast("Loading the live view…");
+      return;
+    }
+    var a = document.createElement("a");
+    a.href = liveShotObjectUrl;
+    a.download = "linda-browser-" + exportFileStamp(new Date()) + ".png";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    showToast("Screenshot saved as PNG");
+  });
+
   // Watch mode: tap enlarges. Control mode: tap clicks in the page.
   browserLiveImg.addEventListener("click", function (e) {
     if (browserControlled) {
@@ -906,6 +956,11 @@
       if (speakBtn) speakBtn.classList.remove("hidden");
       var copyBtn = agentBubble.parentElement.querySelector(".copy-btn");
       if (copyBtn) copyBtn.classList.remove("hidden");
+      // A failed reply gets a retry button (re-sends the last message).
+      if (task.status === "error") {
+        var retryBtn = agentBubble.parentElement.querySelector(".retry-btn");
+        if (retryBtn) retryBtn.classList.remove("hidden");
+      }
       if (task.status === "done" && autoSpeakEnabled()) speakText(text, speakBtn);
     }
     agentBubble = null;
@@ -980,6 +1035,7 @@
   function sendMessage(text) {
     text = (text || "").trim();
     if (!text || currentTaskId) return;
+    lastUserText = text; // the retry button re-sends this
     stopSpeaking(); // a new message silences the previous reply
 
     var userBubble = addBubble("user", "<p>" + escapeHtml(text).replace(/\n/g, "<br>") + "</p>");
@@ -1028,6 +1084,8 @@
           if (errSpeakBtn) errSpeakBtn.classList.remove("hidden");
           var errCopyBtn = agentBubble.parentElement.querySelector(".copy-btn");
           if (errCopyBtn) errCopyBtn.classList.remove("hidden");
+          var errRetryBtn = agentBubble.parentElement.querySelector(".retry-btn");
+          if (errRetryBtn) errRetryBtn.classList.remove("hidden");
         }
         agentBubble = null;
         sendBtn.disabled = false;
@@ -1045,6 +1103,7 @@
   // them as "Error: ..."). Switching is blocked while a task runs —
   // the reply always lands in the chat it was sent from.
   var TRASH_ICON = '<svg class="btn-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M5.2 6.4 H18.8 M9.2 6.4 V4.6 a1.4 1.4 0 0 1 1.4 -1.4 h2.8 a1.4 1.4 0 0 1 1.4 1.4 V6.4 M6.6 6.4 L7.4 19.2 a1.6 1.6 0 0 0 1.6 1.4 h6 a1.6 1.6 0 0 0 1.6 -1.4 L17.4 6.4 M10 10.2 V16.6 M14 10.2 V16.6" fill="none" stroke="url(#voiceGrad)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  var PENCIL_ICON = '<svg class="btn-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M16.8 4.2 a1.9 1.9 0 0 1 2.7 0 l.3.3 a1.9 1.9 0 0 1 0 2.7 L8.6 18.4 L3.6 19.6 L4.8 14.6 Z M14.9 6.1 L17.9 9.1" fill="none" stroke="url(#voiceGrad)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
   function clearChatBubbles() {
     // Keep the static welcome bubble (first child); drop the rest.
@@ -1060,6 +1119,9 @@
     messages.forEach(function (m) {
       if (m.role !== "user" && m.role !== "agent") return;
       var text = m.text || "";
+      // So a restored error reply's retry button still knows what to
+      // re-send after a page reload.
+      if (m.role === "user") lastUserText = text;
       var isError = m.role === "agent" && text.indexOf("Error: ") === 0;
       var bubble = addBubble(
         m.role,
@@ -1074,6 +1136,11 @@
         if (speakBtn) speakBtn.classList.remove("hidden");
         var copyBtn = bubble.parentElement.querySelector(".copy-btn");
         if (copyBtn) copyBtn.classList.remove("hidden");
+        // A restored error reply keeps its retry button.
+        if (isError) {
+          var retryBtn = bubble.parentElement.querySelector(".retry-btn");
+          if (retryBtn) retryBtn.classList.remove("hidden");
+        }
       }
     });
     scrollChat();
@@ -1157,7 +1224,10 @@
   function renderChatsList() {
     chatsList.innerHTML = "";
     if (!conversations.length) {
-      chatsList.innerHTML = '<p class="steps-empty">No chats yet — start a new one.</p>';
+      chatsList.innerHTML = '<p class="steps-empty">' +
+        (chatSearchQuery
+          ? "No chats match your search."
+          : "No chats yet — start a new one.") + "</p>";
       return;
     }
     conversations.forEach(function (c) {
@@ -1171,6 +1241,16 @@
         '<span class="chat-item-meta">' + escapeHtml(formatChatDate(c.updated_at)) +
         (c.message_count ? " · " + c.message_count + " messages" : "") + "</span>";
       main.addEventListener("click", function () { openConversation(c.id); });
+      var ren = document.createElement("button");
+      ren.type = "button";
+      ren.className = "chat-rename-btn";
+      ren.title = "Rename chat";
+      ren.setAttribute("aria-label", "Rename chat");
+      ren.innerHTML = PENCIL_ICON;
+      ren.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        renameConversation(c.id, c.title);
+      });
       var del = document.createElement("button");
       del.type = "button";
       del.className = "chat-del-btn";
@@ -1182,6 +1262,7 @@
         deleteConversation(c.id, c.title);
       });
       row.appendChild(main);
+      row.appendChild(ren);
       row.appendChild(del);
       chatsList.appendChild(row);
     });
@@ -1196,6 +1277,28 @@
         return conversations;
       })
       .catch(function () { return conversations; });
+  }
+
+  // Chats search: the server matches title + message text; an empty
+  // box goes back to the full list. Debounced so typing doesn't spam.
+  function searchChats(q) {
+    chatSearchQuery = (q || "").trim();
+    if (!chatSearchQuery) { loadConversations(); return; }
+    apiFetch("/conversations/search?q=" + encodeURIComponent(chatSearchQuery))
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        conversations = (d && d.conversations) || [];
+        renderChatsList();
+      })
+      .catch(function () { /* keep the current list on a hiccup */ });
+  }
+  if (chatsSearch) {
+    chatsSearch.addEventListener("input", function () {
+      if (chatSearchTimer) clearTimeout(chatSearchTimer);
+      chatSearchTimer = setTimeout(function () {
+        searchChats(chatsSearch.value);
+      }, 250);
+    });
   }
 
   function openConversation(id) {
@@ -1225,6 +1328,23 @@
       })
       .catch(function () {
         showToast("Couldn't create a new chat — is the server running?", true);
+      });
+  }
+
+  function renameConversation(id, title) {
+    var next = window.prompt("Rename chat:", title || "New chat");
+    if (next === null) return; // cancelled
+    next = next.trim();
+    if (!next || next === (title || "New chat")) return;
+    apiFetch("/conversations/" + id, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: next }),
+    })
+      .then(function (r) { return r.json(); })
+      .then(function () { return loadConversations(); })
+      .catch(function () {
+        showToast("Couldn't rename the chat — try again.", true);
       });
   }
 
@@ -1267,6 +1387,9 @@
   }
 
   chatsBtn.addEventListener("click", function () {
+    // Fresh open = full list (clear any leftover search text).
+    chatSearchQuery = "";
+    if (chatsSearch) chatsSearch.value = "";
     loadConversations();
     openModal(chatsModal);
   });
