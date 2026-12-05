@@ -38,6 +38,8 @@
   var settingsSave = document.getElementById("settingsSave");
   var settingsMsg = document.getElementById("settingsMsg");
   var setGeminiKey = document.getElementById("setGeminiKey");
+  var testGeminiBtn = document.getElementById("testGeminiBtn");
+  var testGeminiMsg = document.getElementById("testGeminiMsg");
   var setGeminiModel = document.getElementById("setGeminiModel");
   var setApproval = document.getElementById("setApproval");
   var setBrowser = document.getElementById("setBrowser");
@@ -129,7 +131,7 @@
     }, 3500);
   }
 
-  function addBubble(role, html, isError) {
+  function addBubble(role, html, isError, when) {
     var msg = document.createElement("div");
     msg.className = "msg " + role;
     var bubble = document.createElement("div");
@@ -138,9 +140,26 @@
     msg.appendChild(bubble);
     // Agent messages get a speaker button (hidden until the reply is final).
     if (role === "agent") attachSpeakButton(msg, bubble);
+    // Every message gets a copy button (agent's stays hidden until the
+    // reply is final, like the speaker button).
+    attachCopyButton(msg, bubble, role === "agent");
+    // HH:MM under the bubble — the stored time for history messages,
+    // render time for fresh ones.
+    var timeEl = document.createElement("div");
+    timeEl.className = "msg-time";
+    timeEl.textContent = formatMsgTime(when);
+    msg.appendChild(timeEl);
     messagesEl.appendChild(msg);
     scrollChat();
     return bubble;
+  }
+
+  // "14:05" from an ISO timestamp (history) or right now (fresh).
+  function formatMsgTime(when) {
+    var d = when ? new Date(when) : new Date();
+    if (isNaN(d.getTime())) d = new Date();
+    function pad(n) { return (n < 10 ? "0" : "") + n; }
+    return pad(d.getHours()) + ":" + pad(d.getMinutes());
   }
 
   // ---- Voice: mic input + spoken replies (fully client-side, free) ----
@@ -345,6 +364,64 @@
     return btn;
   }
 
+  // ---- Copy button on every message ----
+  // Copies the message text (the plain text, not the HTML). Uses the
+  // Clipboard API where available (secure contexts: localhost/https),
+  // with a textarea fallback for plain-http phone access. The icon
+  // flips to a check for a moment so the tap clearly registered.
+  var COPY_SVG = '<svg class="voice-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><rect x="9" y="9" width="10.5" height="10.5" rx="2.6" fill="none" stroke="url(#voiceGrad)" stroke-width="1.8"/><path d="M5.5 15 H5.3 a1.8 1.8 0 0 1 -1.8 -1.8 V5.3 a1.8 1.8 0 0 1 1.8 -1.8 h7.9 a1.8 1.8 0 0 1 1.8 1.8 V5.5" fill="none" stroke="url(#voiceGrad)" stroke-width="1.8" stroke-linecap="round"/></svg>';
+  var COPIED_SVG = '<svg class="voice-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M5 12.6 l4.4 4.4 L19 7.4" fill="none" stroke="url(#voiceGrad)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+  function copyTextFallback(text) {
+    // Clipboard API needs a secure context; on plain-http LAN access
+    // (phone on same Wi-Fi) it may be missing — textarea + execCommand
+    // still works there.
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    return ok;
+  }
+
+  function copyBubbleText(bubbleEl, btn) {
+    var text = bubbleEl.dataset.copyText || bubbleEl.innerText || "";
+    text = text.trim();
+    if (!text) return;
+    function done(ok) {
+      if (ok) {
+        btn.innerHTML = COPIED_SVG;
+        setTimeout(function () { btn.innerHTML = COPY_SVG; }, 1200);
+        showToast("Copied");
+      } else {
+        showToast("Couldn't copy — long-press the message to copy it.", true);
+      }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text)
+        .then(function () { done(true); })
+        .catch(function () { done(copyTextFallback(text)); });
+    } else {
+      done(copyTextFallback(text));
+    }
+  }
+
+  function attachCopyButton(msgEl, bubbleEl, startHidden) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "copy-btn" + (startHidden ? " hidden" : "");
+    btn.innerHTML = COPY_SVG;
+    btn.title = "Copy";
+    btn.setAttribute("aria-label", "Copy message");
+    btn.addEventListener("click", function () { copyBubbleText(bubbleEl, btn); });
+    msgEl.appendChild(btn);
+    return btn;
+  }
+
   // v0.8.3: the header has no model subtitle anymore (brain info
   // lives in the Status panel) — only the online/offline pill.
   function setStatus(online) {
@@ -378,6 +455,11 @@
   });
   document.addEventListener("keydown", function (e) {
     if (e.key === "Escape") closeAllModals();
+    // Ctrl+K (Cmd+K on Mac) = new chat, from anywhere in the app.
+    if ((e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "K")) {
+      e.preventDefault();
+      newConversation();
+    }
   });
 
   // ---- Settings ----
@@ -453,6 +535,30 @@
   });
   settingsClose.addEventListener("click", function () { closeModal(settingsModal); });
   settingsSave.addEventListener("click", saveSettings);
+
+  // "Test key": one tiny Gemini call with the SAVED key (server-side),
+  // so the user knows the key works before starting a task. The result
+  // shows inline under the button — green when Google accepts the key.
+  function testGeminiKey() {
+    testGeminiBtn.disabled = true;
+    testGeminiBtn.textContent = "Testing…";
+    testGeminiMsg.classList.add("hidden");
+    apiFetch("/settings/test-gemini", { method: "POST" })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        testGeminiMsg.textContent = (d && d.message) || "Test finished.";
+        testGeminiMsg.className = "field-hint test-key-msg " + (d && d.ok ? "ok" : "error");
+      })
+      .catch(function () {
+        testGeminiMsg.textContent = "Couldn't run the test — is the server running?";
+        testGeminiMsg.className = "field-hint test-key-msg error";
+      })
+      .finally(function () {
+        testGeminiBtn.disabled = false;
+        testGeminiBtn.textContent = "Test key";
+      });
+  }
+  testGeminiBtn.addEventListener("click", testGeminiKey);
 
   // Auto-speak is a browser-only preference (like the API token) — it
   // saves to localStorage immediately, not via the server Save button.
@@ -795,8 +901,11 @@
       // Final reply: enable its speaker button, and read it aloud if
       // auto-speak is on (done replies only — not errors).
       agentBubble.dataset.speakText = text;
+      agentBubble.dataset.copyText = text;
       var speakBtn = agentBubble.parentElement.querySelector(".speak-btn");
       if (speakBtn) speakBtn.classList.remove("hidden");
+      var copyBtn = agentBubble.parentElement.querySelector(".copy-btn");
+      if (copyBtn) copyBtn.classList.remove("hidden");
       if (task.status === "done" && autoSpeakEnabled()) speakText(text, speakBtn);
     }
     agentBubble = null;
@@ -873,7 +982,8 @@
     if (!text || currentTaskId) return;
     stopSpeaking(); // a new message silences the previous reply
 
-    addBubble("user", "<p>" + escapeHtml(text).replace(/\n/g, "<br>") + "</p>");
+    var userBubble = addBubble("user", "<p>" + escapeHtml(text).replace(/\n/g, "<br>") + "</p>");
+    userBubble.dataset.copyText = text;
     agentBubble = addBubble(
       "agent",
       '<span class="spinner"></span>Working…<div class="step-line"></div>'
@@ -913,8 +1023,11 @@
           agentBubble.innerHTML = "<p>" + escapeHtml(errText) + "</p>";
           agentBubble.classList.add("error");
           agentBubble.dataset.speakText = errText;
+          agentBubble.dataset.copyText = errText;
           var errSpeakBtn = agentBubble.parentElement.querySelector(".speak-btn");
           if (errSpeakBtn) errSpeakBtn.classList.remove("hidden");
+          var errCopyBtn = agentBubble.parentElement.querySelector(".copy-btn");
+          if (errCopyBtn) errCopyBtn.classList.remove("hidden");
         }
         agentBubble = null;
         sendBtn.disabled = false;
@@ -951,12 +1064,16 @@
       var bubble = addBubble(
         m.role,
         "<p>" + escapeHtml(text).replace(/\n/g, "<br>") + "</p>",
-        isError
+        isError,
+        m.created_at
       );
+      bubble.dataset.copyText = text;
       if (m.role === "agent") {
         bubble.dataset.speakText = text;
         var speakBtn = bubble.parentElement.querySelector(".speak-btn");
         if (speakBtn) speakBtn.classList.remove("hidden");
+        var copyBtn = bubble.parentElement.querySelector(".copy-btn");
+        if (copyBtn) copyBtn.classList.remove("hidden");
       }
     });
     scrollChat();
@@ -1004,22 +1121,24 @@
             title = c.title;
           }
         });
-        var lines = ["# " + title, "",
-          "Exported from Linda on " + new Date().toLocaleString() + ".", ""];
+        // Plain text, one "Role (HH:MM): text" line per message —
+        // opens anywhere, pastes anywhere.
+        var lines = ["Linda chat — " + title,
+          "Exported on " + new Date().toLocaleString() + ".", ""];
         messages.forEach(function (m) {
           var who = m.role === "user" ? "You" : "Linda";
-          var when = m.created_at ? " — " + formatChatDate(m.created_at) : "";
-          lines.push("## " + who + when, "", String(m.text || ""), "");
+          var when = m.created_at ? " (" + formatMsgTime(m.created_at) + ")" : "";
+          lines.push(who + when + ": " + String(m.text || ""), "");
         });
-        var blob = new Blob([lines.join("\n")], { type: "text/markdown" });
+        var blob = new Blob([lines.join("\n")], { type: "text/plain" });
         var a = document.createElement("a");
         a.href = URL.createObjectURL(blob);
-        a.download = "linda-chat-" + exportFileStamp(new Date()) + ".md";
+        a.download = "linda-chat-" + exportFileStamp(new Date()) + ".txt";
         document.body.appendChild(a);
         a.click();
         a.remove();
         setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
-        showToast("Chat exported as .md");
+        showToast("Chat exported as .txt");
       })
       .catch(function () {
         showToast("Couldn't export the chat — try again.", true);
@@ -1378,13 +1497,20 @@
   loadHealth(true); // Auto-show the Status panel on first run if broken.
   initConversations(); // side chats: open the most recent chat + its history.
   checkMessagingPending(); // Show the secure box if a setup is waiting.
-  // The static welcome bubble gets its speaker button too.
+  // The static welcome bubble gets its speaker + copy buttons too.
   (function () {
     var welcome = messagesEl.querySelector(".msg.agent .bubble");
     if (welcome) {
       welcome.dataset.speakText = welcome.innerText || "";
+      welcome.dataset.copyText = welcome.innerText || "";
       var btn = attachSpeakButton(welcome.parentElement, welcome);
       if (btn) btn.classList.remove("hidden");
+      var copyBtn = attachCopyButton(welcome.parentElement, welcome, false);
+      if (copyBtn) copyBtn.classList.remove("hidden");
+      var welcomeTime = document.createElement("div");
+      welcomeTime.className = "msg-time";
+      welcomeTime.textContent = formatMsgTime(null);
+      welcome.parentElement.appendChild(welcomeTime);
     }
   })();
   inputEl.focus();
