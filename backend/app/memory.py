@@ -185,6 +185,37 @@ def list_conversations():
         ]
 
 
+def search_conversations(query: str):
+    """Conversations whose title or any message matches the query
+    (case-insensitive substring), most recently active first, with
+    message counts — same shape as list_conversations. An empty
+    query returns every conversation."""
+    q = (query or "").strip()
+    if not q:
+        return list_conversations()
+    # Escape LIKE wildcards so % and _ in the query match literally.
+    like = ("%" + q.replace("\\", "\\\\")
+            .replace("%", "\\%").replace("_", "\\_") + "%")
+    init_db()
+    with _conn() as conn:
+        return [
+            dict(r)
+            for r in conn.execute(
+                """SELECT c.id, c.title, c.created_at, c.updated_at,
+                          COUNT(m.id) AS message_count
+                   FROM conversations c
+                   LEFT JOIN messages m ON m.conversation_id = c.id
+                   WHERE c.title LIKE ? ESCAPE '\\'
+                      OR EXISTS (SELECT 1 FROM messages mm
+                                 WHERE mm.conversation_id = c.id
+                                   AND mm.text LIKE ? ESCAPE '\\')
+                   GROUP BY c.id
+                   ORDER BY c.updated_at DESC, c.id DESC""",
+                (like, like),
+            )
+        ]
+
+
 def get_conversation(conversation_id: int):
     """One conversation row as a dict, or None."""
     init_db()
