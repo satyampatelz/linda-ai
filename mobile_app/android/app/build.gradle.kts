@@ -21,8 +21,9 @@ android {
         applicationId = "com.linda.agent"
         minSdk = flutter.minSdkVersion
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.3.0"
+        // Version comes from pubspec.yaml (version: x.y.z+build) — single source.
+        versionCode = flutter.versionCode
+        versionName = flutter.versionName
     }
 
     buildTypes {
