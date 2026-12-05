@@ -8,9 +8,9 @@ server**, so a task started on one also shows up on the other.
 
 | Tab | What it does |
 |-----|---------------|
-| **Chat** | Talk to the agent — live steps, approval card, Stop button, **mic button (speak to type)** and a **speaker badge on agent messages (tap to hear the reply)** |
+| **Chat** | Talk to the agent — live steps, approval card, Stop button, **browser panel (Open browser / Stop task / Take control)**, **mic button (speak to type)** and a **speaker badge on agent messages (tap to hear the reply)** |
 | **Tasks** | List of past tasks + detail (steps, result) |
-| **Settings** | Server URL + API token (saved only on this phone), brain (Ollama/Gemini), Gemini key, approval mode, browser, max steps, **auto-speak** |
+| **Settings** | Server URL + API token (saved only on this phone), **Brain — Google Gemini (API key + model name)**, approval mode, browser, max steps, **auto-speak** |
 | **Status** | Server health checks, with an English fix under each failure |
 
 **There is no language setting** — the agent works out by itself which
@@ -58,6 +58,10 @@ Setup guide: `MESSAGING_SETUP.md`.
 
 > **Needed:** internet + ~10 GB free disk. Once setup is done, each time
 > you just run `flutter build apk`.
+
+**App facts:** package name `com.linda.agent`; app version comes from
+`pubspec.yaml` (`version: 0.11.0+16` — the `+16` is the build number);
+needs **Flutter ≥ 3.38** (Dart `^3.9.0`, as pinned in `pubspec.yaml`).
 
 ### Step 1 — Install the Flutter SDK
 
@@ -135,11 +139,11 @@ flutter build apk --release
 lib/
   main.dart        App entry + bottom nav (Chat / Tasks / Settings / Status)
   theme.dart       Light Colourful theme (PWA-like gradient + glass bubbles) + LindaIcon (custom SVG icons)
-  api.dart         Backend HTTP calls (/chat, /tasks, /settings, /health…)
+  api.dart         Backend HTTP calls (/chat, /tasks, /settings, /health, /browser/…)
   storage.dart     Server URL + API token + auto-speak pref (flutter_secure_storage)
   voice.dart       Mic input + spoken replies (speech_to_text + flutter_tts)
   screens/
-    chat_screen.dart      Chat + live steps + approval + voice (v0.5: demo chips removed)
+    chat_screen.dart      Chat + live steps + approval + voice + browser panel (v0.11: Open browser / Stop task / Take control)
     tasks_screen.dart     Task list + detail
     settings_screen.dart  Server + brain settings + auto-speak (no language option)
     status_screen.dart    Health checks + English fix hints
