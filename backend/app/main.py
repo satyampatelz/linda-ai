@@ -12,6 +12,7 @@ API:
   GET  /config                  active model/approval mode (no secrets)
   GET  /settings                current settings (Gemini key masked)
   POST /settings                save settings to .env, applied live, no restart
+  POST /settings/test-gemini    one tiny Gemini call — is the saved key valid?
   POST /chat        {"message"} start a task, returns {"task_id"}
   GET  /chat/history        saved chat transcript (v0.9 — the chat
                             survives closing and reopening the app)
@@ -323,6 +324,17 @@ def update_settings(req: SettingsRequest):
         "message": "Settings saved — applied without a restart.",
         "settings": settings.public_dict(),
     }
+
+
+@app.post("/settings/test-gemini")
+def test_gemini_key():
+    """Settings "Test key" button: one tiny Gemini call with the saved
+    key (models list — no generation quota spent). Always answers 200
+    with {"ok", "message"} — a rejected key is a test result, not a
+    server error. Under /settings, so the API-token middleware covers
+    it on cloud servers."""
+    ok, message = brain.test_key()
+    return {"ok": ok, "message": message}
 
 
 @app.post("/chat")
