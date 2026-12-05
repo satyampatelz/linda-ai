@@ -174,6 +174,32 @@ class LindaTask {
       status == 'done' || status == 'error' || status == 'stopped';
 }
 
+class ConnectionStatus {
+  ConnectionStatus({
+    required this.id,
+    required this.name,
+    required this.status,
+    required this.detail,
+    required this.hint,
+  });
+
+  factory ConnectionStatus.fromJson(Map<String, dynamic> j) {
+    return ConnectionStatus(
+      id: (j['id'] as String?) ?? '',
+      name: (j['name'] as String?) ?? '',
+      status: (j['status'] as String?) ?? 'not_connected',
+      detail: (j['detail'] as String?) ?? '',
+      hint: (j['hint'] as String?) ?? '',
+    );
+  }
+
+  final String id; // whatsapp | instagram | gmail
+  final String name;
+  final String status; // connected | incomplete | not_connected
+  final String detail;
+  final String hint;
+}
+
 class HealthCheck {
   HealthCheck({
     required this.id,
@@ -441,6 +467,15 @@ class ApiClient {
         .map((c) => HealthCheck.fromJson(c as Map<String, dynamic>))
         .toList();
     return (data['all_ok'] as bool? ?? false, checks);
+  }
+
+  /// WhatsApp / Instagram / Gmail connection state (GET /connections).
+  /// status is "connected" | "incomplete" | "not_connected".
+  Future<List<ConnectionStatus>> getConnections() async {
+    final data = await _get('/connections') as Map<String, dynamic>;
+    return ((data['connections'] as List?) ?? [])
+        .map((c) => ConnectionStatus.fromJson(c as Map<String, dynamic>))
+        .toList();
   }
 
   Future<AppSettings> getSettings() async {
