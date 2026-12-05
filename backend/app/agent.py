@@ -410,7 +410,33 @@ def _stop_now(task_id: str, user_message: str) -> bool:
     if the loop should exit."""
     if not task_store.stop_requested(task_id):
         return False
-    msg = "Task stopped — the steps so far are shown above."
+    # Build a plain-language summary of what was done before stopping.
+    task = task_store.get(task_id)
+    steps = task.get("steps", []) if task else []
+    # Filter to actual tool steps (not finish/wait markers).
+    done_steps = [
+        s for s in steps
+        if s.get("action") not in ("finish", "browser_wait")
+    ]
+    if done_steps:
+        # Summarize each completed step briefly.
+        summaries = []
+        for s in done_steps:
+            action = s.get("action", "step")
+            args = s.get("args") or {}
+            # Pick the most informative arg to show.
+            detail = ""
+            if "path" in args:
+                detail = f" ({args['path']})"
+            elif "url" in args:
+                detail = f" ({args['url']})"
+            elif "selector" in args:
+                detail = f" ({args['selector']})"
+            summaries.append(f"{action}{detail}")
+        done_text = "; ".join(summaries)
+        msg = f"Task stopped by user. Done so far: {done_text}. Nothing else was run."
+    else:
+        msg = "Task stopped by user. No steps were completed before stopping."
     task_store.stop(task_id, msg)
     memory.log_task(task_id, redact_otp_text(user_message), msg, "stopped")
     return True

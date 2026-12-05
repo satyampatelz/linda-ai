@@ -153,7 +153,6 @@ def _chat_gemini(messages: list, temperature: float, timeout: int) -> str:
     candidates = [settings.gemini_model] + [
         m for m in GEMINI_FALLBACK_MODELS if m != settings.gemini_model
     ]
-    last_404_model = None
     last_problem = None
     for model in candidates:
         url = f"{GEMINI_API_URL}/{model}:generateContent"
@@ -196,7 +195,6 @@ def _chat_gemini(messages: list, temperature: float, timeout: int) -> str:
                 logger.warning(
                     "Gemini model %s returned 404; trying next candidate", model
                 )
-                last_404_model = model
                 break
             if resp.status_code == 400:
                 raise BrainError(
