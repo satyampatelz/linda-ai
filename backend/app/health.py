@@ -15,11 +15,18 @@ import shutil
 import subprocess
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
 
 from .config import settings
+
+# When this process started — recorded once at import, so the Health
+# panel can show uptime. started_at is UTC ISO-8601; uptime_seconds is
+# derived from the monotonic clock (immune to wall-clock changes).
+_PROCESS_STARTED_AT = datetime.now(timezone.utc)
+_PROCESS_STARTED_MONOTONIC = time.monotonic()
 
 _GEMINI_CACHE = {"at": 0.0, "result": None}
 _GEMINI_CACHE_TTL = 60.0
@@ -293,5 +300,7 @@ def run_all_checks() -> dict:
         "provider": "gemini",
         "model": settings.gemini_model,
         "gemini_key_set": bool(settings.gemini_api_key),
+        "uptime_seconds": int(time.monotonic() - _PROCESS_STARTED_MONOTONIC),
+        "started_at": _PROCESS_STARTED_AT.isoformat(),
         "checks": checks,
     }
