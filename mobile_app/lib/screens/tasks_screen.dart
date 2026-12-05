@@ -46,7 +46,7 @@ class _TasksScreenState extends State<TasksScreen> {
     }
   }
 
-  Color _statusColor(String status) {
+  Color _statusColor(BuildContext context, String status) {
     switch (status) {
       case 'done':
         return LindaTheme.green;
@@ -56,7 +56,7 @@ class _TasksScreenState extends State<TasksScreen> {
       case 'waiting_approval':
         return LindaTheme.accent;
       default:
-        return LindaTheme.muted;
+        return LindaTheme.mutedFor(context);
     }
   }
 
@@ -101,13 +101,13 @@ class _TasksScreenState extends State<TasksScreen> {
       );
     }
     if (_tasks.isEmpty) {
-      return const Center(
+      return Center(
         child: Padding(
           padding: EdgeInsets.all(24),
           child: Text(
             'No tasks yet.\nAsk for something in Chat — it will show up here.',
             textAlign: TextAlign.center,
-            style: TextStyle(color: LindaTheme.muted),
+            style: TextStyle(color: LindaTheme.mutedFor(context)),
           ),
         ),
       );
@@ -137,13 +137,16 @@ class _TasksScreenState extends State<TasksScreen> {
                   vertical: 5,
                 ),
                 decoration: BoxDecoration(
-                  color: _statusColor(t.status).withValues(alpha: 0.12),
+                  color: _statusColor(
+                    context,
+                    t.status,
+                  ).withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(999),
                 ),
                 child: Text(
                   _statusLabel(t.status),
                   style: TextStyle(
-                    color: _statusColor(t.status),
+                    color: _statusColor(context, t.status),
                     fontSize: 12,
                     fontWeight: FontWeight.w600,
                   ),
@@ -185,20 +188,20 @@ class _TaskDetailScreen extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text(
+                      Text(
                         'Kaam',
                         style: TextStyle(
-                          color: LindaTheme.muted,
+                          color: LindaTheme.mutedFor(context),
                           fontSize: 12,
                         ),
                       ),
                       const SizedBox(height: 2),
                       Text(task.message, style: const TextStyle(fontSize: 16)),
                       const SizedBox(height: 10),
-                      const Text(
+                      Text(
                         'Status',
                         style: TextStyle(
-                          color: LindaTheme.muted,
+                          color: LindaTheme.mutedFor(context),
                           fontSize: 12,
                         ),
                       ),
@@ -209,10 +212,10 @@ class _TaskDetailScreen extends StatelessWidget {
                       ),
                       if (task.result != null) ...[
                         const SizedBox(height: 10),
-                        const Text(
+                        Text(
                           'Result',
                           style: TextStyle(
-                            color: LindaTheme.muted,
+                            color: LindaTheme.mutedFor(context),
                             fontSize: 12,
                           ),
                         ),
@@ -221,10 +224,10 @@ class _TaskDetailScreen extends StatelessWidget {
                       ],
                       if (task.error != null) ...[
                         const SizedBox(height: 10),
-                        const Text(
+                        Text(
                           'Error',
                           style: TextStyle(
-                            color: LindaTheme.muted,
+                            color: LindaTheme.mutedFor(context),
                             fontSize: 12,
                           ),
                         ),
@@ -266,8 +269,8 @@ class _TaskDetailScreen extends StatelessWidget {
                           const SizedBox(height: 2),
                           Text(
                             s.thought,
-                            style: const TextStyle(
-                              color: LindaTheme.muted,
+                            style: TextStyle(
+                              color: LindaTheme.mutedFor(context),
                               fontSize: 12,
                             ),
                           ),
