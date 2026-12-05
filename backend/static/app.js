@@ -455,11 +455,13 @@
     return btn;
   }
 
-  // v0.8.3: the header has no model subtitle anymore (brain info
-  // lives in the Status panel) — only the online/offline pill.
+  // Premium header: green "Ready" pill + "Gemini • Online" under the
+  // name while the server answers; grey "Offline" when it does not.
+  var brandSub = document.getElementById("brandSub");
   function setStatus(online) {
-    statusPill.textContent = online ? "● online" : "● offline";
+    statusPill.textContent = online ? "● Ready" : "● Offline";
     statusPill.className = "pill " + (online ? "pill-on" : "pill-off");
+    if (brandSub) brandSub.textContent = online ? "Gemini • Online" : "Offline";
   }
 
   // ---- Health / status line ----
@@ -518,6 +520,83 @@
       });
   }
 
+  // ---- Connections card (Settings) ----
+  // Reads GET /connections — the same health checks the Status panel
+  // uses. WhatsApp/Instagram "Connect" opens the existing in-chat
+  // secure box for that platform; Gmail "Connect" shows the one-time
+  // terminal auth steps (Gmail has no in-app OAuth button).
+  var connectionsList = document.getElementById("connectionsList");
+  var CONN_STATUS = {
+    connected: { label: "Connected", cls: "conn-ok" },
+    incomplete: { label: "Setup incomplete", cls: "conn-fail" },
+    not_connected: { label: "Not connected", cls: "conn-skip" },
+  };
+  var CONN_FIELDS = ["token", "target_id", "verify_token", "app_secret"];
+
+  function loadConnections() {
+    if (!connectionsList) return;
+    connectionsList.innerHTML = '<p class="steps-empty">Loading connections…</p>';
+    apiFetch("/connections")
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        var list = (d && d.connections) || [];
+        if (list.length === 0) {
+          connectionsList.innerHTML = '<p class="steps-empty">Couldn\'t load connections.</p>';
+          return;
+        }
+        connectionsList.innerHTML = "";
+        list.forEach(function (c) {
+          var meta = CONN_STATUS[c.status] || CONN_STATUS.not_connected;
+          var row = document.createElement("div");
+          row.className = "conn-row";
+          var name = document.createElement("div");
+          name.className = "conn-name";
+          name.textContent = c.name;
+          var pill = document.createElement("span");
+          pill.className = "conn-pill " + meta.cls;
+          pill.textContent = meta.label;
+          var head = document.createElement("div");
+          head.className = "conn-head";
+          head.appendChild(name);
+          head.appendChild(pill);
+          row.appendChild(head);
+          if (c.detail) {
+            var detail = document.createElement("p");
+            detail.className = "conn-detail";
+            detail.textContent = c.detail;
+            row.appendChild(detail);
+          }
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn btn-conn";
+          btn.textContent = c.status === "connected" ? "Manage" : "Connect";
+          btn.addEventListener("click", function () {
+            if (c.id === "gmail") {
+              var hint = row.querySelector(".conn-hint");
+              if (hint) { hint.classList.toggle("hidden"); return; }
+              var h = document.createElement("p");
+              h.className = "conn-hint";
+              h.textContent = "One-time setup: in the project folder (venv active) run: python -m backend.app.gmail.auth — Google's consent screen opens, click Allow once. Full steps are in GMAIL_SETUP.md.";
+              row.appendChild(h);
+              return;
+            }
+            closeModal(settingsModal);
+            var key = secureCardKey(c.id, CONN_FIELDS);
+            if (!shownSecureCards[key] && !dismissedSecureCards[key]) {
+              renderSecureCard(c.id, CONN_FIELDS, key);
+            } else {
+              showToast("The secure box for " + c.name + " is already open in the chat.");
+            }
+          });
+          row.appendChild(btn);
+          connectionsList.appendChild(row);
+        });
+      })
+      .catch(function () {
+        connectionsList.innerHTML = '<p class="steps-empty">Couldn\'t load connections — is the server running?</p>';
+      });
+  }
+
   function saveSettings() {
     // Server API token lives in this browser only — never sent to /settings.
     setToken(setApiToken.value.trim());
@@ -564,6 +643,7 @@
 
   settingsBtn.addEventListener("click", function () {
     loadSettings();
+    loadConnections();
     openModal(settingsModal);
   });
   settingsClose.addEventListener("click", function () { closeModal(settingsModal); });
