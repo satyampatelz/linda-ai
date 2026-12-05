@@ -406,7 +406,7 @@ def test_pwa_voice_wiring():
                  "Listening…", "autoSpeakEnabled"):
         assert want in js, f"app.js missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v25" in sw, "service worker cache not bumped to v25"
+    assert "linda-shell-v26" in sw, "service worker cache not bumped to v26"
     # The Flutter app declares the voice packages.
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "speech_to_text:" in pubspec, "pubspec missing speech_to_text"
@@ -1402,7 +1402,7 @@ def test_browser_panel_buttons_wiring():
     for want in (".btn-open", ".btn-stop-task"):
         assert want in css, f"style.css missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v25" in sw, "service worker cache not bumped to v25"
+    assert "linda-shell-v26" in sw, "service worker cache not bumped to v26"
     dart = "".join(
         p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
     )
@@ -3017,7 +3017,7 @@ def test_pwa_header_logo():
     Flutter): index.html uses an <img class="logo"> pointing at
     /icons/icon-192.png (the plain "L" div is gone), the .logo CSS
     fits an image (object-fit), Flutter's LindaLogo renders
-    assets/icon.png, and the service-worker cache is v25 so installed
+    assets/icon.png, and the service-worker cache is v26 so installed
     PWAs pick the new shell up."""
     static = ROOT / "backend" / "static"
     html = (static / "index.html").read_text()
@@ -3029,12 +3029,81 @@ def test_pwa_header_logo():
     assert ".logo {" in css and "object-fit: cover" in css, \
         "style.css .logo is not image-ready"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v25" in sw, "service worker cache not bumped to v25"
+    assert "linda-shell-v26" in sw, "service worker cache not bumped to v26"
     dart = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
     assert "Image.asset(" in dart and "'assets/icon.png'" in dart, \
         "Flutter LindaLogo does not use the app icon asset"
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "assets/icon.png" in pubspec, "pubspec missing icon asset"
+
+
+def test_premium_header():
+    """Premium header + polish (approved mockup): the PWA header has a
+    "Gemini • Online" subtitle under the name and a green "● Ready"
+    pill while the server answers; the user bubble is a rich blue
+    gradient with white text; the composer input is 28px round with a
+    48px gradient send button; the browser panel is a larger 18px
+    card. Flutter mirrors it: AppBar subtitle + Ready pill, rich-blue
+    user bubble gradient, white user text."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    for want in ('id="brandSub"', "Gemini • Online", 'id="statusPill"'):
+        assert want in html, f"index.html missing premium header {want!r}"
+    js = (static / "app.js").read_text()
+    assert '● Ready' in js and 'brandSub' in js, \
+        "app.js does not set the Ready pill / subtitle"
+    css = (static / "style.css").read_text()
+    for want in (".brand-sub", ".pill-on { color: #15803d; background: #dcfce7",
+                 "--user-bubble: linear-gradient(135deg, #5b8def",
+                 ".msg.user .bubble {\n  background: var(--user-bubble);\n  color: #fff;",
+                 "border-radius: 28px", "width: 48px; height: 48px"):
+        assert want in css, f"style.css missing premium {want!r}"
+    dart_main = (ROOT / "mobile_app" / "lib" / "main.dart").read_text()
+    assert "Gemini • Online" in dart_main and "● Ready" in dart_main, \
+        "Flutter AppBar missing subtitle / Ready pill"
+    theme = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
+    assert "0xFF5B8DEF" in theme and "0xFF7C6CF0" in theme, \
+        "Flutter user bubble gradient is not the rich blue"
+    chat = (ROOT / "mobile_app" / "lib" / "screens" / "chat_screen.dart").read_text()
+    assert "isUser\n                                  ? Colors.white" in chat, \
+        "Flutter user bubble text is not white"
+
+
+def test_connections_endpoint():
+    """GET /connections (Settings Connections card): returns WhatsApp,
+    Instagram and Gmail with a status in connected/incomplete/
+    not_connected, reusing the existing health checks — no tokens in
+    the response. In this clean test env nothing is set up, so all
+    three honestly report not_connected. The PWA Settings modal has
+    the Connections section and the JS loader; Flutter has the same
+    endpoint client + Settings section."""
+    from fastapi.testclient import TestClient
+    from backend.app.main import app
+    c = TestClient(app)
+    r = c.get("/connections")
+    assert r.status_code == 200, r.status_code
+    conns = r.json()["connections"]
+    assert [x["id"] for x in conns] == ["whatsapp", "instagram", "gmail"], conns
+    for x in conns:
+        assert x["status"] in ("connected", "incomplete", "not_connected"), x
+        assert isinstance(x["detail"], str) and isinstance(x["hint"], str), x
+        # No secret values ever ride in this response — health checks
+        # only return labels and short detail/hint strings.
+    # Clean env: nothing connected — the card must say so, not fake it.
+    assert all(x["status"] == "not_connected" for x in conns), conns
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    for want in ('id="connectionsList"', "Connections"):
+        assert want in html, f"index.html missing Connections {want!r}"
+    js = (static / "app.js").read_text()
+    for want in ("loadConnections", '"/connections"', "renderSecureCard"):
+        assert want in js, f"app.js missing Connections wiring {want!r}"
+    api = (ROOT / "mobile_app" / "lib" / "api.dart").read_text()
+    assert "getConnections" in api and "ConnectionStatus" in api, \
+        "Flutter api.dart missing getConnections"
+    settings = (ROOT / "mobile_app" / "lib" / "screens" / "settings_screen.dart").read_text()
+    assert "_section('Connections')" in settings and "_connectionRow" in settings, \
+        "Flutter Settings missing the Connections section"
 
 
 def test_desktop_launcher():
@@ -3267,6 +3336,8 @@ if __name__ == "__main__":
     check("pwa_browser_screenshot_download",
           test_pwa_browser_screenshot_download)
     check("pwa_header_logo", test_pwa_header_logo)
+    check("premium_header", test_premium_header)
+    check("connections_endpoint", test_connections_endpoint)
     check("desktop_launcher", test_desktop_launcher)
     check("chat_history_ui_wiring", test_chat_history_ui_wiring)
     check("pwa_chat_history_renders", test_pwa_chat_history_renders)
