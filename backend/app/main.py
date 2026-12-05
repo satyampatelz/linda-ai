@@ -9,6 +9,7 @@ no separate frontend build step needed.
 API:
   GET  /health                  backend + model status (always public)
   GET  /health/detailed         setup checks (Gemini, git, browser…)
+  GET  /connections             WhatsApp / Instagram / Gmail status (from the same health checks)
   GET  /config                  active model/approval mode (no secrets)
   GET  /settings                current settings (Gemini key masked)
   POST /settings                save settings to .env, applied live, no restart
@@ -97,7 +98,7 @@ app.add_middleware(
 # because every API call behind it is protected.
 _PROTECTED_PREFIXES = ("/chat", "/conversations", "/tasks", "/settings",
                        "/memory", "/health/detailed", "/config",
-                       "/messaging", "/browser")
+                       "/messaging", "/browser", "/connections")
 
 
 class _ApiTokenMiddleware(BaseHTTPMiddleware):
@@ -291,6 +292,30 @@ def health_basic():
 @app.get("/health/detailed")
 def health_detailed():
     return health.run_all_checks()
+
+
+@app.get("/connections")
+def connections():
+    """WhatsApp / Instagram / Gmail connection state for the Settings
+    Connections card. Reuses the existing health checks — no new auth
+    flows, no tokens in the response. status is one of
+    "connected" (ok), "incomplete" (fail — started but missing
+    something) or "not_connected" (skip — not set up at all)."""
+    mapping = {"ok": "connected", "fail": "incomplete", "skip": "not_connected"}
+    out = []
+    for conn_id, name, check in (
+        ("whatsapp", "WhatsApp", health.check_whatsapp_autoreply()),
+        ("instagram", "Instagram", health.check_instagram_autoreply()),
+        ("gmail", "Gmail", health.check_gmail()),
+    ):
+        out.append({
+            "id": conn_id,
+            "name": name,
+            "status": mapping.get(check["status"], "not_connected"),
+            "detail": check.get("detail", ""),
+            "hint": check.get("hint", ""),
+        })
+    return {"connections": out}
 
 
 @app.get("/config")
