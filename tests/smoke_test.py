@@ -562,6 +562,86 @@ def test_settings_write_and_validate():
         assert resp.json()["detail"], resp.text
 
 
+def test_settings_test_gemini():
+    """Settings "Test key" button: POST /settings/test-gemini makes one
+    tiny Gemini call with the SAVED key and reports ok/error in plain
+    English. Stubbed Google endpoint — 200 for the good key, 403 for
+    any other; no key means no HTTP call at all. PWA wiring checked."""
+    import json as _json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+
+    from backend.app.config import settings
+
+    calls = {"n": 0}
+
+    class ModelsHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            calls["n"] += 1
+            key = parse_qs(urlparse(self.path).query).get("key", [""])[0]
+            if key == "good-test-key-123":
+                body = _json.dumps({"models": []}).encode()
+                self.send_response(200)
+            else:
+                body = b'{"error": "bad key"}'
+                self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ModelsHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    client = _client()
+    orig = (brain.GEMINI_API_URL, settings.gemini_api_key)
+    try:
+        brain.GEMINI_API_URL = f"http://127.0.0.1:{server.server_address[1]}"
+
+        # 1. Good saved key: ok + plain-English success.
+        settings.gemini_api_key = "good-test-key-123"
+        resp = client.post("/settings/test-gemini")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["ok"] is True, data
+        assert "Key works" in data["message"], data
+        assert "good-test-key-123" not in resp.text, "key echoed back!"
+
+        # 2. Bad saved key: ok False + rejection message (still 200 —
+        #    a rejected key is a test result, not a server error).
+        settings.gemini_api_key = "bad-test-key-456"
+        resp = client.post("/settings/test-gemini")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["ok"] is False, data
+        assert "rejected" in data["message"].lower(), data
+        assert "bad-test-key-456" not in resp.text, "key echoed back!"
+
+        # 3. No key: clean "not set" result, zero HTTP calls.
+        before = calls["n"]
+        settings.gemini_api_key = ""
+        resp = client.post("/settings/test-gemini")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["ok"] is False, data
+        assert "not set" in data["message"], data
+        assert calls["n"] == before, "HTTP call made without a key"
+    finally:
+        (brain.GEMINI_API_URL, settings.gemini_api_key) = orig
+        server.shutdown()
+
+    # PWA wiring: button in the Settings modal + handler in app.js.
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    assert 'id="testGeminiBtn"' in html, "index.html missing Test key button"
+    assert 'id="testGeminiMsg"' in html, "index.html missing test result line"
+    js = (static / "app.js").read_text()
+    for want in ("testGeminiKey", "/settings/test-gemini", "testGeminiBtn"):
+        assert want in js, f"app.js missing {want}"
+
+
 def test_task_stop():
     client = _client()
     step1_done = threading.Event()
@@ -1329,6 +1409,52 @@ def test_browser_panel_buttons_wiring():
     for want in ("Open browser", "Stop task", "browserStop",
                  "/browser/stop"):
         assert want in dart, f"Flutter missing {want}"
+
+
+def test_pwa_copy_button():
+    """Every chat bubble carries a copy button (PWA): addBubble attaches
+    it for both roles, the click copies via the Clipboard API with a
+    textarea fallback for plain-http LAN access, the icon flips to a
+    check as feedback, and the final text is stashed on the bubble
+    (copyText) at send/finish/history time."""
+    static = ROOT / "backend" / "static"
+    js = (static / "app.js").read_text()
+    for want in ("attachCopyButton", "copyBubbleText", "copyTextFallback",
+                 "navigator.clipboard", "dataset.copyText",
+                 'attachCopyButton(msg, bubble'):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    assert ".copy-btn" in css, "style.css missing .copy-btn"
+
+
+def test_pwa_message_timestamps():
+    """Every bubble shows an HH:MM time under it (PWA): addBubble
+    appends a .msg-time element, history messages pass their stored
+    created_at (UTC ISO from SQLite), fresh ones use render time, and
+    the CSS wraps the time onto its own subtle line under the bubble."""
+    static = ROOT / "backend" / "static"
+    js = (static / "app.js").read_text()
+    for want in ("formatMsgTime", "msg-time", "m.created_at"):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    assert ".msg-time" in css, "style.css missing .msg-time"
+    assert "flex-wrap: wrap" in css, "style.css .msg does not wrap the time under the bubble"
+
+
+def test_pwa_new_chat_shortcut():
+    """Ctrl+K (Cmd+K on Mac) starts a new chat from anywhere (PWA):
+    the keydown handler checks ctrlKey/metaKey + "k" and calls the
+    same newConversation() as the buttons, and the shortcut is hinted
+    in the header button's title + next to the Chats modal button."""
+    static = ROOT / "backend" / "static"
+    js = (static / "app.js").read_text()
+    for want in ("e.ctrlKey || e.metaKey", 'e.key === "k"', "newConversation()"):
+        assert want in js, f"app.js missing {want}"
+    html = (static / "index.html").read_text()
+    assert "New chat (Ctrl+K)" in html, "index.html missing shortcut hint"
+    assert "kbd-hint" in html, "index.html missing kbd hint chip"
+    css = (static / "style.css").read_text()
+    assert ".kbd-hint" in css, "style.css missing .kbd-hint"
 
 
 # --- v0.6: messaging (official Meta APIs, mock payloads only) ---
@@ -2823,11 +2949,12 @@ def test_chat_history_ui_wiring():
     js = (static / "app.js").read_text()
     for want in ("/chat/history", "loadChatHistory"):
         assert want in js, f"app.js missing {want}"
-    # Export chat: appbar button downloads the transcript as .md,
-    # reusing the same /chat/history endpoint (PWA only).
+    # Export chat: appbar button downloads the transcript as plain
+    # text ("You (HH:MM): ..." lines), reusing the same /chat/history
+    # endpoint (PWA only).
     html = (static / "index.html").read_text()
     assert 'id="exportChatBtn"' in html, "index.html missing export button"
-    for want in ("exportChat", "text/markdown"):
+    for want in ("exportChat", "text/plain", ".txt"):
         assert want in js, f"app.js missing {want}"
     dart_api = (ROOT / "mobile_app" / "lib" / "api.dart").read_text()
     assert "getChatHistory" in dart_api, "api.dart missing getChatHistory"
@@ -2906,6 +3033,12 @@ def test_pwa_chat_history_renders():
                 # History renders BELOW the welcome bubble.
                 assert body.index("Hey! I'm Linda") < body.index(
                     "render-probe-user-msg")
+                # Every bubble carries an HH:MM timestamp under it.
+                times = page.locator("#messages .msg-time").all_inner_texts()
+                assert len(times) >= 3, times  # welcome + 2 seeded
+                import re as _re
+                assert all(_re.fullmatch(r"\d{2}:\d{2}", t.strip())
+                           for t in times), times
                 browser.close()
         except Exception as e:  # noqa: BLE001
             if _skip_if_no_chromium(e):
@@ -2948,11 +3081,15 @@ if __name__ == "__main__":
     check("stop_feedback_message", test_stop_feedback_message)
     check("browser_stop_endpoint", test_browser_stop_endpoint)
     check("browser_panel_buttons_wiring", test_browser_panel_buttons_wiring)
+    check("pwa_copy_button", test_pwa_copy_button)
+    check("pwa_message_timestamps", test_pwa_message_timestamps)
+    check("pwa_new_chat_shortcut", test_pwa_new_chat_shortcut)
     check("kaggle_no_creds", test_kaggle_no_creds)
     check("browser_headless", test_browser_headless)
     check("health_endpoint", test_health_endpoint)
     check("settings_masking", test_settings_masking)
     check("settings_write_and_validate", test_settings_write_and_validate)
+    check("settings_test_gemini", test_settings_test_gemini)
     check("api_token_auth", test_api_token_auth)
     check("system_prompt_auto_language", test_system_prompt_auto_language)
     check("pwa_voice_wiring", test_pwa_voice_wiring)
