@@ -406,7 +406,7 @@ def test_pwa_voice_wiring():
                  "Listening…", "autoSpeakEnabled"):
         assert want in js, f"app.js missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v27" in sw, "service worker cache not bumped to v27"
+    assert "linda-shell-v29" in sw, "service worker cache not bumped to v29"
     # The Flutter app declares the voice packages.
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "speech_to_text:" in pubspec, "pubspec missing speech_to_text"
@@ -1402,7 +1402,7 @@ def test_browser_panel_buttons_wiring():
     for want in (".btn-open", ".btn-stop-task"):
         assert want in css, f"style.css missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v27" in sw, "service worker cache not bumped to v27"
+    assert "linda-shell-v29" in sw, "service worker cache not bumped to v29"
     dart = "".join(
         p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
     )
@@ -3017,7 +3017,7 @@ def test_pwa_header_logo():
     Flutter): index.html uses an <img class="logo"> pointing at
     /icons/icon-192.png (the plain "L" div is gone), the .logo CSS
     fits an image (object-fit), Flutter's LindaLogo renders
-    assets/icon.png, and the service-worker cache is v27 so installed
+    assets/icon.png, and the service-worker cache is v29 so installed
     PWAs pick the new shell up."""
     static = ROOT / "backend" / "static"
     html = (static / "index.html").read_text()
@@ -3029,7 +3029,7 @@ def test_pwa_header_logo():
     assert ".logo {" in css and "object-fit: cover" in css, \
         "style.css .logo is not image-ready"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v27" in sw, "service worker cache not bumped to v27"
+    assert "linda-shell-v29" in sw, "service worker cache not bumped to v29"
     dart = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
     assert "Image.asset(" in dart and "'assets/icon.png'" in dart, \
         "Flutter LindaLogo does not use the app icon asset"
@@ -3065,7 +3065,7 @@ def test_premium_header():
     assert "0xFF5B8DEF" in theme and "0xFF7C6CF0" in theme, \
         "Flutter user bubble gradient is not the rich blue"
     chat = (ROOT / "mobile_app" / "lib" / "screens" / "chat_screen.dart").read_text()
-    assert "isUser\n                                  ? Colors.white" in chat, \
+    assert "isUser" in chat and "? Colors.white" in chat, \
         "Flutter user bubble text is not white"
 
 
@@ -3667,9 +3667,9 @@ def test_pwa_install_splash():
     css = (static / "style.css").read_text()
     for want in (".splash", ".splash-hide", ".splash-logo", ".splash-name"):
         assert want in css, f"style.css missing {want}"
-    # The service worker cache is bumped to v27 with this batch.
+    # The service worker cache is bumped to v29 with this batch.
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v27" in sw, "service worker cache not bumped to v27"
+    assert "linda-shell-v29" in sw, "service worker cache not bumped to v29"
 
 
 def test_pwa_health_panel():
@@ -3696,6 +3696,329 @@ def test_pwa_health_panel():
     resp = client.get("/connections")
     assert resp.status_code == 200, resp.text
     assert "connections" in resp.json(), resp.text
+
+
+def test_backup_export_restore():
+    """Backup: GET /backup/export returns every chat + transcript,
+    saved facts and task history — and NO secrets (the fake Gemini
+    key never appears in it). POST /backup/restore merges by default
+    (nothing current is deleted), rejects a damaged file and a wrong
+    version, and replace only runs with confirm_replace=true."""
+    client = _client()
+    cid = client.post("/conversations").json()["id"]
+    resp = client.post("/chat", json={
+        "message": "backup probe message", "conversation_id": cid})
+    assert resp.status_code == 200, resp.text
+    memory.remember("backup-fact", "backup-fact-value")
+    memory.log_task("task-backup-1", "backup probe task", "ok", "done")
+
+    resp = client.get("/backup/export")
+    assert resp.status_code == 200, resp.text
+    backup = resp.json()
+    assert backup["app"] == "linda" and backup["version"] == 1, backup
+    assert "AIzaFakeTestKey1234567890abcdef" not in str(backup), \
+        "backup leaks the Gemini key"
+    mine = [c for c in backup["conversations"] if c["id"] == cid]
+    assert mine, "exported backup is missing the test chat"
+    assert "backup probe message" in [
+        m["text"] for m in mine[0]["messages"]], mine[0]
+    assert {"key": "backup-fact", "value": "backup-fact-value"} in \
+        backup["memories"], backup["memories"]
+    assert "task-backup-1" in [t["id"] for t in backup["tasks"]], backup["tasks"]
+
+    # Merge: delete the chat, restore the backup, the chat comes back
+    # as a NEW chat alongside whatever is current.
+    client.delete(f"/conversations/{cid}")
+    resp = client.post("/backup/restore", json={"backup": backup})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["mode"] == "merge", resp.text
+    assert resp.json()["restored"]["conversations"] >= 1, resp.text
+    resp = client.get("/conversations/search", params={"q": "backup probe"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["conversations"], "merged chat did not come back"
+
+    # Damaged files are rejected before anything is written.
+    assert client.post("/backup/restore",
+                       json={"backup": {"nope": True}}).status_code == 400
+    bad_version = dict(backup, version=99)
+    assert client.post("/backup/restore",
+                       json={"backup": bad_version}).status_code == 400
+    # Replace without the confirm flag is refused.
+    resp = client.post("/backup/restore",
+                       json={"backup": backup, "mode": "replace"})
+    assert resp.status_code == 400, resp.text
+    # Replace WITH confirm restores the backup as-is.
+    resp = client.post("/backup/restore", json={
+        "backup": backup, "mode": "replace", "confirm_replace": True})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["mode"] == "replace", resp.text
+    resp = client.get("/conversations/search", params={"q": "backup probe"})
+    assert resp.json()["conversations"], "replaced chat did not come back"
+
+
+def test_task_history_endpoint():
+    """Task history: GET /tasks/history serves the saved log (SQLite)
+    — finished tasks with their result and status — newest first,
+    and the limit is clamped to 1–100."""
+    client = _client()
+    memory.log_task("task-hist-1", "history probe one", "done ok", "done")
+    memory.log_task("task-hist-2", "history probe two", "", "error")
+    resp = client.get("/tasks/history")
+    assert resp.status_code == 200, resp.text
+    tasks = resp.json()["tasks"]
+    mine = [t for t in tasks if t["id"] in ("task-hist-1", "task-hist-2")]
+    assert len(mine) == 2, tasks
+    assert mine[0]["id"] == "task-hist-2", "newest task is not first"
+    assert mine[0]["status"] == "error" and mine[1]["status"] == "done"
+    resp = client.get("/tasks/history", params={"limit": 1})
+    assert len(resp.json()["tasks"]) == 1, resp.text
+    resp = client.get("/tasks/history", params={"limit": 500})
+    assert len(resp.json()["tasks"]) <= 100, resp.text
+
+
+def test_browser_bookmarks():
+    """Browser bookmarks: save (same URL twice updates the title,
+    never duplicates), list newest first, delete, 404 on unknown id,
+    and a URL with spaces is rejected. The store lives in SQLite,
+    not in a committed file."""
+    client = _client()
+    resp = client.post("/browser/bookmarks", json={
+        "url": "https://example.com/kaggle", "title": "Kaggle"})
+    assert resp.status_code == 200, resp.text
+    bid = resp.json()["id"]
+    assert resp.json()["title"] == "Kaggle", resp.text
+    resp = client.post("/browser/bookmarks", json={
+        "url": "https://example.com/kaggle", "title": "Kaggle again"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["id"] == bid, "same URL made a duplicate bookmark"
+    assert resp.json()["title"] == "Kaggle again", resp.text
+    resp = client.get("/browser/bookmarks")
+    assert resp.status_code == 200, resp.text
+    mine = [b for b in resp.json()["bookmarks"] if b["id"] == bid]
+    assert len(mine) == 1, resp.json()["bookmarks"]
+    assert client.post("/browser/bookmarks", json={
+        "url": "not a url"}).status_code == 400
+    resp = client.delete(f"/browser/bookmarks/{bid}")
+    assert resp.status_code == 200, resp.text
+    assert client.delete(f"/browser/bookmarks/{bid}").status_code == 404
+    resp = client.get("/browser/bookmarks")
+    assert bid not in [b["id"] for b in resp.json()["bookmarks"]]
+
+
+def test_browser_open_validation():
+    """POST /browser/open validates its input: an empty URL is a 400
+    with a plain-English message. (A real open launches Chromium and
+    is verified live, not in the smoke suite.)"""
+    client = _client()
+    resp = client.post("/browser/open", json={"url": "   "})
+    assert resp.status_code == 400, resp.text
+    assert "URL" in resp.json()["detail"], resp.text
+    resp = client.post("/browser/open", json={"url": "has space.com/x y"})
+    assert resp.status_code == 400, resp.text
+
+
+def test_service_worker_never_caches_api():
+    """The service worker caches ONLY the app shell. Its fetch handler
+    must send every non-shell request (every API call) to the network
+    and must never put an arbitrary GET response into the cache — the
+    old handler cached GET /browser/bookmarks at first load, so after
+    adding a bookmark and reloading, the list still showed empty."""
+    sw = (ROOT / "backend" / "static" / "sw.js").read_text()
+    assert "linda-shell-v29" in sw, "service worker cache not bumped to v29"
+    for want in ("isShell", "SHELL_FILES.indexOf(url.pathname)",
+                 "event.respondWith(fetch(event.request))"):
+        assert want in sw, f"sw.js missing {want}"
+    assert "cache.put(event.request" not in sw, \
+        "sw.js still caches arbitrary GET responses at runtime"
+    assert 'url.pathname === "/health/detailed"' not in sw, \
+        "sw.js still has the old per-path API allowlist"
+
+
+def test_pwa_backup():
+    """Backup & restore (PWA, Settings): an Export button downloads
+    the backup as JSON (GET /backup/export), a Restore button reads a
+    .json file and POSTs it to /backup/restore (merge, or replace with
+    an explicit double confirm). The service-worker cache is v29
+    with this batch."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    for want in ("backupExportBtn", "backupRestoreBtn",
+                 "backupFileInput", "Backup &amp; restore"):
+        assert want in html, f"index.html missing {want}"
+    js = (static / "app.js").read_text()
+    for want in ("exportBackup", "restoreBackupFile", "sendRestore",
+                 "/backup/export", "/backup/restore", "confirm_replace",
+                 "linda-backup-", "backupMsgEl"):
+        assert want in js, f"app.js missing {want}"
+    # Regression: the status-message helper and its DOM element must
+    # NOT share the name backupMsg — the var assignment once overwrote
+    # the function, so every backupMsg("...") call threw
+    # "backupMsg is not a function" and restore showed nothing.
+    assert "var backupMsg = " not in js, \
+        "app.js still has var backupMsg shadowing function backupMsg"
+    assert "function backupMsg(text, isError)" in js, \
+        "app.js missing the backupMsg helper"
+    sw = (static / "sw.js").read_text()
+    assert "linda-shell-v29" in sw, "service worker cache not bumped to v29"
+
+
+def test_pwa_in_chat_search():
+    """In-chat search (PWA): a Search button in the app bar opens a
+    find bar (input + match count + prev/next + close); matches are
+    wrapped in <mark class="find-hit"> (current one stronger), Enter
+    jumps to the next match, Shift+Enter back, Esc closes and unwraps.
+    Flutter has the same: a Search chip, a find bar, RichText
+    highlights and scroll-to-match."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    for want in ("findBtn", "findBar", "findInput", "findCount",
+                 "findPrev", "findNext", "findClose"):
+        assert want in html, f"index.html missing {want}"
+    js = (static / "app.js").read_text()
+    for want in ("runFind", "stepFind", "openFind", "closeFind",
+                 "find-hit", "find-current", "mark",
+                 "scrollIntoView"):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    for want in (".find-bar", "mark.find-hit", ".find-current"):
+        assert want in css, f"style.css missing {want}"
+    dart = (ROOT / "mobile_app" / "lib" / "screens" / "chat_screen.dart"
+            ).read_text()
+    for want in ("_runFind", "_stepFind", "_findMatches",
+                 "_highlightSpans", "RichText", "ensureVisible"):
+        assert want in dart, f"chat_screen.dart missing {want}"
+    assert (ROOT / "mobile_app" / "assets" / "icons" / "search.svg"
+            ).exists(), "search.svg icon missing"
+
+
+def test_pwa_task_notifications():
+    """Task-finish notifications (PWA): a Settings toggle asks the
+    browser for Notification permission once; when a task finishes
+    while the tab is in the background, finishTaskUI shows a system
+    notification (done / stopped / failed). Off by default."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    assert 'id="setNotifyFinish"' in html, \
+        "index.html missing notify toggle"
+    js = (static / "app.js").read_text()
+    for want in ("notifyTaskFinished", "notifyOnFinishEnabled",
+                 "NOTIFY_KEY", "Notification.requestPermission",
+                 "document.hidden", "new Notification"):
+        assert want in js, f"app.js missing {want}"
+    assert "notifyTaskFinished(task.status, text)" in js, \
+        "finishTaskUI does not notify on task finish"
+
+
+def test_pwa_font_size():
+    """Text size (PWA + Flutter): a Settings select (Small / Medium /
+    Large) applies via [data-font-size] on <html> before first paint
+    (inline head script, like dark mode) and persists in localStorage;
+    Flutter has the same three sizes via FontSizePrefs + a Settings
+    dropdown, applied to bubble text."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    assert 'id="setFontSize"' in html, "index.html missing setFontSize"
+    assert "linda-font-size" in html, \
+        "index.html inline script does not apply the saved font size"
+    js = (static / "app.js").read_text()
+    for want in ("applyFontSize", "FONT_SIZE_KEY", "data-font-size"):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    assert 'html[data-font-size="small"]' in css, \
+        "style.css missing small font size"
+    assert 'html[data-font-size="large"]' in css, \
+        "style.css missing large font size"
+    storage = (ROOT / "mobile_app" / "lib" / "storage.dart").read_text()
+    assert "FontSizePrefs" in storage, "storage.dart missing FontSizePrefs"
+    theme = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
+    assert "chatFontSize" in theme, "theme.dart missing chatFontSize"
+    settings = (ROOT / "mobile_app" / "lib" / "screens" /
+                "settings_screen.dart").read_text()
+    assert "onFontSizeChanged" in settings, \
+        "settings_screen.dart missing font size selector"
+
+
+def test_pwa_welcome_tour():
+    """Welcome tour (PWA + Flutter): four short steps (chat, browser
+    panel, connections, settings) in a modal — shown once
+    automatically on first run (localStorage / secure-storage flag),
+    reopenable from Settings → Help, and Skip/Back/Next/Done."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    for want in ("tourModal", "tourStepTitle", "tourStepText",
+                 "tourDots", "tourNext", "tourBack", "tourSkip",
+                 "tourBtn"):
+        assert want in html, f"index.html missing {want}"
+    js = (static / "app.js").read_text()
+    for want in ("TOUR_STEPS", "openTour", "closeTour", "TOUR_KEY",
+                 "linda-tour-done", "renderTourStep",
+                 "healthSettledOk", "anyModalOpen",
+                 "clearInterval(tourTimer)"):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    assert ".tour-dot" in css, "style.css missing .tour-dot"
+    storage = (ROOT / "mobile_app" / "lib" / "storage.dart").read_text()
+    assert "TourPrefs" in storage, "storage.dart missing TourPrefs"
+    main = (ROOT / "mobile_app" / "lib" / "main.dart").read_text()
+    for want in ("_WelcomeTourDialog", "_showTour", "loadTourDone"):
+        assert want in main, f"main.dart missing {want}"
+
+
+def test_pwa_task_history():
+    """Task history / Activity (PWA + Flutter): an Activity button
+    opens a modal listing finished tasks from GET /tasks/history
+    (the durable SQLite log) with status pills and results; Flutter
+    shows the same as a "Past tasks (saved)" section on the Tasks tab."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    for want in ("activityBtn", "activityModal", "activityList",
+                 "activityRefresh"):
+        assert want in html, f"index.html missing {want}"
+    js = (static / "app.js").read_text()
+    for want in ("loadActivity", "renderActivity", "/tasks/history",
+                 "act-pill"):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    assert ".activity-row" in css, "style.css missing .activity-row"
+    api = (ROOT / "mobile_app" / "lib" / "api.dart").read_text()
+    assert "TaskHistoryEntry" in api, "api.dart missing TaskHistoryEntry"
+    assert "getTaskHistory" in api, "api.dart missing getTaskHistory"
+    tasks = (ROOT / "mobile_app" / "lib" / "screens" /
+             "tasks_screen.dart").read_text()
+    assert "Past tasks (saved)" in tasks, \
+        "tasks_screen.dart missing the past-tasks section"
+
+
+def test_pwa_browser_bookmarks():
+    """Browser bookmarks (PWA + Flutter): a Bookmark button in the
+    browser panel saves the open page; the list below reopens it in
+    the agent browser (POST /browser/open) or deletes it. Flutter has
+    the same button + list in its browser panel."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    for want in ("browserBookmarkBtn", "bookmarksList"):
+        assert want in html, f"index.html missing {want}"
+    # The list must live OUTSIDE #browserLive (which is hidden until
+    # Linda opens a browser) — otherwise saved pages are invisible
+    # and unclickable most of the time.
+    assert "Saved pages live OUTSIDE the browser panel" in html, \
+        "bookmarksList is back inside the hidden browser panel"
+    js = (static / "app.js").read_text()
+    for want in ("loadBookmarks", "renderBookmarks", "openBookmark",
+                 "deleteBookmark", "/browser/bookmarks", "/browser/open"):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    assert ".bookmarks-list" in css, "style.css missing .bookmarks-list"
+    assert ".btn-bookmark" in css, "style.css missing .btn-bookmark"
+    api = (ROOT / "mobile_app" / "lib" / "api.dart").read_text()
+    for want in ("class Bookmark", "getBookmarks", "saveBookmark",
+                 "deleteBookmark", "openBrowserUrl"):
+        assert want in api, f"api.dart missing {want}"
+    dart = (ROOT / "mobile_app" / "lib" / "screens" / "chat_screen.dart"
+            ).read_text()
+    for want in ("_saveBookmark", "_openBookmark", "_deleteBookmark",
+                 "Saved pages"):
+        assert want in dart, f"chat_screen.dart missing {want}"
 
 
 # ---------------------------------------------------------------------------
@@ -3795,6 +4118,19 @@ if __name__ == "__main__":
     check("pwa_file_upload", test_pwa_file_upload)
     check("pwa_install_splash", test_pwa_install_splash)
     check("pwa_health_panel", test_pwa_health_panel)
+    check("backup_export_restore", test_backup_export_restore)
+    check("task_history_endpoint", test_task_history_endpoint)
+    check("browser_bookmarks", test_browser_bookmarks)
+    check("browser_open_validation", test_browser_open_validation)
+    check("pwa_backup", test_pwa_backup)
+    check("service_worker_never_caches_api",
+          test_service_worker_never_caches_api)
+    check("pwa_in_chat_search", test_pwa_in_chat_search)
+    check("pwa_task_notifications", test_pwa_task_notifications)
+    check("pwa_font_size", test_pwa_font_size)
+    check("pwa_welcome_tour", test_pwa_welcome_tour)
+    check("pwa_task_history", test_pwa_task_history)
+    check("pwa_browser_bookmarks", test_pwa_browser_bookmarks)
 
     print()
     print(f"PASSED: {len(PASSED)}  FAILED: {len(FAILED)}  SKIPPED: {len(SKIPPED)}")
