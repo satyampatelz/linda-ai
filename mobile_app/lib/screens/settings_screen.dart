@@ -14,6 +14,8 @@ class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
     required this.api,
     required this.config,
+    required this.darkMode,
+    required this.onThemeChanged,
     required this.onConfigChanged,
     this.onOpenChat,
     super.key,
@@ -21,6 +23,8 @@ class SettingsScreen extends StatefulWidget {
 
   final ApiClient api;
   final ServerConfig config;
+  final bool darkMode;
+  final void Function(bool darkMode) onThemeChanged;
   final void Function(ServerConfig config) onConfigChanged;
   final void Function()? onOpenChat; // switch to the Chat tab (Connect flow)
 
@@ -199,7 +203,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
             const SizedBox(height: 2),
             Text(
               hint,
-              style: const TextStyle(color: LindaTheme.muted, fontSize: 12),
+              style: TextStyle(
+                color: LindaTheme.mutedFor(context),
+                fontSize: 12,
+              ),
             ),
           ],
         ],
@@ -226,16 +233,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
         pillLabel = 'Setup incomplete';
       default:
         pillBg = const Color(0xFFF1F5F9);
-        pillFg = LindaTheme.muted;
+        pillFg = LindaTheme.mutedFor(context);
         pillLabel = 'Not connected';
     }
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: LindaTheme.glassStrong,
+        color: LindaTheme.glassStrongFor(context),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white),
+        border: Border.all(color: LindaTheme.borderFor(context)),
         boxShadow: const [
           BoxShadow(
             color: Color(0x145A6EA0),
@@ -287,8 +294,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
               padding: const EdgeInsets.only(top: 5),
               child: Text(
                 c.detail,
-                style: const TextStyle(
-                  color: LindaTheme.muted,
+                style: TextStyle(
+                  color: LindaTheme.mutedFor(context),
                   fontSize: 12,
                 ),
               ),
@@ -355,10 +362,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
       children: [
-        const Text(
+        Text(
           'Change everything here — no need to edit any file. '
           'Applies as soon as you save, no restart needed.',
-          style: TextStyle(color: LindaTheme.muted, fontSize: 13),
+          style: TextStyle(
+            color: LindaTheme.mutedFor(context),
+            fontSize: 13,
+          ),
+        ),
+        _section('Appearance'),
+        SwitchListTile(
+          title: const Text(
+            'Dark mode',
+            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+          ),
+          subtitle: Text(
+            'Dark background for night use. Saved on this phone only, applies right away.',
+            style: TextStyle(
+              color: LindaTheme.mutedFor(context),
+              fontSize: 12,
+            ),
+          ),
+          value: widget.darkMode,
+          activeThumbColor: LindaTheme.accent,
+          onChanged: widget.onThemeChanged,
+          contentPadding: EdgeInsets.zero,
         ),
         _section('Server connection'),
         _fieldLabel(
@@ -401,17 +429,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _fieldLabel('Gemini model name'),
         TextField(controller: _geminiModelCtrl, autocorrect: false),
         _section('Connections'),
-        const Text(
+        Text(
           'WhatsApp and Instagram auto-reply, and Gmail reading — what is connected right now. Tokens are never shown here.',
-          style: TextStyle(color: LindaTheme.muted, fontSize: 13),
+          style: TextStyle(
+            color: LindaTheme.mutedFor(context),
+            fontSize: 13,
+          ),
         ),
         const SizedBox(height: 10),
         if (_connectionsLoading)
           const Center(child: CircularProgressIndicator())
         else if (_connections.isEmpty)
-          const Text(
+          Text(
             "Couldn't load connections — is the server running?",
-            style: TextStyle(color: LindaTheme.muted, fontSize: 13),
+            style: TextStyle(
+              color: LindaTheme.mutedFor(context),
+              fontSize: 13,
+            ),
           )
         else
           ..._connections.map(_connectionRow),
@@ -462,9 +496,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
             'Auto-speak replies',
             style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
           ),
-          subtitle: const Text(
+          subtitle: Text(
             'Reads every agent reply aloud automatically. Even with it off, you can still listen anytime with the speaker button on any agent message. This setting is saved on this phone only.',
-            style: TextStyle(color: LindaTheme.muted, fontSize: 12),
+            style: TextStyle(
+              color: LindaTheme.mutedFor(context),
+              fontSize: 12,
+            ),
           ),
           value: _autoSpeak,
           activeThumbColor: LindaTheme.accent,
