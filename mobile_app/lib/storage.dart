@@ -59,3 +59,63 @@ class VoicePrefs {
     } catch (_) {}
   }
 }
+
+/// Appearance preference (dark mode), kept on this phone only.
+/// Light is the default — dark is opt-in from Settings.
+class ThemePrefs {
+  ThemePrefs._();
+
+  static const _storage = FlutterSecureStorage();
+  static const _darkModeKey = 'dark_mode';
+
+  static Future<bool> loadDarkMode() async {
+    try {
+      return (await _storage.read(key: _darkModeKey)) == '1';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> saveDarkMode(bool value) async {
+    try {
+      await _storage.write(key: _darkModeKey, value: value ? '1' : '0');
+    } catch (_) {}
+  }
+}
+
+/// Composer drafts, one per open chat, kept on this phone only.
+/// Saved as the user types (debounced), restored when the chat is
+/// reopened, cleared when the message is sent.
+class DraftPrefs {
+  DraftPrefs._();
+
+  static const _storage = FlutterSecureStorage();
+
+  static String _key(int? conversationId) =>
+      'draft_${conversationId ?? 'new'}';
+
+  static Future<String?> loadDraft(int? conversationId) async {
+    try {
+      final text = await _storage.read(key: _key(conversationId));
+      return (text == null || text.isEmpty) ? null : text;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> saveDraft(int? conversationId, String text) async {
+    try {
+      if (text.isEmpty) {
+        await _storage.delete(key: _key(conversationId));
+      } else {
+        await _storage.write(key: _key(conversationId), value: text);
+      }
+    } catch (_) {}
+  }
+
+  static Future<void> clearDraft(int? conversationId) async {
+    try {
+      await _storage.delete(key: _key(conversationId));
+    } catch (_) {}
+  }
+}
