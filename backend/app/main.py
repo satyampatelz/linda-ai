@@ -14,6 +14,9 @@ API:
   POST /settings                save settings to .env, applied live, no restart
   POST /settings/test-gemini    one tiny Gemini call — is the saved key valid?
   POST /chat        {"message"} start a task, returns {"task_id"}
+  GET  /conversations           side chats, most recently active first
+  GET  /conversations/search    side chats matching ?q= (title/messages)
+  PATCH /conversations/{id}     rename a side chat {"title"}
   GET  /chat/history        saved chat transcript (v0.9 — the chat
                             survives closing and reopening the app)
   GET  /tasks/{id}              live task state (steps + pending approval)
@@ -92,9 +95,9 @@ app.add_middleware(
 # uptime checks and the Oracle keep-alive cron work without a token. The
 # static UI files are public too — the UI is useless without the token,
 # because every API call behind it is protected.
-_PROTECTED_PREFIXES = ("/chat", "/tasks", "/settings", "/memory",
-                       "/health/detailed", "/config", "/messaging",
-                       "/browser")
+_PROTECTED_PREFIXES = ("/chat", "/conversations", "/tasks", "/settings",
+                       "/memory", "/health/detailed", "/config",
+                       "/messaging", "/browser")
 
 
 class _ApiTokenMiddleware(BaseHTTPMiddleware):
@@ -165,6 +168,10 @@ class ChatRequest(BaseModel):
     # Which side chat this message belongs to. Optional for older
     # clients — the server falls back to the most recent chat.
     conversation_id: int | None = None
+
+
+class RenameConversationRequest(BaseModel):
+    title: str
 
 
 class ApproveRequest(BaseModel):
@@ -373,11 +380,28 @@ def conversations():
     return {"conversations": memory.list_conversations()}
 
 
+@app.get("/conversations/search")
+def search_conversations(q: str = ""):
+    """Side chats whose title or messages match the query
+    (case-insensitive). An empty query returns every chat."""
+    return {"conversations": memory.search_conversations(q)}
+
+
 @app.post("/conversations")
 def new_conversation():
     """Start a new side chat. Returns its id and title."""
     cid = memory.create_conversation()
     return {"id": cid, "title": "New chat"}
+
+
+@app.patch("/conversations/{conversation_id}")
+def rename_conversation(conversation_id: int,
+                        req: RenameConversationRequest):
+    """Rename a side chat (title is trimmed, capped at 80 chars)."""
+    if not memory.rename_conversation(conversation_id, req.title):
+        raise HTTPException(status_code=404, detail="Chat not found.")
+    conv = memory.get_conversation(conversation_id)
+    return {"ok": True, "title": conv["title"] if conv else "New chat"}
 
 
 @app.delete("/conversations/{conversation_id}")
