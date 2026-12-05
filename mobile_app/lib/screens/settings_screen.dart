@@ -15,12 +15,14 @@ class SettingsScreen extends StatefulWidget {
     required this.api,
     required this.config,
     required this.onConfigChanged,
+    this.onOpenChat,
     super.key,
   });
 
   final ApiClient api;
   final ServerConfig config;
   final void Function(ServerConfig config) onConfigChanged;
+  final void Function()? onOpenChat; // switch to the Chat tab (Connect flow)
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -44,6 +46,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _message;
   bool _messageIsError = false;
   bool _autoSpeak = false; // voice: read replies aloud (default OFF)
+  List<ConnectionStatus> _connections = [];
+  bool _connectionsLoading = true;
 
   @override
   void initState() {
@@ -51,7 +55,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _urlCtrl.text = widget.config.baseUrl;
     _tokenCtrl.text = widget.config.apiToken;
     _load();
+    _loadConnections();
     _loadVoicePrefs();
+  }
+
+  Future<void> _loadConnections() async {
+    try {
+      final list = await widget.api.getConnections();
+      if (!mounted) return;
+      setState(() {
+        _connections = list;
+        _connectionsLoading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _connectionsLoading = false);
+    }
   }
 
   Future<void> _loadVoicePrefs() async {
@@ -188,6 +207,146 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  /// One Connections row: name + status pill + detail + Connect/Manage.
+  /// WhatsApp/Instagram connect through the chat secure box (tell Linda
+  /// to watch the platform's messages); Gmail needs the one-time
+  /// terminal auth — both are shown in a dialog, nothing is faked.
+  Widget _connectionRow(ConnectionStatus c) {
+    final Color pillBg;
+    final Color pillFg;
+    final String pillLabel;
+    switch (c.status) {
+      case 'connected':
+        pillBg = const Color(0xFFDCFCE7);
+        pillFg = LindaTheme.green;
+        pillLabel = 'Connected';
+      case 'incomplete':
+        pillBg = const Color(0xFFFEF3C7);
+        pillFg = LindaTheme.amber;
+        pillLabel = 'Setup incomplete';
+      default:
+        pillBg = const Color(0xFFF1F5F9);
+        pillFg = LindaTheme.muted;
+        pillLabel = 'Not connected';
+    }
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: LindaTheme.glassStrong,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Colors.white),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x145A6EA0),
+            blurRadius: 2,
+            offset: Offset(0, 1),
+          ),
+          BoxShadow(
+            color: Color(0x1F5A6EA0),
+            blurRadius: 14,
+            offset: Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                c.name,
+                style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 4,
+                ),
+                decoration: BoxDecoration(
+                  color: pillBg,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  pillLabel,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: pillFg,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (c.detail.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 5),
+              child: Text(
+                c.detail,
+                style: const TextStyle(
+                  color: LindaTheme.muted,
+                  fontSize: 12,
+                ),
+              ),
+            ),
+          const SizedBox(height: 9),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton(
+              onPressed: () => _showConnectDialog(c),
+              child: Text(
+                c.status == 'connected' ? 'Manage' : 'Connect',
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showConnectDialog(ConnectionStatus c) {
+    final String body;
+    final List<Widget> actions = [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Close'),
+      ),
+    ];
+    if (c.id == 'gmail') {
+      body = 'One-time setup: in the project folder (venv active) run:\n\n'
+          'python -m backend.app.gmail.auth\n\n'
+          "Google's consent screen opens — click Allow once. "
+          'Full steps are in GMAIL_SETUP.md.';
+    } else {
+      final String platform = c.id == 'whatsapp' ? 'WhatsApp' : 'Instagram';
+      body = "In chat, tell Linda: 'watch my $platform messages' — "
+          "she'll open the secure box for the token. Auto-reply "
+          'starts as soon as you save it.';
+      actions.insert(
+        0,
+        TextButton(
+          onPressed: () {
+            Navigator.pop(context);
+            widget.onOpenChat?.call();
+          },
+          child: const Text('Go to chat'),
+        ),
+      );
+    }
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Connect ${c.name}'),
+        content: Text(body),
+        actions: actions,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_loading) {
@@ -241,6 +400,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         _fieldLabel('Gemini model name'),
         TextField(controller: _geminiModelCtrl, autocorrect: false),
+        _section('Connections'),
+        const Text(
+          'WhatsApp and Instagram auto-reply, and Gmail reading — what is connected right now. Tokens are never shown here.',
+          style: TextStyle(color: LindaTheme.muted, fontSize: 13),
+        ),
+        const SizedBox(height: 10),
+        if (_connectionsLoading)
+          const Center(child: CircularProgressIndicator())
+        else if (_connections.isEmpty)
+          const Text(
+            "Couldn't load connections — is the server running?",
+            style: TextStyle(color: LindaTheme.muted, fontSize: 13),
+          )
+        else
+          ..._connections.map(_connectionRow),
         _section('How the agent works'),
         _fieldLabel('Approval mode'),
         DropdownButtonFormField<String>(
