@@ -204,6 +204,59 @@ class ConnectionStatus {
   final String hint;
 }
 
+/// One finished task from the saved log (GET /tasks/history) — the
+/// durable history that survives a server restart, unlike GET /tasks
+/// (in-memory). Shape: {id, task, result, status, created_at}.
+class TaskHistoryEntry {
+  TaskHistoryEntry({
+    required this.id,
+    required this.task,
+    required this.result,
+    required this.status,
+    required this.createdAt,
+  });
+
+  factory TaskHistoryEntry.fromJson(Map<String, dynamic> j) {
+    return TaskHistoryEntry(
+      id: (j['id'] as String?) ?? '',
+      task: (j['task'] as String?) ?? '',
+      result: (j['result'] as String?) ?? '',
+      status: (j['status'] as String?) ?? '',
+      createdAt: (j['created_at'] as String?) ?? '',
+    );
+  }
+
+  final String id;
+  final String task;
+  final String result;
+  final String status; // done | error | stopped
+  final String createdAt;
+}
+
+/// One saved browser page (GET /browser/bookmarks).
+class Bookmark {
+  Bookmark({
+    required this.id,
+    required this.title,
+    required this.url,
+    required this.createdAt,
+  });
+
+  factory Bookmark.fromJson(Map<String, dynamic> j) {
+    return Bookmark(
+      id: (j['id'] as num?)?.toInt() ?? 0,
+      title: (j['title'] as String?) ?? '',
+      url: (j['url'] as String?) ?? '',
+      createdAt: (j['created_at'] as String?) ?? '',
+    );
+  }
+
+  final int id;
+  final String title;
+  final String url;
+  final String createdAt;
+}
+
 class HealthCheck {
   HealthCheck({
     required this.id,
@@ -605,6 +658,54 @@ class ApiClient {
     return ((data['tasks'] as List?) ?? [])
         .map((t) => LindaTask.fromJson(t as Map<String, dynamic>))
         .toList();
+  }
+
+  /// Finished tasks from the saved log (GET /tasks/history) — the
+  /// durable history for the Tasks tab's "Past tasks" section.
+  /// Throws ApiException on an older server without this endpoint.
+  Future<List<TaskHistoryEntry>> getTaskHistory({int limit = 50}) async {
+    final data = await _get('/tasks/history?limit=$limit')
+        as Map<String, dynamic>;
+    return ((data['tasks'] as List?) ?? [])
+        .map((t) => TaskHistoryEntry.fromJson(t as Map<String, dynamic>))
+        .toList();
+  }
+
+  /// Saved browser pages, newest first.
+  Future<List<Bookmark>> getBookmarks() async {
+    final data = await _get('/browser/bookmarks') as Map<String, dynamic>;
+    return ((data['bookmarks'] as List?) ?? [])
+        .map((b) => Bookmark.fromJson(b as Map<String, dynamic>))
+        .toList();
+  }
+
+  /// Save the current page as a bookmark (same URL twice just
+  /// updates the title — no duplicates). Returns the saved row.
+  Future<Bookmark> saveBookmark(String url, String title) async {
+    final data = await _post('/browser/bookmarks', {
+      'url': url,
+      'title': title,
+    });
+    return Bookmark.fromJson(data as Map<String, dynamic>);
+  }
+
+  /// Remove one saved bookmark.
+  Future<void> deleteBookmark(int id) async {
+    await _delete('/browser/bookmarks/$id');
+  }
+
+  /// Reopen a bookmarked page in the agent browser — it shows live
+  /// in the chat panel, like a page the agent opened itself.
+  /// Returns the fresh panel state, or null on any failure.
+  Future<BrowserState?> openBrowserUrl(String url) async {
+    try {
+      final data = await _post('/browser/open', {'url': url});
+      final state = (data as Map<String, dynamic>)['state'];
+      if (state is Map<String, dynamic>) return BrowserState.fromJson(state);
+      return null;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<void> approveTask(String taskId, bool approve) async {

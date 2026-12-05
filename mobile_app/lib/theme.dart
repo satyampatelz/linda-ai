@@ -110,6 +110,20 @@ class LindaTheme {
   static Color fieldBorderFor(BuildContext context) =>
       isDark(context) ? darkBorder : const Color(0xFFDBE4F5);
 
+  /// Chat text size for the three Settings options (same sizes as the
+  /// PWA: small 13.5, medium 15, large 17.5). The bubble text uses
+  /// this; everything else keeps the theme's default sizes.
+  static double chatFontSize(String size) {
+    switch (size) {
+      case 'small':
+        return 13.5;
+      case 'large':
+        return 17.5;
+      default:
+        return 15;
+    }
+  }
+
   static ThemeData light() {
     return ThemeData(
       useMaterial3: true,

@@ -83,7 +83,52 @@ class ThemePrefs {
   }
 }
 
-/// Composer drafts, one per open chat, kept on this phone only.
+/// Chat text size (small / medium / large), kept on this phone only.
+/// Medium is the default — the PWA uses the same three sizes.
+class FontSizePrefs {
+  FontSizePrefs._();
+
+  static const _storage = FlutterSecureStorage();
+  static const _fontSizeKey = 'font_size';
+
+  static Future<String> loadFontSize() async {
+    try {
+      final v = await _storage.read(key: _fontSizeKey);
+      return (v == 'small' || v == 'large') ? v! : 'medium';
+    } catch (_) {
+      return 'medium';
+    }
+  }
+
+  static Future<void> saveFontSize(String size) async {
+    try {
+      await _storage.write(key: _fontSizeKey, value: size);
+    } catch (_) {}
+  }
+}
+
+/// Welcome tour — shown once on first run (and again from
+/// Settings → Help). Kept on this phone only.
+class TourPrefs {
+  TourPrefs._();
+
+  static const _storage = FlutterSecureStorage();
+  static const _tourDoneKey = 'tour_done';
+
+  static Future<bool> loadTourDone() async {
+    try {
+      return (await _storage.read(key: _tourDoneKey)) == '1';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> saveTourDone() async {
+    try {
+      await _storage.write(key: _tourDoneKey, value: '1');
+    } catch (_) {}
+  }
+}
 /// Saved as the user types (debounced), restored when the chat is
 /// reopened, cleared when the message is sent.
 class DraftPrefs {

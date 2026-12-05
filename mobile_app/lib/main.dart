@@ -29,6 +29,7 @@ class _LindaAppState extends State<LindaApp> {
   ServerConfig? _config;
   late ApiClient _api;
   bool _darkMode = false;
+  String _fontSize = 'medium';
 
   @override
   void initState() {
@@ -39,17 +40,24 @@ class _LindaAppState extends State<LindaApp> {
   Future<void> _loadConfig() async {
     final config = await ServerConfig.load();
     final darkMode = await ThemePrefs.loadDarkMode();
+    final fontSize = await FontSizePrefs.loadFontSize();
     if (!mounted) return;
     setState(() {
       _config = config;
       _api = ApiClient(config);
       _darkMode = darkMode;
+      _fontSize = fontSize;
     });
   }
 
   Future<void> _setDarkMode(bool value) async {
     setState(() => _darkMode = value);
     await ThemePrefs.saveDarkMode(value);
+  }
+
+  Future<void> _setFontSize(String value) async {
+    setState(() => _fontSize = value);
+    await FontSizePrefs.saveFontSize(value);
   }
 
   @override
@@ -67,6 +75,8 @@ class _LindaAppState extends State<LindaApp> {
               config: _config!,
               darkMode: _darkMode,
               onThemeChanged: _setDarkMode,
+              fontSize: _fontSize,
+              onFontSizeChanged: _setFontSize,
               onConfigChanged: (config) {
                 setState(() => _config = config);
               },
@@ -108,6 +118,8 @@ class HomeScreen extends StatefulWidget {
     required this.config,
     required this.darkMode,
     required this.onThemeChanged,
+    required this.fontSize,
+    required this.onFontSizeChanged,
     required this.onConfigChanged,
     super.key,
   });
@@ -116,6 +128,8 @@ class HomeScreen extends StatefulWidget {
   final ServerConfig config;
   final bool darkMode;
   final void Function(bool darkMode) onThemeChanged;
+  final String fontSize;
+  final void Function(String fontSize) onFontSizeChanged;
   final void Function(ServerConfig config) onConfigChanged;
 
   @override
@@ -134,6 +148,26 @@ class _HomeScreenState extends State<HomeScreen> {
     _healthTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       _refreshHealth();
     });
+    // First run ever: show the welcome tour once the first frame is
+    // up; never again unless asked from Settings → Help.
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      final done = await TourPrefs.loadTourDone();
+      if (!mounted || done) return;
+      await _showTour();
+    });
+  }
+
+  /// The welcome tour: four short steps (chat, browser panel,
+  /// connections, settings). Returns when the user finishes or skips
+  /// it — either way it is marked done and never auto-shows again.
+  Future<void> _showTour() async {
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => const _WelcomeTourDialog(),
+    );
+    await TourPrefs.saveTourDone();
   }
 
   @override
@@ -229,13 +263,20 @@ class _HomeScreenState extends State<HomeScreen> {
           child: IndexedStack(
             index: _tab,
             children: [
-              ChatScreen(api: widget.api, onAuthError: _onAuthError),
+              ChatScreen(
+                api: widget.api,
+                onAuthError: _onAuthError,
+                fontSize: widget.fontSize,
+              ),
               TasksScreen(api: widget.api),
               SettingsScreen(
                 api: widget.api,
                 config: widget.config,
                 darkMode: widget.darkMode,
                 onThemeChanged: widget.onThemeChanged,
+                fontSize: widget.fontSize,
+                onFontSizeChanged: widget.onFontSizeChanged,
+                onShowTour: _showTour,
                 onConfigChanged: (config) {
                   widget.onConfigChanged(config);
                   _refreshHealth();
@@ -293,6 +334,106 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// The welcome tour: four short steps (chat, browser panel,
+/// connections, settings). Shown once on first run; reopen from
+/// Settings → Help. Finishing or skipping marks it done.
+class _WelcomeTourDialog extends StatefulWidget {
+  const _WelcomeTourDialog();
+
+  @override
+  State<_WelcomeTourDialog> createState() => _WelcomeTourDialogState();
+}
+
+class _WelcomeTourDialogState extends State<_WelcomeTourDialog> {
+  static const _steps = [
+    (
+      '1. Chat with Linda',
+      'Type what you need in the composer at the bottom. Linda plans '
+          'the work and does it — you watch each step live in the '
+          'Live steps panel.',
+    ),
+    (
+      '2. Browser — live',
+      'When Linda opens a website, it shows right here in the chat. '
+          'Open browser enlarges it, Take control lets you tap and '
+          'type in the page yourself, and Bookmark saves the page '
+          'for later.',
+    ),
+    (
+      '3. Connections',
+      'Settings → Connections shows WhatsApp, Instagram and Gmail — '
+          'what is connected right now, and how to connect the rest.',
+    ),
+    (
+      '4. Settings & backup',
+      'Settings holds the Gemini key, model, dark mode, text size and '
+          'notifications. Backup & restore (in the web app) downloads '
+          'one file with all your chats.',
+    ),
+  ];
+
+  int _step = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final step = _steps[_step];
+    final last = _step == _steps.length - 1;
+    return AlertDialog(
+      title: const Text('Welcome to Linda'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            step.$1,
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 6),
+          Text(step.$2),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              for (var i = 0; i < _steps.length; i++)
+                Container(
+                  width: 8,
+                  height: 8,
+                  margin: const EdgeInsets.only(right: 6),
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: i == _step
+                        ? LindaTheme.accent
+                        : LindaTheme.accent.withValues(alpha: 0.3),
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Skip tour'),
+        ),
+        if (_step > 0)
+          TextButton(
+            onPressed: () => setState(() => _step--),
+            child: const Text('Back'),
+          ),
+        FilledButton(
+          onPressed: () {
+            if (last) {
+              Navigator.of(context).pop();
+            } else {
+              setState(() => _step++);
+            }
+          },
+          child: Text(last ? 'Done' : 'Next'),
+        ),
+      ],
     );
   }
 }
