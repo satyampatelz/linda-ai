@@ -53,6 +53,63 @@ class LindaTheme {
   static const Color glass = Color(0x9EFFFFFF);
   static const Color glassStrong = Color(0xDBFFFFFF);
 
+  // ---- Dark mode palette (same pastel idea, deep navy night) ----
+  static const Color darkText = Color(0xFFE8ECF7);
+  static const Color darkMuted = Color(0xFF9AA7C9);
+  static const Color darkAgentBubble = Color(0xCC232C4E);
+  static const Color darkGlass = Color(0xA31E2748);
+  static const Color darkGlassStrong = Color(0xDB232C4E);
+  static const Color darkSheet = Color(0xF21E2748);
+  static const Color darkInputFill = Color(0xFF1B2340);
+  static const Color darkBorder = Color(0xFF35406B);
+  static const Color darkCard = Color(0xDB232C4E);
+
+  /// Page background in dark mode: deep navy -> indigo -> plum -> dusk.
+  static const LinearGradient darkBgGradient = LinearGradient(
+    begin: Alignment.topLeft,
+    end: Alignment.bottomRight,
+    colors: [
+      Color(0xFF0B1226),
+      Color(0xFF141B3D),
+      Color(0xFF1E2148),
+      Color(0xFF2A2140),
+      Color(0xFF3A2B33),
+      Color(0xFF2B2118),
+    ],
+  );
+
+  /// Brightness-aware helpers — call from build() so every surface
+  /// (scaffold, app bar, bubbles, panels, composer) follows the mode.
+  static bool isDark(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark;
+
+  static Color textFor(BuildContext context) =>
+      isDark(context) ? darkText : text;
+
+  static Color mutedFor(BuildContext context) =>
+      isDark(context) ? darkMuted : muted;
+
+  static Color glassFor(BuildContext context) =>
+      isDark(context) ? darkGlass : glass;
+
+  static Color glassStrongFor(BuildContext context) =>
+      isDark(context) ? darkGlassStrong : glassStrong;
+
+  static Color agentBubbleFor(BuildContext context) =>
+      isDark(context) ? darkAgentBubble : agentBubble;
+
+  static Color sheetFor(BuildContext context) =>
+      isDark(context) ? darkSheet : const Color(0xF2FFFFFF);
+
+  static Color inputFillFor(BuildContext context) =>
+      isDark(context) ? darkInputFill : Colors.white;
+
+  static Color borderFor(BuildContext context) =>
+      isDark(context) ? darkBorder : Colors.white;
+
+  static Color fieldBorderFor(BuildContext context) =>
+      isDark(context) ? darkBorder : const Color(0xFFDBE4F5);
+
   static ThemeData light() {
     return ThemeData(
       useMaterial3: true,
@@ -133,6 +190,95 @@ class LindaTheme {
       ),
     );
   }
+
+  static ThemeData dark() {
+    return ThemeData(
+      useMaterial3: true,
+      brightness: Brightness.dark,
+      scaffoldBackgroundColor: Colors.transparent,
+      colorScheme: const ColorScheme.dark(
+        primary: accent,
+        secondary: Color(0xFFA78BFA),
+        surface: darkCard,
+        error: danger,
+        onPrimary: Colors.white,
+        onSurface: darkText,
+      ),
+      textTheme: const TextTheme(
+        bodyMedium: TextStyle(color: darkText, fontSize: 15),
+        bodySmall: TextStyle(color: darkMuted, fontSize: 13),
+        titleLarge: TextStyle(
+          color: darkText,
+          fontSize: 18,
+          fontWeight: FontWeight.w700,
+        ),
+        titleMedium: TextStyle(
+          color: darkText,
+          fontSize: 15,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+      appBarTheme: const AppBarTheme(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        centerTitle: false,
+        titleTextStyle: TextStyle(
+          color: darkText,
+          fontSize: 18,
+          fontWeight: FontWeight.w700,
+        ),
+        iconTheme: IconThemeData(color: darkText),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: darkInputFill,
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: const BorderSide(color: darkBorder),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: const BorderSide(color: darkBorder),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: const BorderSide(color: accent, width: 1.5),
+        ),
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 12,
+          vertical: 12,
+        ),
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          backgroundColor: accent,
+          foregroundColor: Colors.white,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+          ),
+          padding: const EdgeInsets.symmetric(vertical: 14),
+        ),
+      ),
+      cardTheme: CardThemeData(
+        color: darkCard,
+        elevation: 2,
+        shadowColor: const Color(0x40000000),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: const BorderSide(color: darkBorder, width: 0.75),
+        ),
+      ),
+      dialogTheme: const DialogThemeData(backgroundColor: darkCard),
+      bottomSheetTheme: const BottomSheetThemeData(
+        backgroundColor: Colors.transparent,
+      ),
+      snackBarTheme: const SnackBarThemeData(
+        backgroundColor: Color(0xFF2A3358),
+        contentTextStyle: TextStyle(color: darkText),
+      ),
+    );
+  }
 }
 
 /// Full-screen pastel gradient + soft colour glows, matching the PWA.
@@ -143,8 +289,11 @@ class LindaBackground extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final dark = LindaTheme.isDark(context);
     return Container(
-      decoration: const BoxDecoration(gradient: LindaTheme.bgGradient),
+      decoration: BoxDecoration(
+        gradient: dark ? LindaTheme.darkBgGradient : LindaTheme.bgGradient,
+      ),
       child: Stack(
         children: [
           Positioned(
@@ -155,10 +304,14 @@ class LindaBackground extends StatelessWidget {
               height: 220,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: const Color(0x47FBBF24),
+                color: dark
+                    ? const Color(0x2EFBBF24)
+                    : const Color(0x47FBBF24),
                 boxShadow: [
                   BoxShadow(
-                    color: const Color(0x47FBBF24),
+                    color: dark
+                        ? const Color(0x2EFBBF24)
+                        : const Color(0x47FBBF24),
                     blurRadius: 60,
                     spreadRadius: 30,
                   ),
@@ -174,10 +327,14 @@ class LindaBackground extends StatelessWidget {
               height: 240,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: const Color(0x4D38BDF8),
+                color: dark
+                    ? const Color(0x3338BDF8)
+                    : const Color(0x4D38BDF8),
                 boxShadow: [
                   BoxShadow(
-                    color: const Color(0x4D38BDF8),
+                    color: dark
+                        ? const Color(0x3338BDF8)
+                        : const Color(0x4D38BDF8),
                     blurRadius: 60,
                     spreadRadius: 30,
                   ),
@@ -193,10 +350,14 @@ class LindaBackground extends StatelessWidget {
               height: 220,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: const Color(0x3DA78BFA),
+                color: dark
+                    ? const Color(0x28A78BFA)
+                    : const Color(0x3DA78BFA),
                 boxShadow: [
                   BoxShadow(
-                    color: const Color(0x3DA78BFA),
+                    color: dark
+                        ? const Color(0x28A78BFA)
+                        : const Color(0x3DA78BFA),
                     blurRadius: 60,
                     spreadRadius: 30,
                   ),
