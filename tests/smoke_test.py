@@ -406,7 +406,7 @@ def test_pwa_voice_wiring():
                  "Listening…", "autoSpeakEnabled"):
         assert want in js, f"app.js missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v24" in sw, "service worker cache not bumped to v24"
+    assert "linda-shell-v25" in sw, "service worker cache not bumped to v25"
     # The Flutter app declares the voice packages.
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "speech_to_text:" in pubspec, "pubspec missing speech_to_text"
@@ -1402,7 +1402,7 @@ def test_browser_panel_buttons_wiring():
     for want in (".btn-open", ".btn-stop-task"):
         assert want in css, f"style.css missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v24" in sw, "service worker cache not bumped to v24"
+    assert "linda-shell-v25" in sw, "service worker cache not bumped to v25"
     dart = "".join(
         p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
     )
@@ -1455,6 +1455,24 @@ def test_pwa_new_chat_shortcut():
     assert "kbd-hint" in html, "index.html missing kbd hint chip"
     css = (static / "style.css").read_text()
     assert ".kbd-hint" in css, "style.css missing .kbd-hint"
+
+
+def test_pwa_retry_button():
+    """A failed/error agent reply carries a retry button (PWA) that
+    re-sends the last user message: addBubble attaches it (hidden) on
+    agent messages; finishTaskUI, the send-failure path and history
+    rendering unhide it only for error replies; the click calls
+    sendMessage(lastUserText) and is blocked while a task runs.
+    History restore also seeds lastUserText so retry works after a
+    reload."""
+    static = ROOT / "backend" / "static"
+    js = (static / "app.js").read_text()
+    for want in ("attachRetryButton", "lastUserText",
+                 "sendMessage(lastUserText)", ".retry-btn",
+                 'task.status === "error"'):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    assert ".retry-btn" in css, "style.css missing .retry-btn"
 
 
 # --- v0.6: messaging (official Meta APIs, mock payloads only) ---
@@ -2897,6 +2915,128 @@ def test_conversations_endpoint():
     assert client.delete(f"/conversations/{cid}").status_code == 404
 
 
+def test_conversations_search():
+    """Chat search: GET /conversations/search matches title or message
+    text (case-insensitive), an empty query returns everything, LIKE
+    wildcards in the query match literally, and the PWA chats modal
+    has the search box wired to the endpoint."""
+    client = _client()
+    cid = client.post("/conversations").json()["id"]
+    resp = client.post("/chat", json={
+        "message": "search probe banana", "conversation_id": cid})
+    assert resp.status_code == 200, resp.text
+
+    # Message-text match, case-insensitive.
+    resp = client.get("/conversations/search", params={"q": "BANANA"})
+    assert resp.status_code == 200, resp.text
+    assert cid in [c["id"] for c in resp.json()["conversations"]]
+    # No match -> chat absent.
+    resp = client.get("/conversations/search",
+                      params={"q": "zzz-no-match-zzz"})
+    assert cid not in [c["id"] for c in resp.json()["conversations"]]
+    # Empty query -> everything.
+    resp = client.get("/conversations/search")
+    assert cid in [c["id"] for c in resp.json()["conversations"]]
+    # LIKE wildcards are literal, not patterns.
+    resp = client.get("/conversations/search", params={"q": "%"})
+    assert cid not in [c["id"] for c in resp.json()["conversations"]]
+    client.delete(f"/conversations/{cid}")
+
+    # PWA wiring.
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    assert 'id="chatsSearch"' in html, "index.html missing chatsSearch"
+    js = (static / "app.js").read_text()
+    for want in ("/conversations/search", "chatsSearch", "searchChats"):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    assert ".chats-search" in css, "style.css missing .chats-search"
+
+
+def test_conversations_rename():
+    """Rename a side chat over HTTP: PATCH /conversations/{id} updates
+    the title (trimmed), an unknown id -> 404, and /conversations sits
+    behind the API token like the other chat endpoints. The PWA chats
+    list carries a rename button wired to it."""
+    client = _client()
+    cid = client.post("/conversations").json()["id"]
+    resp = client.patch(f"/conversations/{cid}",
+                        json={"title": "  Renamed chat  "})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["title"] == "Renamed chat", resp.text
+    resp = client.get("/conversations")
+    mine = [c for c in resp.json()["conversations"] if c["id"] == cid]
+    assert mine and mine[0]["title"] == "Renamed chat", mine
+    assert client.patch("/conversations/999999",
+                        json={"title": "x"}).status_code == 404
+    client.delete(f"/conversations/{cid}")
+
+    # Token gate covers /conversations like /chat.
+    from backend.app.config import settings
+    original = settings.api_token
+    try:
+        settings.api_token = "test-token-abc123"
+        assert client.get("/conversations").status_code == 401
+        headers = {"Authorization": "Bearer test-token-abc123"}
+        assert client.get("/conversations",
+                          headers=headers).status_code == 200
+    finally:
+        settings.api_token = original
+
+    # PWA wiring.
+    static = ROOT / "backend" / "static"
+    js = (static / "app.js").read_text()
+    for want in ("renameConversation", "chat-rename-btn", '"PATCH"',
+                 "Rename chat:"):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    assert ".chat-rename-btn" in css, "style.css missing .chat-rename-btn"
+
+
+def test_pwa_browser_screenshot_download():
+    """The browser panel's "Save screenshot" button downloads the
+    frame on screen as a PNG (PWA): the button sits in the panel
+    controls, the click handler saves liveShotObjectUrl with a
+    timestamped .png name (no extra server call), and the controls
+    row wraps so four buttons fit a phone."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    assert 'id="browserShotBtn"' in html, "index.html missing browserShotBtn"
+    assert "Save screenshot" in html, "index.html missing Save screenshot label"
+    js = (static / "app.js").read_text()
+    for want in ("browserShotBtn", "liveShotObjectUrl",
+                 'a.download = "linda-browser-"', '".png"'):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    assert ".btn-shot" in css, "style.css missing .btn-shot"
+    assert "flex-wrap: wrap" in css, "style.css controls row does not wrap"
+
+
+def test_pwa_header_logo():
+    """The header shows the real app icon, not a plain letter (PWA +
+    Flutter): index.html uses an <img class="logo"> pointing at
+    /icons/icon-192.png (the plain "L" div is gone), the .logo CSS
+    fits an image (object-fit), Flutter's LindaLogo renders
+    assets/icon.png, and the service-worker cache is v25 so installed
+    PWAs pick the new shell up."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    assert '<img class="logo" src="/icons/icon-192.png"' in html, \
+        "index.html header does not use the app icon image"
+    assert '<div class="logo"' not in html, \
+        "index.html still has the plain-letter logo div"
+    css = (static / "style.css").read_text()
+    assert ".logo {" in css and "object-fit: cover" in css, \
+        "style.css .logo is not image-ready"
+    sw = (static / "sw.js").read_text()
+    assert "linda-shell-v25" in sw, "service worker cache not bumped to v25"
+    dart = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
+    assert "Image.asset(" in dart and "'assets/icon.png'" in dart, \
+        "Flutter LindaLogo does not use the app icon asset"
+    pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
+    assert "assets/icon.png" in pubspec, "pubspec missing icon asset"
+
+
 def test_desktop_launcher():
     """The Windows desktop launcher is shipped and well-formed: the
     .bat reads server.txt, starts the local server only for local
@@ -3084,6 +3224,7 @@ if __name__ == "__main__":
     check("pwa_copy_button", test_pwa_copy_button)
     check("pwa_message_timestamps", test_pwa_message_timestamps)
     check("pwa_new_chat_shortcut", test_pwa_new_chat_shortcut)
+    check("pwa_retry_button", test_pwa_retry_button)
     check("kaggle_no_creds", test_kaggle_no_creds)
     check("browser_headless", test_browser_headless)
     check("health_endpoint", test_health_endpoint)
@@ -3121,6 +3262,11 @@ if __name__ == "__main__":
     check("conversations_store", test_conversations_store)
     check("conversations_migration", test_conversations_migration)
     check("conversations_endpoint", test_conversations_endpoint)
+    check("conversations_search", test_conversations_search)
+    check("conversations_rename", test_conversations_rename)
+    check("pwa_browser_screenshot_download",
+          test_pwa_browser_screenshot_download)
+    check("pwa_header_logo", test_pwa_header_logo)
     check("desktop_launcher", test_desktop_launcher)
     check("chat_history_ui_wiring", test_chat_history_ui_wiring)
     check("pwa_chat_history_renders", test_pwa_chat_history_renders)
