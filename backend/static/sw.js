@@ -40,7 +40,8 @@ self.addEventListener("fetch", function (event) {
 
   // API calls: network only, never cached.
   if (url.pathname === "/chat" || url.pathname === "/health" ||
-      url.pathname === "/health/detailed" || url.pathname === "/settings" ||
+      url.pathname === "/health/detailed" ||
+      url.pathname.indexOf("/settings") === 0 ||
       url.pathname === "/config" || url.pathname === "/memory" ||
       url.pathname.indexOf("/tasks") === 0) {
     event.respondWith(fetch(event.request));
