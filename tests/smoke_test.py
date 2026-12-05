@@ -406,7 +406,7 @@ def test_pwa_voice_wiring():
                  "Listening…", "autoSpeakEnabled"):
         assert want in js, f"app.js missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v26" in sw, "service worker cache not bumped to v26"
+    assert "linda-shell-v27" in sw, "service worker cache not bumped to v27"
     # The Flutter app declares the voice packages.
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "speech_to_text:" in pubspec, "pubspec missing speech_to_text"
@@ -1402,7 +1402,7 @@ def test_browser_panel_buttons_wiring():
     for want in (".btn-open", ".btn-stop-task"):
         assert want in css, f"style.css missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v26" in sw, "service worker cache not bumped to v26"
+    assert "linda-shell-v27" in sw, "service worker cache not bumped to v27"
     dart = "".join(
         p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
     )
@@ -3017,7 +3017,7 @@ def test_pwa_header_logo():
     Flutter): index.html uses an <img class="logo"> pointing at
     /icons/icon-192.png (the plain "L" div is gone), the .logo CSS
     fits an image (object-fit), Flutter's LindaLogo renders
-    assets/icon.png, and the service-worker cache is v26 so installed
+    assets/icon.png, and the service-worker cache is v27 so installed
     PWAs pick the new shell up."""
     static = ROOT / "backend" / "static"
     html = (static / "index.html").read_text()
@@ -3029,7 +3029,7 @@ def test_pwa_header_logo():
     assert ".logo {" in css and "object-fit: cover" in css, \
         "style.css .logo is not image-ready"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v26" in sw, "service worker cache not bumped to v26"
+    assert "linda-shell-v27" in sw, "service worker cache not bumped to v27"
     dart = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
     assert "Image.asset(" in dart and "'assets/icon.png'" in dart, \
         "Flutter LindaLogo does not use the app icon asset"
@@ -3261,6 +3261,443 @@ def test_pwa_chat_history_renders():
             proc.kill()
 
 
+def test_conversations_pin():
+    """Pin a side chat over HTTP: POST /conversations/{id}/pin sets
+    the flag, pinned chats sort first in the list and in search, the
+    flag is a real bool per row, unpinning drops it back, and an
+    unknown id -> 404. Pinning is memory-level too
+    (set_conversation_pinned returns False for an unknown id)."""
+    from backend.app import memory as mem
+
+    client = _client()
+    a = client.post("/conversations").json()["id"]
+    b = client.post("/conversations").json()["id"]
+    try:
+        # Memory level: unknown id -> False.
+        assert mem.set_conversation_pinned(999999, True) is False
+        assert mem.set_conversation_pinned(a, True) is True
+
+        # B was created last (most recently active) — pinning A puts
+        # A first even though B is newer, and both rows carry a bool.
+        convs = client.get("/conversations").json()["conversations"]
+        ids = [c["id"] for c in convs]
+        assert ids.index(a) < ids.index(b), ids
+        by_id = {c["id"]: c for c in convs}
+        assert by_id[a]["pinned"] is True, by_id[a]
+        assert by_id[b]["pinned"] is False, by_id[b]
+
+        # Search honours the same pinned-first order.
+        convs = client.get("/conversations/search",
+                           params={"q": ""}).json()["conversations"]
+        ids = [c["id"] for c in convs]
+        assert ids.index(a) < ids.index(b), ids
+
+        # HTTP round-trip: pin B, unpin A, then only B is pinned.
+        resp = client.post(f"/conversations/{b}/pin",
+                           json={"pinned": True})
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"pinned": True}, resp.text
+        resp = client.post(f"/conversations/{a}/pin",
+                           json={"pinned": False})
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"pinned": False}, resp.text
+        convs = client.get("/conversations").json()["conversations"]
+        ids = [c["id"] for c in convs]
+        assert ids.index(b) < ids.index(a), ids
+        by_id = {c["id"]: c for c in convs}
+        assert by_id[b]["pinned"] is True and by_id[a]["pinned"] is False
+
+        # Unknown id -> 404.
+        assert client.post("/conversations/999999/pin",
+                           json={"pinned": True}).status_code == 404
+    finally:
+        client.delete(f"/conversations/{a}")
+        client.delete(f"/conversations/{b}")
+
+
+def test_conversations_pin_migration():
+    """A database created before pinning existed (conversations table
+    with no pinned column) migrates on init: the column appears with
+    0 for old chats, listing works, and a second init is a no-op."""
+    import sqlite3
+    from backend.app import memory as mem
+
+    legacy = TMP / "legacy-pin.db"
+    conn = sqlite3.connect(legacy)
+    conn.execute("""CREATE TABLE conversations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL DEFAULT 'New chat',
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+    conn.execute("""CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL,
+        text TEXT NOT NULL, created_at TEXT NOT NULL,
+        conversation_id INTEGER)""")
+    conn.execute("""CREATE TABLE memories (
+        key TEXT PRIMARY KEY, value TEXT NOT NULL,
+        updated_at TEXT NOT NULL)""")
+    conn.execute("""CREATE TABLE tasks (
+        id TEXT PRIMARY KEY, task TEXT NOT NULL, result TEXT,
+        status TEXT NOT NULL, created_at TEXT NOT NULL)""")
+    conn.execute("INSERT INTO conversations(title, created_at, updated_at) "
+                 "VALUES('old chat', '2026-01-01T00:00:00+00:00', "
+                 "'2026-01-01T00:00:00+00:00')")
+    conn.commit()
+    conn.close()
+
+    original = mem.DB_PATH
+    try:
+        mem.DB_PATH = legacy
+        mem.init_db()
+        mem.init_db()  # idempotent: no second column, no error
+        convs = mem.list_conversations()
+        assert len(convs) == 1, convs
+        assert convs[0]["title"] == "old chat"
+        assert convs[0]["pinned"] is False, convs
+        assert mem.set_conversation_pinned(convs[0]["id"], True) is True
+        assert mem.list_conversations()[0]["pinned"] is True
+    finally:
+        mem.DB_PATH = original
+
+
+def test_conversations_truncate():
+    """Truncate a chat over HTTP: POST /conversations/{id}/truncate
+    keeps the first N messages (oldest first) and reports kept +
+    deleted; keep above the total deletes nothing, keep 0 clears the
+    chat, keep < 0 -> 400, unknown id -> 404. The PWA "edit your own
+    message" flow truncates here, then resends."""
+    from backend.app import memory as mem
+
+    client = _client()
+    cid = client.post("/conversations").json()["id"]
+    try:
+        for i in range(5):
+            mem.log_message("user" if i % 2 == 0 else "agent", f"msg {i}",
+                            conversation_id=cid)
+        resp = client.post(f"/conversations/{cid}/truncate",
+                           json={"keep": 2})
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"kept": 2, "deleted": 3}, resp.text
+        resp = client.get(f"/chat/history?conversation_id={cid}")
+        assert [m["text"] for m in resp.json()["messages"]] == [
+            "msg 0", "msg 1"], resp.text
+        # keep above the total: nothing deleted.
+        resp = client.post(f"/conversations/{cid}/truncate",
+                           json={"keep": 99})
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"kept": 2, "deleted": 0}, resp.text
+        # keep 0 clears the chat.
+        resp = client.post(f"/conversations/{cid}/truncate",
+                           json={"keep": 0})
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"kept": 0, "deleted": 2}, resp.text
+        assert client.get(
+            f"/chat/history?conversation_id={cid}").json()["messages"] == []
+        # Validation + unknown id.
+        assert client.post(f"/conversations/{cid}/truncate",
+                           json={"keep": -1}).status_code == 400
+        assert client.post("/conversations/999999/truncate",
+                           json={"keep": 1}).status_code == 404
+    finally:
+        client.delete(f"/conversations/{cid}")
+
+
+def test_chat_upload():
+    """POST /chat/upload: a text file is saved under workspace/uploads
+    and answered with its relative path only; a name clash gets -1;
+    .exe / extension-less / oversize (> 2 MB) files are 400s; a
+    traversal filename is sanitised and never escapes the workspace;
+    no file sent -> 400. Uploaded files are deleted afterwards so
+    the suite stays re-runnable."""
+    from backend.app.config import settings
+
+    client = _client()
+    uploads = settings.workspace_dir / "uploads"
+    try:
+        resp = client.post("/chat/upload", files={
+            "file": ("notes.txt", b"hello linda", "text/plain")})
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data == {"name": "notes.txt", "size": 11,
+                        "path": "uploads/notes.txt"}, data
+        assert (uploads / "notes.txt").read_bytes() == b"hello linda"
+        assert not data["path"].startswith("/") and "workspace" not in data["path"]
+
+        # Same name again -> -1 suffix, original untouched.
+        resp = client.post("/chat/upload", files={
+            "file": ("notes.txt", b"second", "text/plain")})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["name"] == "notes-1.txt", resp.text
+        assert (uploads / "notes-1.txt").read_bytes() == b"second"
+
+        # Traversal in the filename is stripped; nothing escapes uploads/.
+        resp = client.post("/chat/upload", files={
+            "file": ("../../evil.py", b"bad", "text/x-python")})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["name"] == "evil.py", resp.text
+        assert not (TMP / "evil.py").exists()
+        assert not (settings.workspace_dir / "evil.py").exists()
+
+        # Rejected: executable, no extension, oversize.
+        resp = client.post("/chat/upload", files={
+            "file": ("setup.exe", b"MZ", "application/octet-stream")})
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["detail"], resp.text
+        resp = client.post("/chat/upload", files={
+            "file": ("noext", b"x", "text/plain")})
+        assert resp.status_code == 400, resp.text
+        big = b"x" * (2 * 1024 * 1024 + 1)
+        resp = client.post("/chat/upload", files={
+            "file": ("big.txt", big, "text/plain")})
+        assert resp.status_code == 400, resp.text
+
+        # No file sent -> 400.
+        resp = client.post("/chat/upload", files={})
+        assert resp.status_code == 400, resp.text
+    finally:
+        for name in ("notes.txt", "notes-1.txt", "evil.py"):
+            try:
+                (uploads / name).unlink()
+            except FileNotFoundError:
+                pass
+
+
+def test_health_uptime():
+    """GET /health/detailed reports uptime_seconds (int, >= 0) and
+    started_at (ISO-8601 UTC with timezone), with every existing
+    field/check unchanged."""
+    from datetime import datetime
+
+    client = _client()
+    resp = client.get("/health/detailed")
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert isinstance(data["uptime_seconds"], int), data
+    assert data["uptime_seconds"] >= 0, data
+    assert isinstance(data["started_at"], str) and data["started_at"], data
+    parsed = datetime.fromisoformat(data["started_at"])
+    assert parsed.tzinfo is not None, "started_at must carry UTC timezone"
+    for field in ("all_ok", "provider", "model", "gemini_key_set", "checks"):
+        assert field in data, f"missing existing field {field}"
+
+
+def test_pwa_dark_mode():
+    """Dark mode (PWA): toggle in Settings, persisted in localStorage
+    as "linda-dark-mode", applied via [data-theme="dark"] on <html>
+    (with an inline head script so the saved theme applies before
+    first paint), and a dark palette in style.css."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    assert 'id="setDarkMode"' in html, "index.html missing setDarkMode"
+    assert 'linda-dark-mode' in html, "index.html missing dark-mode head script"
+    assert 'data-theme' in html, "index.html missing data-theme"
+    js = (static / "app.js").read_text()
+    for want in ("linda-dark-mode", "applyDarkMode", "isDarkMode",
+                 'setAttribute("data-theme"', "loadDarkMode"):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    assert '[data-theme="dark"]' in css, "style.css missing dark theme"
+    for want in ("--bg-gradient", "--agent-bubble", "#appbar", "#composer",
+                 ".modal-card", ".chat-item"):
+        assert want in css.split('[data-theme="dark"]', 1)[1], \
+            f"dark theme missing override for {want}"
+
+
+def test_pwa_voice_input():
+    """Voice input (PWA): mic button + listening hint in index.html,
+    Web Speech API in app.js, visible listening state, transcript
+    lands in the composer, and the exact toast on unsupported
+    browsers."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    for want in ('id="micBtn"', 'id="listenHint"'):
+        assert want in html, f"index.html missing {want}"
+    js = (static / "app.js").read_text()
+    for want in ("SpeechRecognition", "webkitSpeechRecognition",
+                 "Listening…", "startListening",
+                 '"Voice input needs Chrome"', "setListeningUI"):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    assert "#micBtn.listening" in css, "style.css missing mic listening state"
+
+
+def test_pwa_pinned_chats():
+    """Pinned chats (PWA): a pin/unpin button on every row in the
+    chats modal, pinned rows marked and sorted first, wired to
+    POST /conversations/{id}/pin {"pinned": bool} with a toast on
+    failure."""
+    static = ROOT / "backend" / "static"
+    js = (static / "app.js").read_text()
+    for want in ("PIN_SVG", "chat-pin-btn", "togglePinConversation",
+                 '/pin', '"pinned"', "pinned ? 1 : 0"):
+        assert want in js, f"app.js missing {want}"
+    assert "Couldn't pin the chat" in js, "no graceful pin failure"
+    css = (static / "style.css").read_text()
+    for want in (".chat-pin-btn", ".chat-item.pinned"):
+        assert want in css, f"style.css missing {want}"
+    # The endpoint itself honours the contract.
+    client = _client()
+    resp = client.post("/conversations/999999/pin", json={"pinned": True})
+    assert resp.status_code in (200, 404), resp.text  # 404 = no such chat
+
+
+def test_pwa_edit_message():
+    """Edit your own message (PWA): pencil button on user bubbles,
+    text loads back into the composer, send first truncates the
+    conversation (POST /conversations/{id}/truncate {"keep": N})
+    and only then re-sends the edited text."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    for want in ('id="editHint"', 'id="editCancelBtn"'):
+        assert want in html, f"index.html missing {want}"
+    js = (static / "app.js").read_text()
+    for want in ("attachEditButton", "edit-btn", "startEditMessage",
+                 "submitEdit", "cancelEdit", "editingMsg",
+                 '/truncate', '"keep"', "chatMsgCount",
+                 "Couldn't edit that message"):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    for want in (".edit-btn", ".edit-hint"):
+        assert want in css, f"style.css missing {want}"
+    # The endpoint itself honours the contract.
+    client = _client()
+    resp = client.post("/conversations/999999/truncate", json={"keep": 0})
+    assert resp.status_code in (200, 404), resp.text
+
+
+def test_pwa_code_block_copy():
+    """Copy button on code blocks (PWA): fenced ``` blocks in replies
+    render as <pre><code> with a Copy button (Clipboard API +
+    textarea fallback, "Copied" feedback), via one delegated
+    listener on #messages."""
+    static = ROOT / "backend" / "static"
+    js = (static / "app.js").read_text()
+    for want in ("renderMessageHtml", "code-block", "code-copy-btn",
+                 "code-lang", '"Copied"', "copyTextFallback",
+                 "navigator.clipboard"):
+        assert want in js, f"app.js missing {want}"
+    # The renderer is used on every path that shows a reply.
+    for want in ("renderMessageHtml(text)", "renderMessageHtml(errText)"):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    for want in (".code-block", ".code-copy-btn", ".code-copy-btn.copied"):
+        assert want in css, f"style.css missing {want}"
+
+
+def test_pwa_draft_autosave():
+    """Draft auto-save (PWA): the composer text is saved per open
+    chat (localStorage key includes the conversation id) as the
+    user types, restored when the chat reopens, cleared on send."""
+    static = ROOT / "backend" / "static"
+    js = (static / "app.js").read_text()
+    for want in ("linda-draft-", "draftKey", "saveDraftNow",
+                 "scheduleDraftSave", "restoreDraft", "clearDraft",
+                 "readDraft"):
+        assert want in js, f"app.js missing {want}"
+    assert 'localStorage.setItem(draftKey()' in js, "draft not saved"
+    assert "restoreDraft()" in js, "draft not restored on open"
+
+
+def test_pwa_offline_reconnect():
+    """Offline indicator + auto-reconnect (PWA): a banner shows on a
+    network failure of /health or /chat, /health is retried with
+    backoff (2s, 5s, 10s, then 15s), and the first success hides
+    the banner and restores Ready."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    assert 'id="offlineBanner"' in html, "index.html missing offlineBanner"
+    assert "Offline — reconnecting…" in html, "banner text missing"
+    js = (static / "app.js").read_text()
+    for want in ("markOffline", "markOnline", "scheduleOfflineRetry",
+                 "OFFLINE_BACKOFF", "offlineRetryTimer", "Back online",
+                 "showOfflineBanner", "hideOfflineBanner"):
+        assert want in js, f"app.js missing {want}"
+    assert "2000, 5000, 10000, 15000" in js, "backoff schedule wrong"
+    css = (static / "style.css").read_text()
+    assert ".offline-banner" in css, "style.css missing .offline-banner"
+
+
+def test_pwa_file_upload():
+    """File upload UI (PWA): attach button + file picker in the
+    composer, multipart field "file" to POST /chat/upload, then a
+    chat message pointing Linda at the file; upload errors are
+    toasts, and a missing endpoint fails gracefully. The uploaded
+    file is deleted afterwards so the suite stays re-runnable."""
+    from backend.app.config import settings
+
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    for want in ('id="attachBtn"', 'id="fileInput"'):
+        assert want in html, f"index.html missing {want}"
+    js = (static / "app.js").read_text()
+    for want in ("uploadFile", "/chat/upload", "FormData",
+                 'formData.append("file", file)',
+                 '"I attached "', '" — please read it: "',
+                 "File upload isn't available on this server yet."):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    assert "#attachBtn" in css, "style.css missing #attachBtn"
+    # The endpoint itself honours the contract.
+    client = _client()
+    try:
+        resp = client.post("/chat/upload", files={"file": ("x.txt", b"hi")})
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["name"] == "x.txt" and data["path"] == "uploads/x.txt", data
+    finally:
+        try:
+            (settings.workspace_dir / "uploads" / "x.txt").unlink()
+        except FileNotFoundError:
+            pass
+
+
+def test_pwa_install_splash():
+    """PWA install + splash: beforeinstallprompt is stashed and an
+    "Install app" button in Settings calls prompt(); a splash
+    overlay with the logo + "Linda" shows while loading and fades
+    out once the app is ready."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    for want in ('id="splash"', 'id="installAppBtn"', 'class="splash-logo"',
+                 'src="/icons/icon-192.png"', "Linda</span>"):
+        assert want in html, f"index.html missing {want}"
+    js = (static / "app.js").read_text()
+    for want in ("beforeinstallprompt", "deferredInstallPrompt",
+                 "hideSplash", "splash-hide", ".prompt()"):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    for want in (".splash", ".splash-hide", ".splash-logo", ".splash-name"):
+        assert want in css, f"style.css missing {want}"
+    # The service worker cache is bumped to v27 with this batch.
+    sw = (static / "sw.js").read_text()
+    assert "linda-shell-v27" in sw, "service worker cache not bumped to v27"
+
+
+def test_pwa_health_panel():
+    """Health panel UI (PWA): the Status modal is one panel with
+    sections — uptime, model in use, token/config status,
+    connections summary — calling GET /health/detailed and
+    GET /connections; uptime renders as "3h 12m" and is omitted
+    when the server does not report it."""
+    static = ROOT / "backend" / "static"
+    js = (static / "app.js").read_text()
+    for want in ("formatUptime", "renderHealth", "health-section",
+                 "uptime_seconds", "started_at", "/connections",
+                 "Connections", "Uptime: ", "Active brain: Gemini"):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    assert ".health-section" in css, "style.css missing .health-section"
+    # The endpoint itself reports the uptime fields the panel reads.
+    client = _client()
+    resp = client.get("/health/detailed")
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert "uptime_seconds" in data and "started_at" in data, data
+    assert isinstance(data["uptime_seconds"], int), data
+    resp = client.get("/connections")
+    assert resp.status_code == 200, resp.text
+    assert "connections" in resp.json(), resp.text
+
+
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     print(f"Temp dir: {TMP}")
@@ -3343,6 +3780,21 @@ if __name__ == "__main__":
     check("pwa_chat_history_renders", test_pwa_chat_history_renders)
     check("agent_tool_discipline", test_agent_tool_discipline)
     check("agent_plan_preview", test_agent_plan_preview)
+    check("conversations_pin", test_conversations_pin)
+    check("conversations_pin_migration", test_conversations_pin_migration)
+    check("conversations_truncate", test_conversations_truncate)
+    check("chat_upload", test_chat_upload)
+    check("health_uptime", test_health_uptime)
+    check("pwa_dark_mode", test_pwa_dark_mode)
+    check("pwa_voice_input", test_pwa_voice_input)
+    check("pwa_pinned_chats", test_pwa_pinned_chats)
+    check("pwa_edit_message", test_pwa_edit_message)
+    check("pwa_code_block_copy", test_pwa_code_block_copy)
+    check("pwa_draft_autosave", test_pwa_draft_autosave)
+    check("pwa_offline_reconnect", test_pwa_offline_reconnect)
+    check("pwa_file_upload", test_pwa_file_upload)
+    check("pwa_install_splash", test_pwa_install_splash)
+    check("pwa_health_panel", test_pwa_health_panel)
 
     print()
     print(f"PASSED: {len(PASSED)}  FAILED: {len(FAILED)}  SKIPPED: {len(SKIPPED)}")
