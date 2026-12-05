@@ -1,8 +1,11 @@
 /* Linda service worker — caches the app shell so the UI loads instantly
    and the app can be installed on the Android home screen.
-   API calls (/health, /chat, /tasks, ...) are never cached: they always
-   go to the network, because they are live agent work. */
-var CACHE_NAME = "linda-shell-v27";
+   Only the shell files below are cached. Every other request — every
+   API call (/chat, /health, /browser, /backup, /connections, /tasks,
+   /settings, ...) — always goes to the network. Caching API GETs
+   once served stale answers (e.g. an empty bookmark list cached at
+   first load, shown again after a bookmark was added). */
+var CACHE_NAME = "linda-shell-v29";
 var SHELL_FILES = [
   "/",
   "/index.html",
@@ -38,12 +41,12 @@ self.addEventListener("activate", function (event) {
 self.addEventListener("fetch", function (event) {
   var url = new URL(event.request.url);
 
-  // API calls: network only, never cached.
-  if (url.pathname === "/chat" || url.pathname === "/health" ||
-      url.pathname === "/health/detailed" ||
-      url.pathname.indexOf("/settings") === 0 ||
-      url.pathname === "/config" || url.pathname === "/memory" ||
-      url.pathname.indexOf("/tasks") === 0) {
+  // Only the app shell is cached. Everything else — every API call —
+  // always goes to the network, so the UI never shows a stale cached
+  // answer (e.g. an empty bookmark list cached at first load, shown
+  // again after a bookmark was added and the page reloaded).
+  var isShell = SHELL_FILES.indexOf(url.pathname) !== -1;
+  if (!isShell) {
     event.respondWith(fetch(event.request));
     return;
   }
@@ -52,15 +55,7 @@ self.addEventListener("fetch", function (event) {
   event.respondWith(
     caches.match(event.request).then(function (cached) {
       if (cached) return cached;
-      return fetch(event.request).then(function (response) {
-        if (response.ok && event.request.method === "GET") {
-          var copy = response.clone();
-          caches.open(CACHE_NAME).then(function (cache) {
-            cache.put(event.request, copy);
-          });
-        }
-        return response;
-      });
+      return fetch(event.request);
     })
   );
 });

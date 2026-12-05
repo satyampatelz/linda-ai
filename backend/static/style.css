@@ -956,3 +956,110 @@ html[data-theme="dark"] .edit-btn { border-color: rgba(148, 163, 184, 0.35); }
 @media (max-width: 899px) {
   html[data-theme="dark"] #stepsCol { background: rgba(15, 23, 42, 0.95); }
 }
+
+/* ---- Text size (Settings select) ----
+   Applied via [data-font-size] on <html> (see app.js applyFontSize);
+   medium is the default (no attribute, base 15px). */
+html[data-font-size="small"] body { font-size: 13.5px; }
+html[data-font-size="small"] .bubble { font-size: 13.5px; line-height: 1.55; }
+html[data-font-size="large"] body { font-size: 17.5px; }
+html[data-font-size="large"] .bubble { font-size: 17.5px; line-height: 1.65; }
+
+/* ---- In-chat search (find bar) ---- */
+.find-bar {
+  display: flex; align-items: center; gap: 6px;
+  padding: 8px 10px; margin: 8px 10px 0;
+  background: var(--glass-strong);
+  border: 1px solid var(--glass-border);
+  border-radius: 14px; box-shadow: var(--shadow-soft);
+}
+.find-bar input {
+  flex: 1; min-width: 0; border: none; outline: none;
+  background: transparent; color: var(--text);
+  font: inherit; font-size: 14px; padding: 4px 2px;
+}
+.find-count {
+  font-size: 12px; color: var(--muted); white-space: nowrap;
+  min-width: 52px; text-align: center;
+}
+/* Search hits inside bubbles: soft amber, the current one stronger. */
+mark.find-hit {
+  background: rgba(251, 191, 36, 0.45);
+  color: inherit; border-radius: 3px; padding: 0 1px;
+}
+mark.find-hit.find-current {
+  background: #f59e0b; color: #fff;
+  outline: 1px solid #d97706;
+}
+.msg.user mark.find-hit.find-current { color: #fff; }
+
+/* ---- Activity (past tasks) ---- */
+.activity-list { display: flex; flex-direction: column; gap: 10px; }
+.activity-row {
+  background: var(--glass); border: 1px solid var(--glass-border);
+  border-radius: 14px; padding: 10px 12px;
+}
+.activity-head {
+  display: flex; align-items: center; gap: 8px; margin-bottom: 4px;
+}
+.act-pill {
+  font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+  border: 1px solid transparent;
+}
+.act-done { color: #15803d; background: #dcfce7; border-color: #86efac; }
+.act-error { color: #b91c1c; background: #fee2e2; border-color: #fca5a5; }
+.act-stopped { color: #92400e; background: #fef3c7; border-color: #fcd34d; }
+.activity-when { font-size: 12px; color: var(--muted); }
+.activity-task { font-weight: 600; word-break: break-word; }
+.activity-result {
+  font-size: 13px; color: var(--muted); margin-top: 2px;
+  word-break: break-word;
+}
+
+/* ---- Welcome tour ---- */
+.tour-card { max-width: 480px; }
+.tour-step-title { font-size: 17px; font-weight: 700; margin-bottom: 6px; }
+.tour-step-text { color: var(--muted); line-height: 1.6; }
+.tour-dots { display: flex; gap: 6px; margin-top: 14px; }
+.tour-dot {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: rgba(124, 108, 240, 0.3);
+}
+.tour-dot.active { background: var(--accent); }
+.tour-footer { justify-content: space-between; }
+.tour-footer .btn:disabled { opacity: 0.45; cursor: default; }
+
+/* ---- Browser bookmarks ---- */
+.btn-bookmark {
+  background: linear-gradient(135deg, #f59e0b 0%, #f97316 100%);
+  color: #fff;
+}
+.bookmarks-list {
+  margin-top: 8px; border-top: 1px solid var(--glass-border);
+  padding-top: 8px; display: flex; flex-direction: column; gap: 4px;
+}
+.bookmarks-head {
+  font-size: 12px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: 0.05em; color: var(--muted);
+}
+.bookmark-row { display: flex; align-items: center; gap: 6px; }
+.bookmark-open {
+  flex: 1; min-width: 0; text-align: left; border: none; background: none;
+  color: var(--accent); font: inherit; font-size: 13.5px; cursor: pointer;
+  padding: 4px 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.bookmark-open:hover { text-decoration: underline; }
+.bookmark-del {
+  border: none; background: none; color: var(--muted); cursor: pointer;
+  font-size: 18px; line-height: 1; padding: 2px 6px; border-radius: 8px;
+}
+.bookmark-del:hover { color: var(--danger); background: rgba(220, 38, 38, 0.08); }
+
+/* Dark mode for the new surfaces. */
+html[data-theme="dark"] .find-bar { background: rgba(30, 41, 59, 0.88); }
+html[data-theme="dark"] mark.find-hit { background: rgba(251, 191, 36, 0.35); }
+html[data-theme="dark"] .activity-row { background: #1e293b; border-color: #334155; }
+html[data-theme="dark"] .act-done { color: #4ade80; background: #14532d; border-color: #166534; }
+html[data-theme="dark"] .act-error { color: #fca5a5; background: #450a0a; border-color: #991b1b; }
+html[data-theme="dark"] .act-stopped { color: #fcd34d; background: #451a03; border-color: #92400e; }
+html[data-theme="dark"] .bookmark-open { color: #c4b5fd; }

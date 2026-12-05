@@ -54,7 +54,14 @@
   var setApiToken = document.getElementById("setApiToken");
   var setAutoSpeak = document.getElementById("setAutoSpeak");
   var setDarkMode = document.getElementById("setDarkMode");
+  var setFontSize = document.getElementById("setFontSize");
+  var setNotifyFinish = document.getElementById("setNotifyFinish");
   var installAppBtn = document.getElementById("installAppBtn");
+  var backupExportBtn = document.getElementById("backupExportBtn");
+  var backupRestoreBtn = document.getElementById("backupRestoreBtn");
+  var backupFileInput = document.getElementById("backupFileInput");
+  var backupMsgEl = document.getElementById("backupMsg");
+  var tourBtn = document.getElementById("tourBtn");
   // No messaging fields here (v0.7): WhatsApp/Instagram auto-reply is
   // controlled by talking to Linda in chat; tokens live in .env only.
 
@@ -66,8 +73,35 @@
   var healthList = document.getElementById("healthList");
   var healthMsg = document.getElementById("healthMsg");
 
-  // Chats modal (side chats)
-  var chatsBtn = document.getElementById("chatsBtn");
+  // Activity modal (past tasks, from the saved log)
+  var activityBtn = document.getElementById("activityBtn");
+  var activityModal = document.getElementById("activityModal");
+  var activityClose = document.getElementById("activityClose");
+  var activityRefresh = document.getElementById("activityRefresh");
+  var activityList = document.getElementById("activityList");
+
+  // Welcome tour modal
+  var tourModal = document.getElementById("tourModal");
+  var tourClose = document.getElementById("tourClose");
+  var tourSkip = document.getElementById("tourSkip");
+  var tourBack = document.getElementById("tourBack");
+  var tourNext = document.getElementById("tourNext");
+  var tourStepTitle = document.getElementById("tourStepTitle");
+  var tourStepText = document.getElementById("tourStepText");
+  var tourDots = document.getElementById("tourDots");
+
+  // In-chat search (find in this chat)
+  var findBtn = document.getElementById("findBtn");
+  var findBar = document.getElementById("findBar");
+  var findInput = document.getElementById("findInput");
+  var findCount = document.getElementById("findCount");
+  var findPrev = document.getElementById("findPrev");
+  var findNext = document.getElementById("findNext");
+  var findClose = document.getElementById("findClose");
+
+  // Browser bookmarks
+  var browserBookmarkBtn = document.getElementById("browserBookmarkBtn");
+  var bookmarksList = document.getElementById("bookmarksList");
   var newChatBtn = document.getElementById("newChatBtn");
   var chatsModal = document.getElementById("chatsModal");
   var chatsClose = document.getElementById("chatsClose");
@@ -118,6 +152,10 @@
   var agentBubble = null;
   var agentStepLine = null;
   var healthAutoShown = false;
+  // True once a health check has settled with everything green. The
+  // welcome tour waits for this (see the first-run block at the end
+  // of init) so it never stacks over the Status warning.
+  var healthSettledOk = false;
   var currentConversationId = null; // side chat currently open
   var conversations = []; // all side chats, most recently active first
   var lastUserText = ""; // last message the user sent (for the retry button)
@@ -167,6 +205,96 @@
   if (setDarkMode) {
     setDarkMode.addEventListener("change", function () {
       applyDarkMode(setDarkMode.checked);
+    });
+  }
+
+  // ---- Text size (Settings select, browser-only, default medium) ----
+  // Persisted in localStorage as "linda-font-size" ("small"/"medium"/
+  // "large"); applied via [data-font-size] on <html> — the sizes live
+  // in style.css. An inline script in index.html applies it before
+  // first paint, like dark mode, so there is no size flash on reload.
+  var FONT_SIZE_KEY = "linda-font-size";
+  function getFontSize() {
+    try {
+      var v = localStorage.getItem(FONT_SIZE_KEY);
+      return (v === "small" || v === "large") ? v : "medium";
+    } catch (e) { return "medium"; }
+  }
+  function applyFontSize(size) {
+    size = (size === "small" || size === "large") ? size : "medium";
+    if (size === "medium") {
+      document.documentElement.removeAttribute("data-font-size");
+    } else {
+      document.documentElement.setAttribute("data-font-size", size);
+    }
+    try { localStorage.setItem(FONT_SIZE_KEY, size); } catch (e) {}
+    if (setFontSize) setFontSize.value = size;
+  }
+  function loadFontSize() { applyFontSize(getFontSize()); }
+  if (setFontSize) {
+    setFontSize.addEventListener("change", function () {
+      applyFontSize(setFontSize.value);
+    });
+  }
+
+  // ---- Task-finish notifications (Settings toggle, browser-only) ----
+  // Off by default. Turning it on asks the browser for permission
+  // (once); a finished task then shows a system notification — but
+  // only when this tab is in the background, since the chat already
+  // shows the reply when you're looking at it.
+  var NOTIFY_KEY = "linda-notify-finish";
+  function notifyOnFinishEnabled() {
+    try { return localStorage.getItem(NOTIFY_KEY) === "1"; } catch (e) { return false; }
+  }
+  function setNotifyOnFinishEnabled(on) {
+    try { localStorage.setItem(NOTIFY_KEY, on ? "1" : "0"); } catch (e) {}
+    if (setNotifyFinish) setNotifyFinish.checked = !!on;
+  }
+  function notifyTaskFinished(status, text) {
+    if (!notifyOnFinishEnabled()) return;
+    if (!("Notification" in window)) return;
+    if (Notification.permission !== "granted") return;
+    if (!document.hidden) return; // you're looking at the reply already
+    var title = status === "done" ? "Linda — task finished"
+      : status === "stopped" ? "Linda — task stopped"
+      : "Linda — task failed";
+    var body = String(text || "").replace(/\s+/g, " ").trim().slice(0, 120)
+      || "Your task is done.";
+    try {
+      new Notification(title, { body: body, icon: "/icons/icon-192.png" });
+    } catch (e) { /* notifications are a bonus, never a crash */ }
+  }
+  if (setNotifyFinish) {
+    setNotifyFinish.addEventListener("change", function () {
+      if (!setNotifyFinish.checked) {
+        setNotifyOnFinishEnabled(false);
+        return;
+      }
+      if (!("Notification" in window)) {
+        showToast("This browser doesn't support notifications.", true);
+        setNotifyFinish.checked = false;
+        return;
+      }
+      if (Notification.permission === "granted") {
+        setNotifyOnFinishEnabled(true);
+        return;
+      }
+      if (Notification.permission === "denied") {
+        showToast("Notifications are blocked for this site — allow them in your browser settings first.", true);
+        setNotifyFinish.checked = false;
+        return;
+      }
+      Notification.requestPermission().then(function (perm) {
+        if (perm === "granted") {
+          setNotifyOnFinishEnabled(true);
+          showToast("Notifications on — Linda will tell you when a task finishes.");
+        } else {
+          setNotifyFinish.checked = false;
+          showToast("Notifications need permission — the toggle stays off.", true);
+        }
+      }).catch(function () {
+        setNotifyFinish.checked = false;
+      });
     });
   }
 
@@ -708,12 +836,20 @@
   function closeAllModals() {
     closeModal(settingsModal);
     closeModal(healthModal);
+    closeModal(activityModal);
+    if (tourModal && !tourModal.classList.contains("hidden")) closeTour();
+    if (findBar && !findBar.classList.contains("hidden")) closeFind();
   }
-  [settingsModal, healthModal].forEach(function (modal) {
+  [settingsModal, healthModal, activityModal].forEach(function (modal) {
     modal.addEventListener("click", function (e) {
       if (e.target === modal) closeModal(modal);
     });
   });
+  if (tourModal) {
+    tourModal.addEventListener("click", function (e) {
+      if (e.target === tourModal) closeTour();
+    });
+  }
   document.addEventListener("keydown", function (e) {
     if (e.key === "Escape") {
       closeAllModals();
@@ -732,6 +868,8 @@
     setGeminiKey.value = "";
     setApiToken.value = getToken();
     setAutoSpeak.checked = autoSpeakEnabled(); // browser-only preference
+    if (setFontSize) setFontSize.value = getFontSize();
+    if (setNotifyFinish) setNotifyFinish.checked = notifyOnFinishEnabled();
     apiFetch("/settings")
       .then(function (r) { return r.json(); })
       .then(function (s) {
@@ -980,6 +1118,7 @@
       healthList.innerHTML = '<p class="steps-empty">Status check failed.</p>';
       return;
     }
+    healthSettledOk = !!data.all_ok;
     var html = "";
     // Health icons are small custom SVGs (v0.5) — filled circle + white
     // glyph: green check, red cross, grey dash. Same paths as the
@@ -1376,6 +1515,8 @@
         if (retryBtn) retryBtn.classList.remove("hidden");
       }
       if (task.status === "done" && autoSpeakEnabled()) speakText(text, speakBtn);
+      // Finished while the tab was in the background? Tell the user.
+      notifyTaskFinished(task.status, text);
     }
     agentBubble = null;
     agentStepLine = null;
@@ -1391,6 +1532,11 @@
     checkMessagingPending();
     // The chat's title/order may have changed — refresh the list.
     loadConversations();
+    // A re-rendered reply drops the find marks — re-run the search
+    // when the find bar is open so matches stay highlighted.
+    if (findBar && !findBar.classList.contains("hidden") && findInput.value.trim()) {
+      runFind(findInput.value.trim());
+    }
   }
 
   function pollTask() {
@@ -1508,6 +1654,144 @@
         sendBtn.disabled = false;
         stopBtn.classList.add("hidden");
       });
+  }
+
+  // ---- In-chat search (find in this chat) ----
+  // Type in the find bar; every match in the open chat's bubbles is
+  // wrapped in a <mark class="find-hit"> (text nodes only — the
+  // buttons and markup are never touched). Enter jumps to the next
+  // match, Shift+Enter back, Esc closes and unwraps everything.
+  // Marks are transient: a re-rendered bubble (task finish) drops
+  // them, and finishTaskUI re-runs the search when the bar is open.
+  var findMatches = [];
+  var findCurrent = -1;
+  var findTimer = null;
+
+  function collectTextNodes(el, out) {
+    var child = el.firstChild;
+    while (child) {
+      var next = child.nextSibling;
+      if (child.nodeType === 3) {
+        out.push(child);
+      } else if (child.nodeType === 1 && child.tagName !== "MARK") {
+        collectTextNodes(child, out);
+      }
+      child = next;
+    }
+  }
+
+  function wrapTextNodeMatches(node, queryLower) {
+    var remaining = node.nodeValue;
+    var remainingLower = remaining.toLowerCase();
+    if (remainingLower.indexOf(queryLower) === -1) return [];
+    var marks = [];
+    var frag = document.createDocumentFragment();
+    var parent = node.parentNode;
+    while (true) {
+      var i = remainingLower.indexOf(queryLower);
+      if (i === -1) {
+        frag.appendChild(document.createTextNode(remaining));
+        break;
+      }
+      if (i > 0) frag.appendChild(document.createTextNode(remaining.slice(0, i)));
+      var mark = document.createElement("mark");
+      mark.className = "find-hit";
+      mark.textContent = remaining.slice(i, i + queryLower.length);
+      frag.appendChild(mark);
+      marks.push(mark);
+      remaining = remaining.slice(i + queryLower.length);
+      remainingLower = remaining.toLowerCase();
+    }
+    parent.replaceChild(frag, node);
+    return marks;
+  }
+
+  function clearFindMarks() {
+    var marks = messagesEl.querySelectorAll("mark.find-hit");
+    marks.forEach(function (m) {
+      var parent = m.parentNode;
+      if (parent) {
+        parent.replaceChild(document.createTextNode(m.textContent), m);
+        parent.normalize();
+      }
+    });
+    findMatches = [];
+    findCurrent = -1;
+  }
+
+  function updateFindCount() {
+    if (!findInput.value.trim()) { findCount.textContent = ""; return; }
+    if (!findMatches.length) { findCount.textContent = "No matches"; return; }
+    findCount.textContent = (findCurrent + 1) + " of " + findMatches.length;
+  }
+
+  function highlightFindCurrent(scroll) {
+    findMatches.forEach(function (m, i) {
+      m.classList.toggle("find-current", i === findCurrent);
+    });
+    if (scroll && findCurrent >= 0 && findMatches[findCurrent]) {
+      findMatches[findCurrent].scrollIntoView({ block: "center" });
+    }
+    updateFindCount();
+  }
+
+  function runFind(query) {
+    clearFindMarks();
+    query = (query || "").trim();
+    if (!query) { findCount.textContent = ""; return; }
+    var lower = query.toLowerCase();
+    var bubbles = messagesEl.querySelectorAll(".bubble");
+    bubbles.forEach(function (bubble) {
+      var nodes = [];
+      collectTextNodes(bubble, nodes);
+      nodes.forEach(function (node) {
+        wrapTextNodeMatches(node, lower).forEach(function (m) {
+          findMatches.push(m);
+        });
+      });
+    });
+    findCurrent = findMatches.length ? 0 : -1;
+    highlightFindCurrent(true);
+  }
+
+  function stepFind(dir) {
+    if (!findMatches.length) return;
+    findCurrent = (findCurrent + dir + findMatches.length) % findMatches.length;
+    highlightFindCurrent(true);
+  }
+
+  function openFind() {
+    findBar.classList.remove("hidden");
+    findInput.focus();
+    if (findInput.value.trim()) runFind(findInput.value.trim());
+  }
+
+  function closeFind() {
+    findBar.classList.add("hidden");
+    clearFindMarks();
+    findInput.value = "";
+    findCount.textContent = "";
+    inputEl.focus();
+  }
+
+  if (findBtn) findBtn.addEventListener("click", openFind);
+  if (findClose) findClose.addEventListener("click", closeFind);
+  if (findNext) findNext.addEventListener("click", function () { stepFind(1); });
+  if (findPrev) findPrev.addEventListener("click", function () { stepFind(-1); });
+  if (findInput) {
+    findInput.addEventListener("input", function () {
+      if (findTimer) clearTimeout(findTimer);
+      findTimer = setTimeout(function () { runFind(findInput.value); }, 200);
+    });
+    findInput.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        stepFind(e.shiftKey ? -1 : 1);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        closeFind();
+      }
+    });
   }
 
   // ---- Side chats (conversations) ----
@@ -2101,6 +2385,337 @@
   stepsClose.addEventListener("click", closeSheet);
   backdrop.addEventListener("click", closeSheet);
 
+  // ---- Activity (past tasks, from the saved log) ----
+  // GET /tasks/history is the durable SQLite log — it survives a
+  // server restart, unlike the in-memory /tasks list. Each row shows
+  // what was asked, when, and how it ended (done / error / stopped).
+  function renderActivity(tasks) {
+    if (!tasks || !tasks.length) {
+      activityList.innerHTML = '<p class="steps-empty">No finished tasks yet — send Linda a message and it will show up here.</p>';
+      return;
+    }
+    activityList.innerHTML = "";
+    tasks.forEach(function (t) {
+      var row = document.createElement("div");
+      row.className = "activity-row";
+      var status = t.status || "done";
+      var pill = document.createElement("span");
+      pill.className = "act-pill act-" + status;
+      pill.textContent = status === "done" ? "Done"
+        : status === "error" ? "Failed" : "Stopped";
+      var head = document.createElement("div");
+      head.className = "activity-head";
+      head.appendChild(pill);
+      var when = document.createElement("span");
+      when.className = "activity-when";
+      when.textContent = t.created_at ? formatChatDate(t.created_at) : "";
+      head.appendChild(when);
+      row.appendChild(head);
+      var task = document.createElement("div");
+      task.className = "activity-task";
+      task.textContent = (t.task || "").slice(0, 200);
+      row.appendChild(task);
+      if (t.result) {
+        var res = document.createElement("div");
+        res.className = "activity-result";
+        res.textContent = String(t.result).slice(0, 200);
+        row.appendChild(res);
+      }
+      activityList.appendChild(row);
+    });
+  }
+
+  function loadActivity() {
+    activityList.innerHTML = '<p class="steps-empty">Loading activity…</p>';
+    apiFetch("/tasks/history?limit=50")
+      .then(function (r) { return r.json(); })
+      .then(function (d) { renderActivity((d && d.tasks) || []); })
+      .catch(function () {
+        activityList.innerHTML = '<p class="steps-empty">Couldn\'t load activity — is the server running?</p>';
+      });
+  }
+
+  if (activityBtn) activityBtn.addEventListener("click", function () {
+    loadActivity();
+    openModal(activityModal);
+  });
+  if (activityClose) activityClose.addEventListener("click", function () { closeModal(activityModal); });
+  if (activityRefresh) activityRefresh.addEventListener("click", loadActivity);
+
+  // ---- Welcome tour (first run + Settings → Help) ----
+  // Four short steps in a modal — no element spotlighting, so it
+  // works the same on phone and desktop. Shown once automatically
+  // (localStorage flag); reopen anytime from Settings → Help.
+  var TOUR_KEY = "linda-tour-done";
+  var TOUR_STEPS = [
+    {
+      title: "1. Chat with Linda",
+      text: "Type what you need in the composer at the bottom. Linda plans the work and does it — you watch each step live in the Live steps panel (tap Steps on your phone)."
+    },
+    {
+      title: "2. Browser — live",
+      text: "When Linda opens a website, it shows right here in the chat. Open browser enlarges it, Take control lets you click and type in the page yourself, and Stop task stops the work. The Bookmark button saves the page for later."
+    },
+    {
+      title: "3. Connections",
+      text: "Settings → Connections shows WhatsApp, Instagram and Gmail — what is connected right now, and how to connect the rest. Tokens are never shown here."
+    },
+    {
+      title: "4. Settings & backup",
+      text: "Settings holds the Gemini key, model, dark mode, text size and notifications. Backup & restore downloads one file with all your chats — restoring adds them back, or replaces everything, but only with your say-so."
+    }
+  ];
+  var tourStep = 0;
+
+  function renderTourStep() {
+    var step = TOUR_STEPS[tourStep];
+    tourStepTitle.textContent = step.title;
+    tourStepText.textContent = step.text;
+    tourDots.innerHTML = "";
+    TOUR_STEPS.forEach(function (_, i) {
+      var dot = document.createElement("span");
+      dot.className = "tour-dot" + (i === tourStep ? " active" : "");
+      tourDots.appendChild(dot);
+    });
+    tourBack.disabled = tourStep === 0;
+    tourNext.textContent = tourStep === TOUR_STEPS.length - 1 ? "Done" : "Next";
+  }
+
+  function markTourDone() {
+    try { localStorage.setItem(TOUR_KEY, "1"); } catch (e) {}
+  }
+
+  function openTour() {
+    tourStep = 0;
+    renderTourStep();
+    openModal(tourModal);
+  }
+
+  function closeTour() {
+    markTourDone();
+    closeModal(tourModal);
+  }
+
+  if (tourNext) tourNext.addEventListener("click", function () {
+    if (tourStep === TOUR_STEPS.length - 1) { closeTour(); return; }
+    tourStep++;
+    renderTourStep();
+  });
+  if (tourBack) tourBack.addEventListener("click", function () {
+    if (tourStep > 0) { tourStep--; renderTourStep(); }
+  });
+  if (tourSkip) tourSkip.addEventListener("click", closeTour);
+  if (tourClose) tourClose.addEventListener("click", closeTour);
+  if (tourBtn) tourBtn.addEventListener("click", function () {
+    closeModal(settingsModal);
+    openTour();
+  });
+
+  // ---- Backup & restore (Settings) ----
+  // Export: GET /backup/export -> a linda-backup-YYYYMMDD-HHMM.json
+  // download (all chats + facts + task history; no secrets ever).
+  // Restore: pick a .json file -> merge (adds the backup's chats
+  // alongside the current ones) or, only if the user confirms twice,
+  // replace (wipes everything first). The file is validated on the
+  // server before anything is written.
+  function backupMsg(text, isError) {
+    if (!backupMsgEl) return;
+    backupMsgEl.textContent = text;
+    backupMsgEl.className = "form-msg " + (isError ? "error" : "ok");
+  }
+
+  function exportBackup() {
+    if (!backupExportBtn) return;
+    backupExportBtn.disabled = true;
+    apiFetch("/backup/export")
+      .then(function (r) {
+        if (!r.ok) throw new Error("export");
+        return r.json();
+      })
+      .then(function (data) {
+        var blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+        var a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "linda-backup-" + exportFileStamp(new Date()) + ".json";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+        backupMsg("Backup downloaded — keep the file somewhere safe.");
+        showToast("Backup downloaded");
+      })
+      .catch(function () {
+        backupMsg("Couldn't download the backup — is the server running?", true);
+      })
+      .then(function () { backupExportBtn.disabled = false; });
+  }
+
+  function restoreBackupFile(file) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      var backup;
+      try {
+        backup = JSON.parse(reader.result);
+      } catch (e) {
+        backupMsg("That file isn't a valid backup — pick the .json file Linda downloaded.", true);
+        return;
+      }
+      if (!backup || backup.app !== "linda") {
+        backupMsg("That file isn't a Linda backup.", true);
+        return;
+      }
+      var count = (backup.conversations || []).length;
+      if (!window.confirm("Add this backup's " + count + " chat(s) alongside your current ones?\n\nOK = merge (nothing current is deleted).\nCancel = do nothing.")) {
+        if (!window.confirm("Replace EVERYTHING with this backup instead?\n\nThis wipes all current chats, tasks and saved facts first. Only continue if you really mean it.")) {
+          return;
+        }
+        sendRestore(backup, "replace", true);
+        return;
+      }
+      sendRestore(backup, "merge", false);
+    };
+    reader.onerror = function () {
+      backupMsg("Couldn't read that file — try again.", true);
+    };
+    reader.readAsText(file);
+  }
+
+  function sendRestore(backup, mode, confirmReplace) {
+    backupMsg("Restoring…");
+    apiFetch("/backup/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ backup: backup, mode: mode, confirm_replace: confirmReplace }),
+    })
+      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+      .then(function (res) {
+        if (!res.ok) throw new Error((res.d && res.d.detail) || "Restore failed.");
+        var c = (res.d && res.d.restored) || {};
+        backupMsg((res.d.message || "Backup restored.") +
+          " (" + (c.conversations || 0) + " chats, " + (c.messages || 0) + " messages.)");
+        showToast("Backup restored");
+        loadConversations();
+        clearChatBubbles();
+        loadChatHistory(currentConversationId);
+      })
+      .catch(function (err) {
+        backupMsg(err.message || "Couldn't restore the backup.", true);
+      });
+  }
+
+  if (backupExportBtn) backupExportBtn.addEventListener("click", exportBackup);
+  if (backupRestoreBtn && backupFileInput) {
+    backupRestoreBtn.addEventListener("click", function () { backupFileInput.click(); });
+    backupFileInput.addEventListener("change", function () {
+      var file = backupFileInput.files && backupFileInput.files[0];
+      backupFileInput.value = "";
+      if (!file) return;
+      restoreBackupFile(file);
+    });
+  }
+
+  // ---- Browser bookmarks ----
+  // The Bookmark button saves the page currently open in the panel
+  // (POST /browser/bookmarks — same URL twice just updates the title).
+  // The list below the panel controls reopens a page in the agent
+  // browser (POST /browser/open) or deletes it. Loaded once at
+  // startup and after every save/delete/open.
+  function renderBookmarks(bookmarks) {
+    if (!bookmarksList) return;
+    bookmarksList.innerHTML = "";
+    if (!bookmarks || !bookmarks.length) {
+      bookmarksList.classList.add("hidden");
+      return;
+    }
+    bookmarksList.classList.remove("hidden");
+    var head = document.createElement("div");
+    head.className = "bookmarks-head";
+    head.textContent = "Saved pages";
+    bookmarksList.appendChild(head);
+    bookmarks.forEach(function (b) {
+      var row = document.createElement("div");
+      row.className = "bookmark-row";
+      var open = document.createElement("button");
+      open.type = "button";
+      open.className = "bookmark-open";
+      open.title = b.url;
+      open.textContent = b.title || b.url;
+      open.addEventListener("click", function () { openBookmark(b); });
+      var del = document.createElement("button");
+      del.type = "button";
+      del.className = "bookmark-del";
+      del.title = "Remove bookmark";
+      del.setAttribute("aria-label", "Remove bookmark");
+      del.textContent = "×";
+      del.addEventListener("click", function () { deleteBookmark(b.id); });
+      row.appendChild(open);
+      row.appendChild(del);
+      bookmarksList.appendChild(row);
+    });
+  }
+
+  function loadBookmarks() {
+    if (!bookmarksList) return;
+    apiFetch("/browser/bookmarks")
+      .then(function (r) { return r.json(); })
+      .then(function (d) { renderBookmarks((d && d.bookmarks) || []); })
+      .catch(function () { /* bookmarks are a bonus, never a crash */ });
+  }
+
+  function openBookmark(b) {
+    apiFetch("/browser/open", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: b.url }),
+    })
+      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+      .then(function (res) {
+        if (!res.ok) throw new Error((res.d && res.d.detail) || "Couldn't open that page.");
+        if (res.d.state) applyBrowserState(res.d.state);
+        refreshBrowserFrame();
+        showToast("Opened " + (b.title || b.url));
+      })
+      .catch(function (err) {
+        showToast(err.message || "Couldn't open that page.", true);
+      });
+  }
+
+  function deleteBookmark(id) {
+    apiFetch("/browser/bookmarks/" + id, { method: "DELETE" })
+      .then(function (r) { if (!r.ok) throw new Error("delete"); return r.json(); })
+      .then(function () { loadBookmarks(); })
+      .catch(function () {
+        showToast("Couldn't remove the bookmark.", true);
+      });
+  }
+
+  if (browserBookmarkBtn) browserBookmarkBtn.addEventListener("click", function () {
+    var url = browserLiveUrl ? browserLiveUrl.textContent.trim() : "";
+    if (!url) {
+      showToast("No page is open to bookmark yet.", true);
+      return;
+    }
+    var title = "";
+    try {
+      var u = new URL(url);
+      title = u.hostname + u.pathname;
+    } catch (e) { title = url; }
+    apiFetch("/browser/bookmarks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: url, title: title }),
+    })
+      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+      .then(function (res) {
+        if (!res.ok) throw new Error((res.d && res.d.detail) || "Couldn't save the bookmark.");
+        showToast("Bookmarked");
+        loadBookmarks();
+      })
+      .catch(function (err) {
+        showToast(err.message || "Couldn't save the bookmark.", true);
+      });
+  });
+
   // ---- PWA: install prompt + splash screen ----
   // beforeinstallprompt is stashed; the "Install app" button in
   // Settings appears only when the browser offers installation, and
@@ -2148,11 +2763,47 @@
   }
 
   loadDarkMode(); // apply the saved theme before first paint settles
+  loadFontSize(); // apply the saved text size (same, no flash)
   refreshHealth();
   setInterval(refreshHealth, 30000);
   loadHealth(true); // Auto-show the Status panel on first run if broken.
   initConversations(); // side chats: open the most recent chat + its history.
   checkMessagingPending(); // Show the secure box if a setup is waiting.
+  loadBookmarks(); // Saved browser pages under the panel controls.
+  // First run ever: show the welcome tour once the app has settled
+  // (the splash is gone by then); never again unless asked from Help.
+  // It waits for the health check to settle GREEN and for no other
+  // modal to be open — on a broken first run the Status panel
+  // auto-pops instead, and the tour must never stack over it. If
+  // health never goes green, the tour stays for Settings → Help.
+  // The flag is only set when the tour is closed, so a skipped
+  // auto-show is not lost: it shows on a later clean first run.
+  try {
+    if (!localStorage.getItem(TOUR_KEY)) {
+      var tourTries = 0;
+      var tourTimer = setInterval(function () {
+        tourTries++;
+        // The tour may already be done (user finished it, or opened it
+        // from Help and closed it) — stop polling instead of popping
+        // it up again over whatever they are doing.
+        try {
+          if (localStorage.getItem(TOUR_KEY)) {
+            clearInterval(tourTimer);
+            return;
+          }
+        } catch (e) {}
+        var anyModalOpen = Array.prototype.some.call(
+          document.querySelectorAll(".modal"),
+          function (m) { return !m.classList.contains("hidden"); });
+        if (healthSettledOk && !anyModalOpen) {
+          clearInterval(tourTimer);
+          openTour();
+        } else if (tourTries >= 10) {
+          clearInterval(tourTimer);
+        }
+      }, 1000);
+    }
+  } catch (e) {}
   // The static welcome bubble gets its speaker + copy buttons too.
   (function () {
     var welcome = messagesEl.querySelector(".msg.agent .bubble");
