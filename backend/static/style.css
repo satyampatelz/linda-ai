@@ -741,3 +741,218 @@ body::after {
   .modal { align-items: center; }
   .modal-card { border-radius: 20px; width: 560px; max-height: 85vh; }
 }
+
+/* ---- Splash screen (PWA) ---- */
+.splash {
+  position: fixed; inset: 0; z-index: 100;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+  background: linear-gradient(160deg, #d6ecfd 0%, #e9e1fc 45%, #fde7d3 100%);
+  transition: opacity 0.5s ease;
+}
+.splash-logo {
+  width: 96px; height: 96px; border-radius: 28px;
+  box-shadow: 0 12px 32px rgba(124, 108, 240, 0.45);
+}
+.splash-name { font-size: 30px; font-weight: 700; letter-spacing: -0.02em; color: #1e2a4a; }
+.splash-hide { opacity: 0; pointer-events: none; }
+
+/* ---- Offline banner ---- */
+.offline-banner {
+  margin: 10px 12px 0; padding: 8px 14px; text-align: center;
+  background: #fef3c7; color: #92400e;
+  border: 1px solid #fde68a; border-radius: 999px;
+  font-size: 13px; font-weight: 600;
+  box-shadow: var(--shadow-card);
+  flex-shrink: 0;
+}
+
+/* ---- Edit-message hint (above the composer) ---- */
+.edit-hint {
+  margin: 0 12px 8px; padding: 8px 8px 8px 13px;
+  background: var(--glass-strong); border: 1px solid var(--glass-border);
+  border-radius: 999px; font-size: 13px; color: var(--text);
+  box-shadow: var(--shadow-card);
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+}
+.edit-hint span { flex: 1; text-align: center; }
+#editCancelBtn {
+  background: none; border: none; cursor: pointer; padding: 5px;
+  border-radius: 50%; display: flex; align-items: center; flex-shrink: 0;
+}
+#editCancelBtn:active { background: #eef2ff; }
+
+/* ---- Attach button (composer) — same glass circle as the mic ---- */
+#attachBtn {
+  width: 46px; height: 46px; border: 1px solid var(--glass-border);
+  border-radius: 50%;
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.96) 0%, rgba(233, 226, 253, 0.92) 100%);
+  cursor: pointer; flex-shrink: 0; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 4px 14px rgba(124, 108, 240, 0.28), 0 0 0 3px rgba(167, 139, 250, 0.1), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+#attachBtn:active { transform: scale(0.93); }
+#attachBtn svg { display: block; }
+
+/* ---- Edit button on user messages — same badge family as copy ---- */
+.edit-btn {
+  position: relative; z-index: 1;
+  align-self: flex-end; flex-shrink: 0;
+  width: 28px; height: 28px; margin: 0 0 2px 4px;
+  border: 1px solid rgba(255, 255, 255, 0.9); border-radius: 50%;
+  background: var(--glass-strong); cursor: pointer; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 4px 12px rgba(90, 110, 160, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  transition: transform 0.12s ease;
+}
+.edit-btn:active { transform: scale(0.92); }
+.edit-btn svg { display: block; }
+
+/* ---- Pin button on chat rows ---- */
+.chat-pin-btn {
+  background: none; border: none; cursor: pointer; padding: 8px;
+  border-radius: 9px; display: flex; align-items: center; flex-shrink: 0;
+}
+.chat-pin-btn:active { background: #eef2ff; }
+.chat-pin-btn.active { background: #ede9fe; }
+.chat-pin-btn.active svg [stroke="url(#voiceGrad)"] { stroke: #7c6cf0; }
+.chat-pin-btn.active svg [fill="url(#voiceGrad)"] { fill: #7c6cf0; }
+.chat-item.pinned { border-color: #c7d2fe; background: #f5f3ff; }
+
+/* ---- Code blocks in replies + their copy button ---- */
+.bubble pre.code-block {
+  position: relative;
+  background: #0f172a; color: #e2e8f0;
+  border-radius: 12px; padding: 12px;
+  margin: 8px 0; overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px; line-height: 1.5;
+  white-space: pre;
+}
+.bubble pre.code-block code { background: none; padding: 0; }
+.code-lang {
+  position: absolute; top: 8px; left: 12px;
+  font-size: 11px; font-weight: 600; color: #94a3b8;
+  text-transform: uppercase; letter-spacing: 0.04em;
+}
+.code-copy-btn {
+  position: sticky; float: right; top: 0;
+  padding: 4px 10px; border-radius: 8px;
+  background: rgba(255, 255, 255, 0.14); color: #e2e8f0;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  font-size: 12px; font-weight: 600; cursor: pointer;
+  font-family: inherit;
+}
+.code-copy-btn.copied { background: #16a34a; border-color: #16a34a; color: #fff; }
+
+/* ---- Health panel sections ---- */
+.health-section {
+  font-size: 13px; font-weight: 700; letter-spacing: -0.01em;
+  color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em;
+  margin: 6px 0 -2px;
+}
+.health-section:first-child { margin-top: 0; }
+
+/* ---- Dark mode ----
+   Applied via [data-theme="dark"] on <html> (see app.js applyDarkMode).
+   Variable overrides cover most surfaces; the rules below cover the
+   components that hard-code light colours. */
+html[data-theme="dark"] {
+  --bg-gradient: linear-gradient(160deg, #0b1220 0%, #171a33 38%, #241b38 68%, #131a2e 100%);
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --accent: #a78bfa;
+  --glass: rgba(30, 41, 59, 0.62);
+  --glass-strong: rgba(30, 41, 59, 0.88);
+  --glass-border: rgba(148, 163, 184, 0.28);
+  --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 28px rgba(0, 0, 0, 0.35);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3), 0 6px 18px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(148, 163, 184, 0.12);
+  --shadow-lift: 0 2px 4px rgba(0, 0, 0, 0.3), 0 16px 40px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(148, 163, 184, 0.12);
+  --agent-bubble: rgba(30, 41, 59, 0.92);
+}
+html[data-theme="dark"] body::before {
+  background:
+    radial-gradient(480px 360px at 92% -6%, rgba(251, 191, 36, 0.12), transparent 70%),
+    radial-gradient(520px 380px at -8% 96%, rgba(56, 189, 248, 0.14), transparent 70%),
+    radial-gradient(420px 320px at 98% 72%, rgba(167, 139, 250, 0.12), transparent 70%),
+    radial-gradient(380px 300px at 18% 8%, rgba(244, 114, 182, 0.08), transparent 70%);
+}
+html[data-theme="dark"] body::after {
+  background: radial-gradient(300px 220px at 55% 45%, rgba(148, 163, 184, 0.08), transparent 70%);
+}
+html[data-theme="dark"] #appbar {
+  background: linear-gradient(180deg, rgba(30, 41, 59, 0.85) 0%, rgba(30, 41, 59, 0.65) 100%);
+  box-shadow: 0 1px 0 rgba(148, 163, 184, 0.15), 0 8px 24px rgba(0, 0, 0, 0.3);
+}
+html[data-theme="dark"] .pill-on { color: #4ade80; background: #14532d; border-color: #166534; }
+html[data-theme="dark"] #composer {
+  background: rgba(15, 23, 42, 0.72);
+  box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.3);
+}
+html[data-theme="dark"] #input {
+  background: rgba(30, 41, 59, 0.96); color: var(--text);
+  border-color: rgba(148, 163, 184, 0.3);
+}
+html[data-theme="dark"] #input::placeholder { color: #64748b; }
+html[data-theme="dark"] #micBtn,
+html[data-theme="dark"] #attachBtn {
+  background: linear-gradient(135deg, rgba(51, 65, 85, 0.96) 0%, rgba(30, 41, 59, 0.92) 100%);
+}
+html[data-theme="dark"] .modal-card { background: rgba(15, 23, 42, 0.97); }
+html[data-theme="dark"] .modal-header,
+html[data-theme="dark"] .modal-footer { border-color: #1e293b; }
+html[data-theme="dark"] .modal-section { border-color: #1e293b; }
+html[data-theme="dark"] .field select,
+html[data-theme="dark"] .field input,
+html[data-theme="dark"] .chats-search,
+html[data-theme="dark"] .browser-type-row input {
+  background: #1e293b; color: var(--text); border-color: #334155;
+}
+html[data-theme="dark"] .field-hint code { background: #1e293b; color: #c4b5fd; }
+html[data-theme="dark"] .chat-item { background: #1e293b; border-color: #334155; }
+html[data-theme="dark"] .chat-item.active { border-color: var(--accent); }
+html[data-theme="dark"] .chat-item.pinned { background: #2e2a4f; border-color: #4c4585; }
+html[data-theme="dark"] .chat-item-main:active { background: #334155; }
+html[data-theme="dark"] .chat-pin-btn.active { background: #3730a3; }
+html[data-theme="dark"] .chat-pin-btn:active,
+html[data-theme="dark"] .chat-rename-btn:active,
+html[data-theme="dark"] #editCancelBtn:active { background: #334155; }
+html[data-theme="dark"] .health-row { background: #1e293b; border-color: #334155; }
+html[data-theme="dark"] .health-row.skip { border-left-color: #334155; }
+html[data-theme="dark"] .step { background: #1e293b; }
+html[data-theme="dark"] .step-result { background: #0f172a; border-color: #1e293b; }
+html[data-theme="dark"] #stepsCol { background: rgba(15, 23, 42, 0.85); }
+html[data-theme="dark"] .browser-live { background: #1e293b; }
+html[data-theme="dark"] .browser-live-url { background: rgba(15, 23, 42, 0.6); }
+html[data-theme="dark"] .toast { background: #1e293b; color: var(--text); }
+html[data-theme="dark"] .approval { background: #451a03; border-color: #b45309; }
+html[data-theme="dark"] .secure-card {
+  background: linear-gradient(135deg, #1e293b 0%, #2e2a4f 55%, #451a03 100%);
+  border-color: #4c4585;
+}
+html[data-theme="dark"] .secure-card .field input { background: #0f172a; }
+html[data-theme="dark"] .bubble-welcome {
+  background: linear-gradient(160deg, rgba(30, 41, 59, 0.96) 0%, rgba(46, 42, 79, 0.88) 100%);
+}
+html[data-theme="dark"] .bubble-welcome .hint { border-color: rgba(167, 139, 250, 0.25); }
+html[data-theme="dark"] .offline-banner { background: #451a03; color: #fcd34d; border-color: #92400e; }
+html[data-theme="dark"] .splash { background: linear-gradient(160deg, #0b1220 0%, #241b38 55%, #131a2e 100%); }
+html[data-theme="dark"] .splash-name { color: #e2e8f0; }
+html[data-theme="dark"] .form-msg.ok { background: #14532d; border-color: #166534; color: #bbf7d0; }
+html[data-theme="dark"] .form-msg.error { background: #450a0a; border-color: #991b1b; color: #fecaca; }
+html[data-theme="dark"] .test-key-msg.ok { color: #4ade80; }
+html[data-theme="dark"] .test-key-msg.error { color: #fca5a5; }
+html[data-theme="dark"] .health-hint { background: #451a03; color: #fcd34d; }
+html[data-theme="dark"] .conn-hint { background: #1e293b; }
+html[data-theme="dark"] .conn-pill.conn-ok { color: #4ade80; background: #14532d; border-color: #166534; }
+html[data-theme="dark"] .conn-pill.conn-fail { color: #fcd34d; background: #451a03; border-color: #92400e; }
+html[data-theme="dark"] .conn-pill.conn-skip { color: var(--muted); background: #1e293b; border-color: #334155; }
+html[data-theme="dark"] .kbd-hint { background: #1e293b; }
+html[data-theme="dark"] .icon-btn.warn { color: #fbbf24; border-color: #b45309; background: #451a03; }
+html[data-theme="dark"] .speak-btn,
+html[data-theme="dark"] .copy-btn,
+html[data-theme="dark"] .retry-btn,
+html[data-theme="dark"] .edit-btn { border-color: rgba(148, 163, 184, 0.35); }
+@media (max-width: 899px) {
+  html[data-theme="dark"] #stepsCol { background: rgba(15, 23, 42, 0.95); }
+}
