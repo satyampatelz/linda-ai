@@ -242,7 +242,8 @@ class LindaIcon extends StatelessWidget {
   }
 }
 
-/// The gradient "L" logo mark.
+/// The Linda app icon (assets/icon.png — the same artwork as the
+/// launcher icon), rounded to match the PWA header logo.
 class LindaLogo extends StatelessWidget {
   const LindaLogo({this.size = 38, super.key});
 
@@ -254,7 +255,6 @@ class LindaLogo extends StatelessWidget {
       width: size,
       height: size,
       decoration: BoxDecoration(
-        gradient: LindaTheme.accentGradient,
         borderRadius: BorderRadius.circular(size * 0.32),
         boxShadow: [
           BoxShadow(
@@ -264,13 +264,13 @@ class LindaLogo extends StatelessWidget {
           ),
         ],
       ),
-      alignment: Alignment.center,
-      child: Text(
-        'L',
-        style: TextStyle(
-          color: Colors.white,
-          fontSize: size * 0.58,
-          fontWeight: FontWeight.w800,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(size * 0.32),
+        child: Image.asset(
+          'assets/icon.png',
+          width: size,
+          height: size,
+          fit: BoxFit.cover,
         ),
       ),
     );
