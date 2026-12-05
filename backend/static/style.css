@@ -140,9 +140,18 @@ body::after {
   -webkit-overflow-scrolling: touch;
 }
 
-.msg { display: flex; }
+.msg { display: flex; flex-wrap: wrap; }
 .msg.user { justify-content: flex-end; }
 .msg.agent { justify-content: flex-start; }
+
+/* HH:MM under the bubble (full-width second line of the flex row). */
+.msg-time {
+  flex-basis: 100%;
+  font-size: 11px; color: var(--muted);
+  margin-top: 2px; line-height: 1.3;
+}
+.msg.user .msg-time { text-align: right; }
+.msg.agent .msg-time { text-align: left; }
 
 .bubble {
   max-width: 88%; padding: 12px 15px; border-radius: var(--radius);
@@ -211,6 +220,11 @@ body::after {
 }
 .btn-yes { background: var(--accent-2); color: #fff; }
 .btn-no { background: var(--danger); color: #fff; }
+.btn-test-key { background: var(--glass-strong); border: 1px solid var(--glass-border); color: var(--text); align-self: flex-start; }
+.btn-test-key:disabled { opacity: 0.55; cursor: default; }
+.test-key-msg { display: block; margin-top: 6px; font-weight: 600; }
+.test-key-msg.ok { color: #166534; }
+.test-key-msg.error { color: #991b1b; }
 
 /* ---- Secure credential card (v0.7: in-chat secure box) ----
    Rendered inside the chat flow when the agent needs a messaging
@@ -326,6 +340,26 @@ body::after {
 }
 /* White glyph while speaking. */
 .speak-btn.speaking svg [fill="url(#voiceGrad)"] { fill: #ffffff; }
+
+/* Copy button on every message — same badge family as the speaker
+   button, a touch smaller; trails the bubble (and the speaker button
+   on agent messages). */
+.copy-btn {
+  position: relative; z-index: 1;
+  align-self: flex-end; flex-shrink: 0;
+  width: 28px; height: 28px; margin: 0 0 2px 4px;
+  border: 1px solid rgba(255, 255, 255, 0.9); border-radius: 50%;
+  background: var(--glass-strong); cursor: pointer; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 4px 12px rgba(90, 110, 160, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  transition: transform 0.12s ease;
+}
+.copy-btn:active { transform: scale(0.92); }
+.copy-btn svg { display: block; }
+/* Agent messages without a speaker button (no TTS in this browser):
+   the copy badge overlaps the bubble corner like the speaker does. */
+.msg.agent .copy-btn { margin-left: -14px; }
+.msg.agent .speak-btn + .copy-btn { margin-left: 4px; }
 
 /* ---- Steps panel ---- */
 #stepsCol {
@@ -509,6 +543,12 @@ body::after {
 
 /* ---- Chats list (side chats) ---- */
 .chats-new { align-self: flex-start; }
+.kbd-hint {
+  font-size: 11px; font-weight: 600; color: var(--muted);
+  border: 1px solid var(--glass-border); border-radius: 6px;
+  padding: 2px 7px; background: var(--glass-strong);
+  vertical-align: middle;
+}
 .chats-list { display: flex; flex-direction: column; gap: 8px; }
 .chat-item {
   display: flex; align-items: stretch; gap: 6px;
