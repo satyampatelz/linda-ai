@@ -32,7 +32,7 @@
     <!-- App bar -->
     <header id="appbar">
       <div class="brand">
-        <div class="logo" aria-hidden="true">L</div>
+        <img class="logo" src="/icons/icon-192.png" alt="" aria-hidden="true">
         <div class="brand-text">
           <h1>Linda</h1>
         </div>
@@ -101,6 +101,7 @@
             <button id="browserOpenBtn" class="btn btn-open" type="button">Open browser</button>
             <button id="browserStopBtn" class="btn btn-stop-task" type="button">Stop task</button>
             <button id="browserControlBtn" class="btn btn-control" type="button">Take control</button>
+            <button id="browserShotBtn" class="btn btn-shot" type="button">Save screenshot</button>
           </div>
           <div id="browserTypeRow" class="browser-type-row hidden">
             <input id="browserTypeInput" type="text" placeholder="Type into the browser…" autocomplete="off">
@@ -220,6 +221,7 @@
       </div>
       <div class="modal-body">
         <button id="newChatBtn2" class="btn btn-yes chats-new">New chat</button> <span class="kbd-hint" title="Keyboard shortcut">Ctrl+K</span>
+        <input id="chatsSearch" class="chats-search" type="search" placeholder="Search chats…" autocomplete="off">
         <div id="chatsList" class="chats-list">
           <p class="steps-empty">Loading chats…</p>
         </div>
