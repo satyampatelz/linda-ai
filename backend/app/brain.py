@@ -62,6 +62,39 @@ def describe() -> str:
     return f"Gemini ({settings.gemini_model})"
 
 
+def test_key(timeout: int = 15):
+    """One tiny Gemini call to check the saved key (Settings "Test key").
+
+    Uses the models-list endpoint — validates the key without spending
+    generation quota. Returns (ok, message): ok is True only when
+    Google accepts the key; the message is always plain English for
+    the UI. Never raises.
+    """
+    if not settings.gemini_api_key:
+        return False, ("Gemini API key not set — paste a free key above "
+                       "and Save first (aistudio.google.com).")
+    try:
+        # trust_env=False for the same reason as the chat call: a
+        # malformed proxy env var must not crash the request.
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
+            resp = client.get(
+                GEMINI_API_URL,
+                params={"key": settings.gemini_api_key, "pageSize": 1},
+            )
+    except Exception:  # noqa: BLE001 — any transport error, cleanly
+        return False, "Couldn't connect to Google — check your internet."
+    if resp.status_code == 200:
+        return True, f"Key works — model: {settings.gemini_model}."
+    if resp.status_code in (400, 401, 403):
+        return False, ("Key rejected by Google (auth failed) — paste the "
+                       "full key again, or make a new free key at "
+                       "aistudio.google.com.")
+    if resp.status_code == 429:
+        return False, ("The key is accepted, but the free-tier quota is "
+                       "used up right now — try again in a little while.")
+    return False, f"Google replied: HTTP {resp.status_code} — try again in a little while."
+
+
 # ---------------------------------------------------------------------------
 # Google Gemini (free tier, REST)
 # ---------------------------------------------------------------------------
