@@ -35,6 +35,14 @@
 
 Linux/macOS/WSL: use `setup.sh` / `run.sh`.
 
+**First-run checklist** — after setup, confirm these five:
+
+- [ ] Python installed with "Add Python to PATH" ticked
+- [ ] `setup.bat` ran without errors
+- [ ] `run.bat` started the server (browser opens to the chat)
+- [ ] Gemini API key saved in Settings
+- [ ] Status panel shows green (server + brain ready)
+
 ## Phone
 
 - **Same Wi-Fi:** set `HOST=0.0.0.0` in `.env`, open `http://<laptop-IP>:8000` on your phone, add to home screen.
