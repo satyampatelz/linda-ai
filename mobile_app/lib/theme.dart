@@ -42,11 +42,11 @@ class LindaTheme {
     colors: [Color(0xFF38BDF8), Color(0xFFA78BFA), Color(0xFFFB923C)],
   );
 
-  /// User chat bubble gradient.
+  /// User chat bubble gradient — rich blue (premium), white text.
   static const LinearGradient userBubbleGradient = LinearGradient(
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
-    colors: [Color(0xFFD3EAFD), Color(0xFFE6DEFC)],
+    colors: [Color(0xFF5B8DEF), Color(0xFF7C6CF0)],
   );
 
   static const Color agentBubble = Color(0xD1FFFFFF);
