@@ -18,6 +18,10 @@ API:
   GET  /conversations           side chats, most recently active first
   GET  /conversations/search    side chats matching ?q= (title/messages)
   PATCH /conversations/{id}     rename a side chat {"title"}
+  POST /conversations/{id}/pin  pin/unpin a side chat {"pinned": bool}
+  POST /conversations/{id}/truncate  drop messages after the first N
+                                     {"keep": N} (edit-own-message flow)
+  POST /chat/upload             upload a text/code file (max 2 MB)
   GET  /chat/history        saved chat transcript (v0.9 — the chat
                             survives closing and reopening the app)
   GET  /tasks/{id}              live task state (steps + pending approval)
@@ -51,11 +55,12 @@ Every error the UI can see is a short English message — full tracebacks
 go to the server log only, never to the user.
 """
 import logging
+import re
 import secrets
 import threading
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -173,6 +178,14 @@ class ChatRequest(BaseModel):
 
 class RenameConversationRequest(BaseModel):
     title: str
+
+
+class PinConversationRequest(BaseModel):
+    pinned: bool
+
+
+class TruncateConversationRequest(BaseModel):
+    keep: int
 
 
 class ApproveRequest(BaseModel):
@@ -399,6 +412,62 @@ def chat(req: ChatRequest):
     return {"task_id": task_id, "conversation_id": conversation_id}
 
 
+# --- Chat file upload -------------------------------------------------------
+# Text/code files only — the agent can read them, nothing can execute.
+ALLOWED_UPLOAD_EXTENSIONS = {
+    ".txt", ".md", ".py", ".js", ".ts", ".json", ".csv", ".log",
+    ".html", ".css", ".xml", ".yaml", ".yml",
+}
+MAX_UPLOAD_BYTES = 2 * 1024 * 1024  # 2 MB
+
+
+def _sanitise_upload_name(filename: str) -> str:
+    """Strip directories and any character outside [A-Za-z0-9._-].
+    The extension is kept (already validated); a name that sanitises
+    to nothing becomes "upload" + extension."""
+    raw = Path(filename or "").name
+    ext = Path(raw).suffix.lower()
+    stem = Path(raw).stem
+    stem = re.sub(r"[^A-Za-z0-9_-]", "_", stem).strip("._")[:100]
+    if not stem:
+        stem = "upload"
+    return stem + ext
+
+
+@app.post("/chat/upload")
+async def upload_chat_file(file: UploadFile = File(None)):
+    """Upload one text/code file for the chat (max 2 MB). Saved under
+    the app workspace in uploads/ — never outside it, and the response
+    carries only the relative path, never an absolute one. On a name
+    clash the saved name gets -1, -2, ... appended."""
+    if file is None or not (file.filename or "").strip():
+        raise HTTPException(status_code=400,
+                            detail="No file sent — attach a file and try again.")
+    ext = Path(file.filename).suffix.lower()
+    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="That file type isn't allowed — text and code files "
+                   "only (.txt, .md, .py, .js, .ts, .json, .csv, .log, "
+                   ".html, .css, .xml, .yaml, .yml).")
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=400,
+                            detail="That file is too big — the limit is 2 MB.")
+    uploads_dir = settings.workspace_dir / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    name = _sanitise_upload_name(file.filename)
+    stem, suffix = Path(name).stem, Path(name).suffix
+    target = uploads_dir / name
+    n = 1
+    while target.exists():
+        target = uploads_dir / f"{stem}-{n}{suffix}"
+        n += 1
+    target.write_bytes(data)
+    return {"name": target.name, "size": len(data),
+            "path": f"uploads/{target.name}"}
+
+
 @app.get("/conversations")
 def conversations():
     """All side chats, most recently active first."""
@@ -435,6 +504,31 @@ def remove_conversation(conversation_id: int):
     if not memory.delete_conversation(conversation_id):
         raise HTTPException(status_code=404, detail="Chat not found.")
     return {"ok": True}
+
+
+@app.post("/conversations/{conversation_id}/pin")
+def pin_conversation(conversation_id: int, req: PinConversationRequest):
+    """Pin (or unpin) a side chat — pinned chats sort first in the
+    list and in search results."""
+    if not memory.set_conversation_pinned(conversation_id, req.pinned):
+        raise HTTPException(status_code=404, detail="Chat not found.")
+    return {"pinned": bool(req.pinned)}
+
+
+@app.post("/conversations/{conversation_id}/truncate")
+def truncate_conversation(conversation_id: int,
+                          req: TruncateConversationRequest):
+    """Drop every message after the first `keep` messages of a chat.
+    The PWA "edit your own message" flow truncates here, then resends
+    the edited message as new."""
+    if req.keep < 0:
+        raise HTTPException(status_code=400,
+                            detail="keep must be 0 or more.")
+    if not memory.get_conversation(conversation_id):
+        raise HTTPException(status_code=404, detail="Chat not found.")
+    kept, deleted = memory.truncate_conversation(
+        conversation_id, req.keep)
+    return {"kept": kept, "deleted": deleted}
 
 
 @app.get("/chat/history")
