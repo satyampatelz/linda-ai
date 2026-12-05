@@ -87,11 +87,8 @@ body::after {
 .logo {
   width: 38px; height: 38px;
   border-radius: 13px;
-  display: flex; align-items: center; justify-content: center;
-  font-size: 22px; font-weight: 800; color: #fff;
-  letter-spacing: -0.02em;
-  background: var(--gradient-accent);
-  box-shadow: 0 4px 12px rgba(124, 108, 240, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.45), inset 0 -2px 4px rgba(124, 108, 240, 0.25);
+  object-fit: cover; display: block;
+  box-shadow: 0 4px 12px rgba(124, 108, 240, 0.35);
   flex-shrink: 0;
 }
 
@@ -361,6 +358,21 @@ body::after {
 .msg.agent .copy-btn { margin-left: -14px; }
 .msg.agent .speak-btn + .copy-btn { margin-left: 4px; }
 
+/* Retry button on failed/error agent replies — same badge family,
+   trails the copy button; hidden unless the reply is an error. */
+.retry-btn {
+  position: relative; z-index: 1;
+  align-self: flex-end; flex-shrink: 0;
+  width: 28px; height: 28px; margin: 0 0 2px 4px;
+  border: 1px solid rgba(255, 255, 255, 0.9); border-radius: 50%;
+  background: var(--glass-strong); cursor: pointer; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 4px 12px rgba(90, 110, 160, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  transition: transform 0.12s ease;
+}
+.retry-btn:active { transform: scale(0.92); }
+.retry-btn svg { display: block; }
+
 /* ---- Steps panel ---- */
 #stepsCol {
   width: 340px; border-left: 1px solid var(--glass-border);
@@ -440,7 +452,7 @@ body::after {
 }
 .browser-live.controlled img { cursor: pointer; }
 .browser-live-controls {
-  display: flex; gap: 7px; padding: 9px 11px 11px;
+  display: flex; flex-wrap: wrap; gap: 7px; padding: 9px 11px 11px;
 }
 .browser-live-controls .btn {
   padding: 9px 6px; border-radius: 11px; font-size: 12.5px;
@@ -448,6 +460,10 @@ body::after {
 }
 .browser-live-controls .btn:disabled { opacity: 0.5; cursor: default; }
 .btn-open {
+  background: var(--glass-strong); color: var(--text);
+  border: 1px solid var(--glass-border); box-shadow: var(--shadow-card);
+}
+.btn-shot {
   background: var(--glass-strong); color: var(--text);
   border: 1px solid var(--glass-border); box-shadow: var(--shadow-card);
 }
@@ -550,6 +566,12 @@ body::after {
   vertical-align: middle;
 }
 .chats-list { display: flex; flex-direction: column; gap: 8px; }
+.chats-search {
+  width: 100%; padding: 9px 12px; border-radius: 11px;
+  border: 1px solid var(--glass-border);
+  background: rgba(255, 255, 255, 0.94); color: var(--text);
+  font-size: 14px; font-family: inherit;
+}
 .chat-item {
   display: flex; align-items: stretch; gap: 6px;
   background: #ffffff; border: 1px solid #dbe4f5; border-radius: 12px;
@@ -572,6 +594,11 @@ body::after {
   border-radius: 9px; display: flex; align-items: center; flex-shrink: 0;
 }
 .chat-del-btn:active { background: #fff1f2; }
+.chat-rename-btn {
+  background: none; border: none; cursor: pointer; padding: 8px;
+  border-radius: 9px; display: flex; align-items: center; flex-shrink: 0;
+}
+.chat-rename-btn:active { background: #eef2ff; }
 
 /* Section heading inside a modal (v0.6 messaging settings). */
 .modal-section {
