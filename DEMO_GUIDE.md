@@ -2,7 +2,7 @@
 
 Three demos, from easiest to most impressive. For every demo, run `run.bat` and open `http://127.0.0.1:8000`. Demo details are also in the `demos/` folder.
 
-**Before the demo (once):** Ollama must be running (`ollama pull qwen2.5:3b` already done). If the local model feels slow, turn on the Gemini free tier in Settings (⚙️) — the demo will run smoothly. Check everything first with the Status button.
+**Before the demo (once):** add a Gemini free key in Settings and check the Status panel is green.
 
 ---
 

@@ -1,7 +1,7 @@
 # Contributing to Linda
 
-Linda is a personal AI agent that runs at ₹0 — local Ollama model or
-Gemini free tier, FastAPI backend, Playwright browser, Flutter phone
+Linda is a personal AI agent that runs at ₹0 — Gemini free tier
+brain, FastAPI backend, Playwright browser, Flutter phone
 app. Contributions that keep it free, simple, and working on a normal
 Windows laptop are welcome.
 
@@ -11,9 +11,9 @@ hard-coding strings.
 
 ## Set up locally
 
-1. Install Python 3.12 (tick "Add Python to PATH"), Ollama, and Git.
-2. Pull the local brain: `ollama pull qwen2.5:3b`
-   (or add a Gemini free key in Settings later — no card needed).
+1. Install Python 3.12 (tick "Add Python to PATH") and Git.
+2. Add a Gemini free key in Settings after first start — no card needed.
+   (Ollama was removed on 3 Dec 2026; Gemini is the only brain.)
 3. From the project root, run `setup.bat` (Windows) or `setup.sh`
    (Linux/macOS/WSL). This creates `.venv`, installs
    `requirements.txt`, installs Playwright Chromium, and copies
