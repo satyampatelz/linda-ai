@@ -193,9 +193,11 @@ def check_messaging(platform: str):
 
     check_id = f"{platform}_autoreply"
     if not enabled:
+        pretty = {"whatsapp": "WhatsApp", "instagram": "Instagram"}.get(
+            platform, platform.capitalize())
         return _check(check_id, label, "skip",
                       "Auto-reply is off — say in chat "
-                      f"'watch my {platform.capitalize()} messages' to turn "
+                      f"'watch my {pretty} messages' to turn "
                       "it on.")
     missing = [name for name, v in (("token", token),
                                     (target_name, target),
