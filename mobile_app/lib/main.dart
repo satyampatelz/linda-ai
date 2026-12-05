@@ -130,8 +130,8 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       await widget.api.getHealth();
       if (!mounted) return;
-      // v0.8.3: the header shows no model subtitle anymore — brain
-      // info lives in the Status tab. Only the online pill is kept.
+      // Premium header: "Gemini • Online" under the name while the
+      // server answers; the green Ready pill shows the same state.
       setState(() {
         _online = true;
       });
@@ -166,19 +166,40 @@ class _HomeScreenState extends State<HomeScreen> {
             const LindaLogo(),
             const SizedBox(width: 10),
             const Expanded(
-              child: Text('Linda'),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text('Linda'),
+                  Text(
+                    'Gemini • Online',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w400,
+                      color: LindaTheme.muted,
+                    ),
+                  ),
+                ],
+              ),
             ),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
               decoration: BoxDecoration(
-                color: LindaTheme.glassStrong,
+                color: _online
+                    ? const Color(0xFFDCFCE7)
+                    : LindaTheme.glassStrong,
                 borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: Colors.white),
+                border: Border.all(
+                  color: _online
+                      ? const Color(0xFFBBF7D0)
+                      : Colors.white,
+                ),
               ),
               child: Text(
-                _online ? '● online' : '● offline',
+                _online ? '● Ready' : '● Offline',
                 style: TextStyle(
                   fontSize: 12,
+                  fontWeight: FontWeight.w600,
                   color: _online ? LindaTheme.green : LindaTheme.danger,
                 ),
               ),
@@ -200,6 +221,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   widget.onConfigChanged(config);
                   _refreshHealth();
                 },
+                onOpenChat: () => setState(() => _tab = 0),
               ),
               StatusScreen(api: widget.api),
             ],
