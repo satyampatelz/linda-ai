@@ -852,9 +852,9 @@ class _MessageBubble extends StatelessWidget {
                           offset: Offset(0, 1),
                         ),
                         BoxShadow(
-                          color: Color(0x1F5A6EA0),
-                          blurRadius: 16,
-                          offset: Offset(0, 4),
+                          color: Color(0x265A6EA0),
+                          blurRadius: 20,
+                          offset: Offset(0, 6),
                         ),
                       ],
                     ),
@@ -880,9 +880,11 @@ class _MessageBubble extends StatelessWidget {
                           Text(
                             msg.text,
                             style: TextStyle(
-                              color: msg.isError
-                                  ? LindaTheme.danger
-                                  : LindaTheme.text,
+                              color: isUser
+                                  ? Colors.white
+                                  : (msg.isError
+                                      ? LindaTheme.danger
+                                      : LindaTheme.text),
                             ),
                           ),
                         if (msg.isWorking && msg.stepLine != null) ...[
@@ -1286,7 +1288,7 @@ class _Composer extends StatelessWidget {
                 hintText: 'Tell Linda what to do…',
                 hintStyle: const TextStyle(color: Color(0xFF94A3C8)),
                 border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(24),
+                  borderRadius: BorderRadius.circular(28),
                 ),
                 contentPadding: const EdgeInsets.symmetric(
                   horizontal: 16,
@@ -1350,9 +1352,9 @@ class _Composer extends StatelessWidget {
               shape: BoxShape.circle,
               boxShadow: [
                 BoxShadow(
-                  color: LindaTheme.accent.withValues(alpha: 0.4),
-                  blurRadius: 12,
-                  offset: const Offset(0, 4),
+                  color: LindaTheme.accent.withValues(alpha: 0.45),
+                  blurRadius: 16,
+                  offset: const Offset(0, 6),
                 ),
                 BoxShadow(
                   color: LindaTheme.accent.withValues(alpha: 0.3),
