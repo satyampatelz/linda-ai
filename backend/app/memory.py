@@ -43,6 +43,13 @@ def init_db():
                    created_at TEXT NOT NULL)"""
         )
         conn.execute(
+            """CREATE TABLE IF NOT EXISTS bookmarks (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   title TEXT NOT NULL,
+                   url TEXT NOT NULL UNIQUE,
+                   created_at TEXT NOT NULL)"""
+        )
+        conn.execute(
             """CREATE TABLE IF NOT EXISTS conversations (
                    id INTEGER PRIMARY KEY AUTOINCREMENT,
                    title TEXT NOT NULL DEFAULT 'New chat',
@@ -159,6 +166,209 @@ def recent_tasks(limit: int = 10):
                 "SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,)
             )
         ]
+
+
+# ---------------------------------------------------------------------------
+# Browser bookmarks — pages the user saved from the browser panel.
+# Stored in the same SQLite file (git-ignored), so they survive
+# restarts and are never committed anywhere.
+# ---------------------------------------------------------------------------
+def list_bookmarks():
+    """All bookmarks, newest first."""
+    init_db()
+    with _conn() as conn:
+        return [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, title, url, created_at FROM bookmarks "
+                "ORDER BY created_at DESC, id DESC"
+            )
+        ]
+
+
+def add_bookmark(url: str, title: str = ""):
+    """Save a bookmark. The URL is unique — saving the same URL again
+    just updates its title. Returns the bookmark row."""
+    init_db()
+    url = (url or "").strip()
+    title = (title or "").strip()[:200] or url
+    with _conn() as conn:
+        conn.execute(
+            """INSERT INTO bookmarks(title, url, created_at) VALUES(?,?,?)
+               ON CONFLICT(url) DO UPDATE SET title=excluded.title""",
+            (title, url, _now()),
+        )
+        row = conn.execute(
+            "SELECT id, title, url, created_at FROM bookmarks WHERE url = ?",
+            (url,),
+        ).fetchone()
+        return dict(row)
+
+
+def delete_bookmark(bookmark_id: int) -> bool:
+    """Delete one bookmark. False when the id doesn't exist."""
+    init_db()
+    with _conn() as conn:
+        cur = conn.execute(
+            "DELETE FROM bookmarks WHERE id = ?", (bookmark_id,))
+        return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
+# Backup / restore — one JSON file with everything Linda remembers:
+# every chat + its transcript, saved facts, and the task history.
+# No secrets ever: .env, API keys and messaging tokens are NOT in here.
+# ---------------------------------------------------------------------------
+BACKUP_VERSION = 1
+
+
+def export_data():
+    """The full backup as a plain dict (JSON-safe)."""
+    init_db()
+    with _conn() as conn:
+        conversations = []
+        for conv in conn.execute(
+            "SELECT id, title, pinned, created_at, updated_at "
+            "FROM conversations ORDER BY id ASC"
+        ):
+            messages = [
+                dict(m)
+                for m in conn.execute(
+                    "SELECT role, text, created_at FROM messages "
+                    "WHERE conversation_id = ? ORDER BY id ASC",
+                    (conv["id"],),
+                )
+            ]
+            conversations.append({
+                "id": conv["id"],
+                "title": conv["title"],
+                "pinned": bool(conv["pinned"]),
+                "created_at": conv["created_at"],
+                "updated_at": conv["updated_at"],
+                "messages": messages,
+            })
+        memories = [
+            {"key": r["key"], "value": r["value"]}
+            for r in conn.execute("SELECT key, value FROM memories")
+        ]
+        tasks = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM tasks ORDER BY created_at ASC")
+        ]
+    return {
+        "app": "linda",
+        "version": BACKUP_VERSION,
+        "exported_at": _now(),
+        "conversations": conversations,
+        "memories": memories,
+        "tasks": tasks,
+    }
+
+
+def _validate_backup(backup):
+    """Strict shape check — a bad file is rejected before anything is
+    written. Returns (conversations, memories, tasks) or raises
+    ValueError with a plain-English reason."""
+    if not isinstance(backup, dict):
+        raise ValueError("The backup file is not a Linda backup.")
+    if backup.get("app") != "linda" or backup.get("version") != BACKUP_VERSION:
+        raise ValueError("This file is not a Linda backup (wrong app or version).")
+    conversations = backup.get("conversations")
+    memories = backup.get("memories", [])
+    tasks = backup.get("tasks", [])
+    if not isinstance(conversations, list):
+        raise ValueError("The backup file is damaged — no chats in it.")
+    if not isinstance(memories, list) or not isinstance(tasks, list):
+        raise ValueError("The backup file is damaged.")
+    for conv in conversations:
+        if not isinstance(conv, dict) or not isinstance(
+                conv.get("messages"), list):
+            raise ValueError("The backup file is damaged — a chat is incomplete.")
+        for msg in conv["messages"]:
+            if not isinstance(msg, dict) or msg.get("role") not in (
+                    "user", "agent"):
+                raise ValueError(
+                    "The backup file is damaged — a message is incomplete.")
+    return conversations, memories, tasks
+
+
+def restore_data(backup, mode: str):
+    """Import a validated backup. mode "merge" (default) adds the
+    backup's chats as NEW chats alongside the current ones (a title
+    clash gets " (restored)" appended) and upserts facts/tasks — nothing
+    current is ever deleted. mode "replace" wipes every chat, task and
+    saved fact first, then restores the backup with its original ids;
+    the caller must have confirmed this explicitly. Returns counts
+    {"conversations": n, "messages": n, "memories": n, "tasks": n}."""
+    conversations, memories, tasks = _validate_backup(backup)
+    if mode not in ("merge", "replace"):
+        raise ValueError("mode must be 'merge' or 'replace'.")
+    init_db()
+    counts = {"conversations": 0, "messages": 0, "memories": 0, "tasks": 0}
+    with _conn() as conn:
+        if mode == "replace":
+            conn.execute("DELETE FROM messages")
+            conn.execute("DELETE FROM conversations")
+            conn.execute("DELETE FROM tasks")
+            conn.execute("DELETE FROM memories")
+        for conv in conversations:
+            title = (conv.get("title") or "New chat").strip()[:80] or "New chat"
+            if mode == "merge":
+                clash = conn.execute(
+                    "SELECT COUNT(*) FROM conversations WHERE title = ?",
+                    (title,),
+                ).fetchone()[0]
+                if clash:
+                    title = (title[:68] + " (restored)") if len(title) > 68 \
+                        else title + " (restored)"
+                cur = conn.execute(
+                    """INSERT INTO conversations(title, pinned, created_at,
+                           updated_at) VALUES(?,?,?,?)""",
+                    (title, 1 if conv.get("pinned") else 0,
+                     conv.get("created_at") or _now(),
+                     conv.get("updated_at") or _now()),
+                )
+                cid = cur.lastrowid
+            else:
+                cid = conv.get("id")
+                conn.execute(
+                    """INSERT INTO conversations(id, title, pinned,
+                           created_at, updated_at) VALUES(?,?,?,?,?)""",
+                    (cid, title, 1 if conv.get("pinned") else 0,
+                     conv.get("created_at") or _now(),
+                     conv.get("updated_at") or _now()),
+                )
+            counts["conversations"] += 1
+            kept = conv["messages"][-MAX_CHAT_MESSAGES:]
+            for msg in kept:
+                conn.execute(
+                    """INSERT INTO messages(role, text, created_at,
+                           conversation_id) VALUES(?,?,?,?)""",
+                    (msg["role"], msg.get("text") or "",
+                     msg.get("created_at") or _now(), cid),
+                )
+                counts["messages"] += 1
+        for mem in memories:
+            if isinstance(mem, dict) and mem.get("key"):
+                conn.execute(
+                    """INSERT INTO memories(key, value, updated_at)
+                       VALUES(?,?,?)
+                       ON CONFLICT(key) DO UPDATE SET value=excluded.value,
+                       updated_at=excluded.updated_at""",
+                    (mem["key"], mem.get("value") or "", _now()),
+                )
+                counts["memories"] += 1
+        for task in tasks:
+            if isinstance(task, dict) and task.get("id"):
+                conn.execute(
+                    """INSERT OR REPLACE INTO tasks(id, task, result, status,
+                           created_at) VALUES(?,?,?,?,?)""",
+                    (task["id"], task.get("task") or "",
+                     task.get("result") or "", task.get("status") or "done",
+                     task.get("created_at") or _now()),
+                )
+                counts["tasks"] += 1
+    return counts
 
 
 # ---------------------------------------------------------------------------

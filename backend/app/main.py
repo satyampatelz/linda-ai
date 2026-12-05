@@ -26,6 +26,13 @@ API:
                             survives closing and reopening the app)
   GET  /tasks/{id}              live task state (steps + pending approval)
   GET  /tasks                   recent tasks
+  GET  /tasks/history           finished tasks from the saved log
+  GET  /backup/export           one JSON file: all chats + facts + tasks
+  POST /backup/restore          import a backup (merge, or replace with confirm)
+  GET  /browser/bookmarks       saved browser pages
+  POST /browser/bookmarks       save the current page as a bookmark
+  DELETE /browser/bookmarks/{id}  remove a bookmark
+  POST /browser/open            open a URL in the agent browser
   POST /tasks/{id}/approve {"approve": true|false}   (ask mode only)
   POST /tasks/{id}/stop         ask a running task to stop
   GET  /browser/state           browser panel state (open/url/title/control)
@@ -103,7 +110,7 @@ app.add_middleware(
 # because every API call behind it is protected.
 _PROTECTED_PREFIXES = ("/chat", "/conversations", "/tasks", "/settings",
                        "/memory", "/health/detailed", "/config",
-                       "/messaging", "/browser", "/connections")
+                       "/messaging", "/browser", "/connections", "/backup")
 
 
 class _ApiTokenMiddleware(BaseHTTPMiddleware):
@@ -190,6 +197,67 @@ class TruncateConversationRequest(BaseModel):
 
 class ApproveRequest(BaseModel):
     approve: bool
+
+
+class BrowserOpenRequest(BaseModel):
+    """Open a URL in the agent browser (bookmark "reopen"). The same
+    bare-site handling as the agent's browser_open — "kaggle" maps to
+    its home page; anything else needs http(s)."""
+
+    url: str
+
+    @field_validator("url")
+    @classmethod
+    def _check_url(cls, v):
+        v = (v or "").strip()
+        if not v or len(v) > 2048:
+            raise ValueError("The URL is empty or too long.")
+        if any(ch.isspace() for ch in v):
+            raise ValueError("The URL can't contain spaces.")
+        return v
+
+
+class BookmarkRequest(BaseModel):
+    """Save a browser page as a bookmark. The URL comes from the panel
+    (always an absolute http(s) URL); a bare domain gets https://."""
+
+    url: str
+    title: str = ""
+
+    @field_validator("url")
+    @classmethod
+    def _check_url(cls, v):
+        v = (v or "").strip()
+        if not v or len(v) > 2048:
+            raise ValueError("The URL is empty or too long.")
+        if any(ch.isspace() for ch in v):
+            raise ValueError("The URL can't contain spaces.")
+        return v
+
+    @field_validator("title")
+    @classmethod
+    def _check_title(cls, v):
+        return (v or "").strip()[:200]
+
+
+class RestoreBackupRequest(BaseModel):
+    """Import a backup file. mode "merge" (default) adds the backup's
+    chats as new chats and upserts facts/tasks — nothing current is
+    deleted. mode "replace" wipes everything first and restores the
+    backup as-is; it only runs when confirm_replace is true, so a
+    stray tap can never wipe the user's chats."""
+
+    backup: dict
+    mode: str = "merge"
+    confirm_replace: bool = False
+
+    @field_validator("mode")
+    @classmethod
+    def _check_mode(cls, v):
+        v = (v or "").strip().lower()
+        if v not in ("merge", "replace"):
+            raise ValueError("mode must be 'merge' or 'replace'.")
+        return v
 
 
 class BrowserControlRequest(BaseModel):
@@ -545,6 +613,19 @@ def chat_history(conversation_id: int | None = None):
     }
 
 
+@app.get("/tasks/history")
+def task_history(limit: int = 50):
+    """Finished tasks from the saved log (SQLite) — what the Activity
+    view shows. Unlike GET /tasks (in-memory, lost on restart), this
+    survives a server restart. limit is clamped to 1–100.
+
+    Defined BEFORE /tasks/{task_id}: FastAPI matches routes in
+    registration order, and "history" would otherwise be read as a
+    task id and 404."""
+    limit = max(1, min(100, int(limit)))
+    return {"tasks": memory.recent_tasks(limit)}
+
+
 @app.get("/tasks/{task_id}")
 def get_task(task_id: str):
     task = task_store.get(task_id)
@@ -576,6 +657,49 @@ def browser_state():
     URL + title, and who is driving (agent or user). The panel polls
     this about once a second while it is visible."""
     return browser_tool.live_state()
+
+
+@app.get("/browser/bookmarks")
+def list_bookmarks():
+    """Saved browser pages, newest first."""
+    return {"bookmarks": memory.list_bookmarks()}
+
+
+@app.post("/browser/bookmarks")
+def save_bookmark(req: BookmarkRequest):
+    """Save the current page as a bookmark. Saving the same URL again
+    just updates its title — no duplicates."""
+    url = req.url
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    title = req.title or url
+    return memory.add_bookmark(url, title)
+
+
+@app.delete("/browser/bookmarks/{bookmark_id}")
+def remove_bookmark(bookmark_id: int):
+    """Remove one saved bookmark."""
+    if not memory.delete_bookmark(bookmark_id):
+        raise HTTPException(status_code=404, detail="Bookmark not found.")
+    return {"ok": True}
+
+
+@app.post("/browser/open")
+def open_browser_url(req: BrowserOpenRequest):
+    """Open a URL in the agent browser (bookmark "reopen") — the page
+    shows live in the chat panel, same as when the agent opens a page.
+    The browser must actually launch, so a failure comes back as a
+    plain-English 400 instead of a crash."""
+    try:
+        result = browser_tool.browser_open(url=req.url)
+    except Exception as exc:  # noqa: BLE001 — browser launch can fail many ways
+        logger.warning("Browser open failed for %s", req.url, exc_info=True)
+        raise HTTPException(
+            status_code=400,
+            detail="Couldn't open that page — the browser didn't start.",
+        )
+    state = browser_tool.live_state()
+    return {"ok": True, "result": result, "state": state}
 
 
 @app.post("/browser/control")
@@ -634,6 +758,40 @@ def browser_stop():
 @app.get("/tasks")
 def list_tasks():
     return {"tasks": task_store.list_recent()}
+
+
+# --- Backup / export --------------------------------------------------------
+# One JSON file with every chat + transcript, saved facts and the task
+# history. No secrets ever — .env, API keys and messaging tokens are
+# NOT in the backup, so the file is safe to keep or move around.
+@app.get("/backup/export")
+def export_backup():
+    return memory.export_data()
+
+
+@app.post("/backup/restore")
+def restore_backup(req: RestoreBackupRequest):
+    """Import a backup file. Merge (default) only adds — current chats
+    are never deleted. Replace wipes everything first and needs the
+    explicit confirm_replace flag, so it can never happen by accident."""
+    if req.mode == "replace" and not req.confirm_replace:
+        raise HTTPException(
+            status_code=400,
+            detail="Replace wipes all current chats, tasks and saved "
+                   "facts — confirm it first.",
+        )
+    try:
+        counts = memory.restore_data(req.backup, req.mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if req.mode == "replace":
+        message = ("Backup restored — everything was replaced with the "
+                   "backup's chats.")
+    else:
+        message = ("Backup imported — the backup's chats were added "
+                   "alongside your current ones.")
+    return {"ok": True, "mode": req.mode, "restored": counts,
+            "message": message}
 
 
 @app.post("/tasks/{task_id}/approve")
