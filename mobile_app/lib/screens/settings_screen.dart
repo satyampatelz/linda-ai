@@ -16,6 +16,9 @@ class SettingsScreen extends StatefulWidget {
     required this.config,
     required this.darkMode,
     required this.onThemeChanged,
+    required this.fontSize,
+    required this.onFontSizeChanged,
+    this.onShowTour,
     required this.onConfigChanged,
     this.onOpenChat,
     super.key,
@@ -25,6 +28,13 @@ class SettingsScreen extends StatefulWidget {
   final ServerConfig config;
   final bool darkMode;
   final void Function(bool darkMode) onThemeChanged;
+
+  /// Chat text size (small / medium / large) — phone-only preference.
+  final String fontSize;
+  final void Function(String fontSize) onFontSizeChanged;
+
+  /// Reopen the welcome tour (HomeScreen shows the dialog).
+  final void Function()? onShowTour;
   final void Function(ServerConfig config) onConfigChanged;
   final void Function()? onOpenChat; // switch to the Chat tab (Connect flow)
 
@@ -387,6 +397,40 @@ class _SettingsScreenState extends State<SettingsScreen> {
           activeThumbColor: LindaTheme.accent,
           onChanged: widget.onThemeChanged,
           contentPadding: EdgeInsets.zero,
+        ),
+        _fieldLabel(
+          'Text size',
+          'Chat text size for the whole app. Saved on this phone only.',
+        ),
+        DropdownButtonFormField<String>(
+          initialValue: widget.fontSize,
+          decoration: const InputDecoration(),
+          items: const [
+            DropdownMenuItem(value: 'small', child: Text('Small')),
+            DropdownMenuItem(
+              value: 'medium',
+              child: Text('Medium (default)'),
+            ),
+            DropdownMenuItem(value: 'large', child: Text('Large')),
+          ],
+          onChanged: (v) {
+            if (v != null) widget.onFontSizeChanged(v);
+          },
+        ),
+        _section('Help'),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: OutlinedButton(
+            onPressed: widget.onShowTour,
+            child: const Text('Take the tour'),
+          ),
+        ),
+        Text(
+          'A quick walk through the chat, the browser panel, connections and settings.',
+          style: TextStyle(
+            color: LindaTheme.mutedFor(context),
+            fontSize: 12,
+          ),
         ),
         _section('Server connection'),
         _fieldLabel(

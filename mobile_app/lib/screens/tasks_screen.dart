@@ -16,6 +16,7 @@ class TasksScreen extends StatefulWidget {
 
 class _TasksScreenState extends State<TasksScreen> {
   List<LindaTask> _tasks = [];
+  List<TaskHistoryEntry> _history = [];
   bool _loading = true;
   String? _error;
 
@@ -43,6 +44,17 @@ class _TasksScreenState extends State<TasksScreen> {
         _error = e.toString();
         _loading = false;
       });
+    }
+    // Past tasks: the durable SQLite log (GET /tasks/history) — it
+    // survives a server restart, unlike the live list above. A
+    // failure here never hides the live tasks; the section is just
+    // left out (older servers don't have the endpoint).
+    try {
+      final history = await widget.api.getTaskHistory();
+      if (!mounted) return;
+      setState(() => _history = history);
+    } catch (_) {
+      // leave the section out
     }
   }
 
@@ -100,7 +112,7 @@ class _TasksScreenState extends State<TasksScreen> {
         ),
       );
     }
-    if (_tasks.isEmpty) {
+    if (_tasks.isEmpty && _history.isEmpty) {
       return Center(
         child: Padding(
           padding: EdgeInsets.all(24),
@@ -114,54 +126,119 @@ class _TasksScreenState extends State<TasksScreen> {
     }
     return RefreshIndicator(
       onRefresh: _load,
-      child: ListView.builder(
+      child: ListView(
         padding: const EdgeInsets.all(12),
-        itemCount: _tasks.length,
-        itemBuilder: (context, i) {
-          final t = _tasks[i];
-          return Card(
-            margin: const EdgeInsets.only(bottom: 10),
-            child: ListTile(
-              title: Text(
-                t.message,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-              ),
-              subtitle: Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text('${t.steps.length} steps'),
-              ),
-              trailing: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 5,
-                ),
-                decoration: BoxDecoration(
-                  color: _statusColor(
-                    context,
-                    t.status,
-                  ).withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Text(
-                  _statusLabel(t.status),
-                  style: TextStyle(
-                    color: _statusColor(context, t.status),
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
+        children: [
+          if (_tasks.isNotEmpty) ...[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 4, 4, 8),
+              child: Text(
+                'Live tasks',
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
                 ),
               ),
-              onTap: () {
-                Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => _TaskDetailScreen(task: t),
-                  ),
-                );
-              },
             ),
-          );
-        },
+            ..._tasks.map((t) {
+              return Card(
+                margin: const EdgeInsets.only(bottom: 10),
+                child: ListTile(
+                  title: Text(
+                    t.message,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text('${t.steps.length} steps'),
+                  ),
+                  trailing: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: _statusColor(
+                        context,
+                        t.status,
+                      ).withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      _statusLabel(t.status),
+                      style: TextStyle(
+                        color: _statusColor(context, t.status),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => _TaskDetailScreen(task: t),
+                      ),
+                    );
+                  },
+                ),
+              );
+            }),
+          ],
+          if (_history.isNotEmpty) ...[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 12, 4, 8),
+              child: Text(
+                'Past tasks (saved)',
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            ..._history.map((h) {
+              return Card(
+                margin: const EdgeInsets.only(bottom: 10),
+                child: ListTile(
+                  title: Text(
+                    h.task,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      h.result.isNotEmpty ? h.result : 'No result saved.',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  trailing: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: _statusColor(
+                        context,
+                        h.status,
+                      ).withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      _statusLabel(h.status),
+                      style: TextStyle(
+                        color: _statusColor(context, h.status),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }),
+          ],
+        ],
       ),
     );
   }

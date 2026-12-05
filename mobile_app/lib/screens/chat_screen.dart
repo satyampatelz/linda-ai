@@ -13,10 +13,18 @@ import '../voice.dart';
 /// runs so steps show live. (v0.5: the demo suggestion chips were
 /// removed — the composer sits clean at the bottom.)
 class ChatScreen extends StatefulWidget {
-  const ChatScreen({required this.api, required this.onAuthError, super.key});
+  const ChatScreen({
+    required this.api,
+    required this.onAuthError,
+    this.fontSize = 'medium',
+    super.key,
+  });
 
   final ApiClient api;
   final VoidCallback onAuthError;
+
+  /// Chat text size (small / medium / large) from Settings.
+  final String fontSize;
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -79,6 +87,16 @@ class _ChatScreenState extends State<ChatScreen> {
   int _speakingIndex = -1;
   String _listenBaseText = '';
   Timer? _listenWatchdog;
+
+  // In-chat search: the find bar searches the open chat's bubbles.
+  // Matches are (message index, start offset) pairs; the current one
+  // is highlighted stronger and scrolled into view via per-message
+  // keys. New messages re-run the search so matches stay live.
+  bool _findOpen = false;
+  final TextEditingController _findCtrl = TextEditingController();
+  final Map<int, GlobalKey> _msgKeys = {};
+  List<({int msg, int start})> _findMatches = [];
+  int _findCurrent = -1;
 
   @override
   void initState() {
@@ -332,8 +350,75 @@ class _ChatScreenState extends State<ChatScreen> {
     _draftTimer?.cancel();
     unawaited(_voice.dispose());
     _input.dispose();
+    _findCtrl.dispose();
     _scroll.dispose();
     super.dispose();
+  }
+
+  // ---- In-chat search ----
+  void _runFind() {
+    final query = _findCtrl.text.trim();
+    final matches = <({int msg, int start})>[];
+    if (query.isNotEmpty) {
+      final q = query.toLowerCase();
+      for (var i = 0; i < _messages.length; i++) {
+        final text = _messages[i].text.toLowerCase();
+        var idx = text.indexOf(q);
+        while (idx != -1) {
+          matches.add((msg: i, start: idx));
+          idx = text.indexOf(q, idx + q.length);
+        }
+      }
+    }
+    setState(() {
+      _findMatches = matches;
+      _findCurrent = matches.isEmpty ? -1 : 0;
+    });
+    _scrollToFindCurrent();
+  }
+
+  void _stepFind(int dir) {
+    if (_findMatches.isEmpty) return;
+    setState(() {
+      _findCurrent =
+          (_findCurrent + dir + _findMatches.length) % _findMatches.length;
+    });
+    _scrollToFindCurrent();
+  }
+
+  void _scrollToFindCurrent() {
+    if (_findCurrent < 0 || _findCurrent >= _findMatches.length) return;
+    final msgIndex = _findMatches[_findCurrent].msg;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final ctx = _msgKeys[msgIndex]?.currentContext;
+      if (ctx != null && mounted) {
+        Scrollable.ensureVisible(
+          ctx,
+          duration: const Duration(milliseconds: 300),
+          alignment: 0.3,
+        );
+      }
+    });
+  }
+
+  void _openFind() {
+    setState(() => _findOpen = true);
+    if (_findCtrl.text.trim().isNotEmpty) _runFind();
+  }
+
+  void _closeFind() {
+    setState(() {
+      _findOpen = false;
+      _findMatches = [];
+      _findCurrent = -1;
+    });
+    _findCtrl.clear();
+  }
+
+  String get _findCountText {
+    if (_findCtrl.text.trim().isEmpty) return '';
+    if (_findMatches.isEmpty) return 'No matches';
+    return '${_findCurrent + 1} of ${_findMatches.length}';
   }
 
   void _scrollToBottom() {
@@ -870,9 +955,70 @@ class _ChatScreenState extends State<ChatScreen> {
                 onPressed: () => unawaited(_newConversation()),
                 backgroundColor: LindaTheme.glassStrongFor(context),
               ),
+              const SizedBox(width: 8),
+              ActionChip(
+                avatar: const LindaIcon('search', size: 18),
+                label: const Text('Search'),
+                onPressed: _openFind,
+                backgroundColor: LindaTheme.glassStrongFor(context),
+              ),
             ],
           ),
         ),
+        if (_findOpen)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              decoration: BoxDecoration(
+                color: LindaTheme.glassStrongFor(context),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: LindaTheme.borderFor(context),
+                  width: 0.75,
+                ),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _findCtrl,
+                      autofocus: true,
+                      decoration: const InputDecoration(
+                        hintText: 'Search in this chat…',
+                        border: InputBorder.none,
+                        isDense: true,
+                      ),
+                      onChanged: (_) => _runFind(),
+                      onSubmitted: (_) => _stepFind(1),
+                    ),
+                  ),
+                  Text(
+                    _findCountText,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: LindaTheme.mutedFor(context),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const LindaIcon('chevron_up', size: 20),
+                    tooltip: 'Previous match',
+                    onPressed: () => _stepFind(-1),
+                  ),
+                  IconButton(
+                    icon: const LindaIcon('chevron_down', size: 20),
+                    tooltip: 'Next match',
+                    onPressed: () => _stepFind(1),
+                  ),
+                  IconButton(
+                    icon: const LindaIcon('close', size: 16),
+                    tooltip: 'Close search',
+                    onPressed: _closeFind,
+                  ),
+                ],
+              ),
+            ),
+          ),
         Expanded(
           child: ListView.builder(
             controller: _scroll,
@@ -880,15 +1026,29 @@ class _ChatScreenState extends State<ChatScreen> {
             itemCount: _messages.length,
             itemBuilder: (context, i) {
               final m = _messages[i];
-              return _MessageBubble(
-                msg: m,
-                speaking: _speakingIndex == i,
-                onSpeak: () => _speakMessage(i),
-                // My own saved messages (not the welcome bubble) get an
-                // edit action while no task is running.
-                onEdit: m.role == 'user' && _taskId == null && i > 0
-                    ? () => _startEdit(i)
-                    : null,
+              // The current find match inside this bubble (its start
+              // offset), or null when the current match is elsewhere.
+              int? currentStart;
+              if (_findOpen && _findCurrent >= 0 &&
+                  _findCurrent < _findMatches.length &&
+                  _findMatches[_findCurrent].msg == i) {
+                currentStart = _findMatches[_findCurrent].start;
+              }
+              return Container(
+                key: _msgKeys.putIfAbsent(i, () => GlobalKey()),
+                child: _MessageBubble(
+                  msg: m,
+                  speaking: _speakingIndex == i,
+                  onSpeak: () => _speakMessage(i),
+                  fontSize: widget.fontSize,
+                  findQuery: _findOpen ? _findCtrl.text.trim() : '',
+                  currentMatchStart: currentStart,
+                  // My own saved messages (not the welcome bubble) get an
+                  // edit action while no task is running.
+                  onEdit: m.role == 'user' && _taskId == null && i > 0
+                      ? () => _startEdit(i)
+                      : null,
+                ),
               );
             },
           ),
@@ -1002,12 +1162,57 @@ class _MessageBubble extends StatelessWidget {
     required this.onSpeak,
     required this.speaking,
     this.onEdit,
+    this.fontSize = 'medium',
+    this.findQuery = '',
+    this.currentMatchStart,
   });
 
   final _ChatMsg msg;
   final VoidCallback onSpeak;
   final bool speaking;
   final VoidCallback? onEdit;
+
+  /// Chat text size from Settings (small / medium / large).
+  final String fontSize;
+
+  /// In-chat search: the query to highlight ("" = no search) and the
+  /// start offset of the current match inside this bubble, if any.
+  final String findQuery;
+  final int? currentMatchStart;
+
+  /// Message text as spans: plain when not searching, amber
+  /// highlights on every match and orange on the current one.
+  List<TextSpan> _highlightSpans(String text, TextStyle base) {
+    if (findQuery.isEmpty) {
+      return [TextSpan(text: text, style: base)];
+    }
+    final lower = text.toLowerCase();
+    final q = findQuery.toLowerCase();
+    final spans = <TextSpan>[];
+    var pos = 0;
+    var idx = lower.indexOf(q);
+    while (idx != -1) {
+      if (idx > pos) {
+        spans.add(TextSpan(text: text.substring(pos, idx), style: base));
+      }
+      final isCurrent = currentMatchStart != null && idx == currentMatchStart;
+      spans.add(TextSpan(
+        text: text.substring(idx, idx + q.length),
+        style: base.copyWith(
+          backgroundColor: isCurrent
+              ? const Color(0xFFF59E0B)
+              : const Color(0x73FBBF24),
+          color: isCurrent ? Colors.white : base.color,
+        ),
+      ));
+      pos = idx + q.length;
+      idx = lower.indexOf(q, pos);
+    }
+    if (pos < text.length) {
+      spans.add(TextSpan(text: text.substring(pos), style: base));
+    }
+    return spans;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1079,14 +1284,20 @@ class _MessageBubble extends StatelessWidget {
                             ],
                           )
                         else
-                          Text(
-                            msg.text,
-                            style: TextStyle(
-                              color: isUser
-                                  ? Colors.white
-                                  : (msg.isError
-                                      ? LindaTheme.danger
-                                      : LindaTheme.textFor(context)),
+                          RichText(
+                            text: TextSpan(
+                              children: _highlightSpans(
+                                msg.text,
+                                TextStyle(
+                                  fontSize:
+                                      LindaTheme.chatFontSize(fontSize),
+                                  color: isUser
+                                      ? Colors.white
+                                      : (msg.isError
+                                          ? LindaTheme.danger
+                                          : LindaTheme.textFor(context)),
+                                ),
+                              ),
                             ),
                           ),
                         if (msg.isWorking && msg.stepLine != null) ...[
@@ -1665,6 +1876,10 @@ class _BrowserPanelState extends State<_BrowserPanel> {
   bool _stopping = false;
   final TextEditingController _typeController = TextEditingController();
 
+  // Saved browser pages (GET /browser/bookmarks) — loaded once at
+  // startup and after every save/delete/open.
+  List<Bookmark> _bookmarks = [];
+
   bool get _controlled => _state?.userControlled ?? false;
   bool get _open => _state?.open ?? false;
 
@@ -1672,6 +1887,7 @@ class _BrowserPanelState extends State<_BrowserPanel> {
   void initState() {
     super.initState();
     unawaited(_pollState());
+    unawaited(_loadBookmarks());
     _stateTimer = Timer.periodic(
       const Duration(seconds: 1),
       (_) => unawaited(_pollState()),
@@ -1710,6 +1926,86 @@ class _BrowserPanelState extends State<_BrowserPanel> {
     if (!mounted || s == null) return;
     setState(() => _state = s);
     unawaited(_fetchFrame());
+  }
+
+  Future<void> _loadBookmarks() async {
+    try {
+      final list = await widget.api.getBookmarks();
+      if (!mounted) return;
+      setState(() => _bookmarks = list);
+    } catch (_) {
+      // bookmarks are a bonus — the panel works without them
+    }
+  }
+
+  /// "Bookmark": save the page currently open in the panel. Same URL
+  /// twice just updates the title — no duplicates.
+  Future<void> _saveBookmark() async {
+    final url = _state?.url ?? '';
+    if (url.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('No page is open to bookmark yet.')),
+      );
+      return;
+    }
+    var title = url;
+    try {
+      final u = Uri.parse(url);
+      title = u.host + u.path;
+    } catch (_) {
+      title = url;
+    }
+    try {
+      await widget.api.saveBookmark(url, title);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Bookmarked')),
+      );
+      await _loadBookmarks();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("Couldn't save the bookmark: $e"),
+          backgroundColor: LindaTheme.danger,
+        ),
+      );
+    }
+  }
+
+  /// Reopen a saved page in the agent browser — it shows live in the
+  /// panel, like a page the agent opened itself.
+  Future<void> _openBookmark(Bookmark b) async {
+    final s = await widget.api.openBrowserUrl(b.url);
+    if (!mounted) return;
+    if (s != null) {
+      _applyState(s);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Opened ${b.title}')),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text("Couldn't open that page."),
+          backgroundColor: LindaTheme.danger,
+        ),
+      );
+    }
+  }
+
+  Future<void> _deleteBookmark(Bookmark b) async {
+    try {
+      await widget.api.deleteBookmark(b.id);
+      await _loadBookmarks();
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text("Couldn't remove the bookmark."),
+          backgroundColor: LindaTheme.danger,
+        ),
+      );
+    }
   }
 
   Future<void> _toggleControl() async {
@@ -1948,9 +2244,76 @@ class _BrowserPanelState extends State<_BrowserPanel> {
                     ),
                   ),
                 ),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: () => unawaited(_saveBookmark()),
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 10,
+                      ),
+                    ),
+                    child: const FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text('Bookmark'),
+                    ),
+                  ),
+                ),
               ],
             ),
           ),
+          if (_bookmarks.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(11, 0, 11, 11),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Divider(height: 1),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Saved pages',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: LindaTheme.mutedFor(context),
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  ..._bookmarks.map(
+                    (b) => Row(
+                      children: [
+                        Expanded(
+                          child: TextButton(
+                            onPressed: () => unawaited(_openBookmark(b)),
+                            style: TextButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 2,
+                                vertical: 2,
+                              ),
+                              alignment: Alignment.centerLeft,
+                            ),
+                            child: Text(
+                              b.title.isNotEmpty ? b.title : b.url,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 13),
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          icon: const LindaIcon('close', size: 14),
+                          tooltip: 'Remove bookmark',
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(),
+                          onPressed: () => unawaited(_deleteBookmark(b)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
           if (controlled)
             Padding(
               padding: const EdgeInsets.fromLTRB(11, 0, 11, 11),
