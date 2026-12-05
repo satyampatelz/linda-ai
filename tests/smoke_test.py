@@ -1201,6 +1201,56 @@ def test_agent_loop_stop_flag():
         release.set()
 
 
+def test_stop_feedback_message():
+    """Stop button feedback (backlog #14): when a task is stopped after
+    completing one tool step, the final message must plainly say it was
+    stopped AND name the completed step. When stopped before any step,
+    it must say no steps were completed."""
+    step1_done = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def stub_chat(messages, temperature=0.2, timeout=180):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            step1_done.set()
+            return ('{"thought": "t", "action": "files_write", '
+                    '"args": {"path": "stop-feedback/hello.txt", '
+                    '"content": "hello"}}')
+        release.wait(timeout=15)
+        return ('{"thought": "t", "action": "files_write", '
+                '"args": {"path": "stop-feedback/second.txt", '
+                '"content": "second"}}')
+
+    original = brain.chat
+    brain.chat = stub_chat
+    try:
+        task_id = agent.task_store.create("stop feedback test")
+        thread = threading.Thread(
+            target=agent.run_task, args=(task_id, "stop feedback test"),
+            daemon=True)
+        thread.start()
+        assert step1_done.wait(timeout=10), "agent never started step 1"
+        time.sleep(0.5)  # let step 1 tool run + loop reach step 2
+        agent.task_store.request_stop(task_id)
+        release.set()
+        thread.join(timeout=15)
+        assert not thread.is_alive(), "agent loop did not exit after stop"
+        task = agent.task_store.get(task_id)
+        assert task["status"] == "stopped", task
+        result = task["result"] or ""
+        # Must say it was stopped by user.
+        assert "stopped by user" in result.lower(), result
+        # Must mention the completed step (files_write + path).
+        assert "files_write" in result, result
+        assert "hello.txt" in result, result
+        # Must say nothing else was run.
+        assert "Nothing else was run" in result, result
+    finally:
+        brain.chat = original
+        release.set()
+
+
 def test_browser_stop_endpoint():
     """POST /browser/stop: clean no-op when nothing runs, and it stops
     a running task (the panel doesn't know the task id)."""
@@ -2895,6 +2945,7 @@ if __name__ == "__main__":
     check("browser_panel_endpoints", test_browser_panel_endpoints)
     check("pwa_browser_panel_wiring", test_pwa_browser_panel_wiring)
     check("agent_loop_stop_flag", test_agent_loop_stop_flag)
+    check("stop_feedback_message", test_stop_feedback_message)
     check("browser_stop_endpoint", test_browser_stop_endpoint)
     check("browser_panel_buttons_wiring", test_browser_panel_buttons_wiring)
     check("kaggle_no_creds", test_kaggle_no_creds)
