@@ -5,6 +5,7 @@ fastapi>=0.165            # backend API (backend/app/main.py, messaging/webhooks
 uvicorn[standard]>=0.54   # server runner (run.py)
 httpx>=0.28               # brain/health/messaging HTTP calls (brain.py, health.py)
 python-dotenv>=1.2        # .env loading (backend/app/config.py)
+python-multipart>=0.0.20   # multipart form parsing (POST /chat/upload, backend/app/main.py)
 playwright>=1.65          # browser automation (tools/browser_tool.py, health.py)
 kaggle>=2.2               # Kaggle API tools (tools/kaggle_tool.py)
 six>=1.17                 # kaggle 2.x imports six but does not declare it (verified in kaggle 2.2.5)
