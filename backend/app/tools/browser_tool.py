@@ -33,7 +33,6 @@ code (asked in the user's own language) and fills it itself when the code comes
 — the user never has to type anything into the browser. A user-provided
 code is used once for the fill and never stored, logged, or echoed.
 """
-import re
 import time
 from pathlib import Path
 

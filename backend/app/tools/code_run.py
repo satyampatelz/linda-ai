@@ -6,7 +6,6 @@ sandbox may run, and every run has a timeout.
 """
 import subprocess
 import sys
-from pathlib import Path
 
 from ..config import settings
 
