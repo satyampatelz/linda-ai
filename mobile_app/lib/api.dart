@@ -111,6 +111,7 @@ class Conversation {
     required this.createdAt,
     required this.updatedAt,
     required this.messageCount,
+    required this.pinned,
   });
 
   factory Conversation.fromJson(Map<String, dynamic> j) {
@@ -120,6 +121,8 @@ class Conversation {
       createdAt: (j['created_at'] as String?) ?? '',
       updatedAt: (j['updated_at'] as String?) ?? '',
       messageCount: (j['message_count'] as num?)?.toInt() ?? 0,
+      // Server sends 0/1 (older servers omit it entirely).
+      pinned: j['pinned'] == 1 || j['pinned'] == true,
     );
   }
 
@@ -128,6 +131,7 @@ class Conversation {
   final String createdAt;
   final String updatedAt;
   final int messageCount;
+  final bool pinned;
 }
 
 class LindaTask {
@@ -224,6 +228,32 @@ class HealthCheck {
   final String status; // ok | fail | skip
   final String detail;
   final String hint;
+}
+
+/// Full result of GET /health/detailed: overall status, the checks,
+/// and (on a newer server) how long the server has been up, in
+/// seconds. Older servers omit uptime_seconds — it stays null and
+/// the Uptime row is simply left out, never invented.
+class HealthDetailed {
+  HealthDetailed({
+    required this.allOk,
+    required this.checks,
+    this.uptimeSeconds,
+  });
+
+  factory HealthDetailed.fromJson(Map<String, dynamic> j) {
+    return HealthDetailed(
+      allOk: j['all_ok'] as bool? ?? false,
+      checks: ((j['checks'] as List?) ?? [])
+          .map((c) => HealthCheck.fromJson(c as Map<String, dynamic>))
+          .toList(),
+      uptimeSeconds: (j['uptime_seconds'] as num?)?.toInt(),
+    );
+  }
+
+  final bool allOk;
+  final List<HealthCheck> checks;
+  final int? uptimeSeconds;
 }
 
 class AppSettings {
@@ -461,12 +491,9 @@ class ApiClient {
     return data as Map<String, dynamic>;
   }
 
-  Future<(bool, List<HealthCheck>)> getHealthDetailed() async {
+  Future<HealthDetailed> getHealthDetailed() async {
     final data = await _get('/health/detailed') as Map<String, dynamic>;
-    final checks = ((data['checks'] as List?) ?? [])
-        .map((c) => HealthCheck.fromJson(c as Map<String, dynamic>))
-        .toList();
-    return (data['all_ok'] as bool? ?? false, checks);
+    return HealthDetailed.fromJson(data);
   }
 
   /// WhatsApp / Instagram / Gmail connection state (GET /connections).
@@ -502,12 +529,39 @@ class ApiClient {
     return (taskId, (map['conversation_id'] as num?)?.toInt());
   }
 
-  /// All side chats, most recently active first.
+  /// All side chats, most recently active first — pinned chats on
+  /// top (the server orders them that way too; sorted here as well so
+  /// an older server that ignores pinning still shows pinned first).
   Future<List<Conversation>> getConversations() async {
     final data = await _get('/conversations') as Map<String, dynamic>;
-    return ((data['conversations'] as List?) ?? [])
+    final convs = ((data['conversations'] as List?) ?? [])
         .map((c) => Conversation.fromJson(c as Map<String, dynamic>))
         .toList();
+    final order = <Conversation, int>{
+      for (var i = 0; i < convs.length; i++) convs[i]: i,
+    };
+    convs.sort((a, b) {
+      if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+      return order[a]!.compareTo(order[b]!);
+    });
+    return convs;
+  }
+
+  /// Pin (or unpin) a side chat. Returns the server's pinned state.
+  /// Throws ApiException (e.g. 404) on an older server without this
+  /// endpoint — the caller shows a snackbar instead of crashing.
+  Future<bool> pinConversation(int id, bool pinned) async {
+    final data = await _post('/conversations/$id/pin', {'pinned': pinned})
+        as Map<String, dynamic>;
+    return (data['pinned'] as bool?) ?? pinned;
+  }
+
+  /// Cut a chat's transcript back to its first [keep] messages,
+  /// deleting that message and everything after it (used to edit an
+  /// earlier message: truncate, then send the edited text). Throws
+  /// ApiException on an older server without this endpoint.
+  Future<void> truncateConversation(int id, int keep) async {
+    await _post('/conversations/$id/truncate', {'keep': keep});
   }
 
   /// Start a new side chat. Returns its id.
