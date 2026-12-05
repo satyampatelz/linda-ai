@@ -84,6 +84,14 @@ def init_db():
                 "WHERE conversation_id IS NULL",
                 (cur.lastrowid,),
             )
+        # Migration for databases created before pinning existed:
+        # add the column if missing (0 = unpinned).
+        conv_cols = [r[1] for r in conn.execute(
+            "PRAGMA table_info(conversations)")]
+        if "pinned" not in conv_cols:
+            conn.execute(
+                "ALTER TABLE conversations "
+                "ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
 
 
 def _title_from(text: str) -> str:
@@ -169,20 +177,25 @@ def create_conversation(title: str = "New chat") -> int:
 
 
 def list_conversations():
-    """All conversations, most recently active first, with message counts."""
+    """All conversations, pinned first then most recently active,
+    with message counts. "pinned" is a real bool per row."""
     init_db()
     with _conn() as conn:
-        return [
+        rows = [
             dict(r)
             for r in conn.execute(
                 """SELECT c.id, c.title, c.created_at, c.updated_at,
+                          c.pinned AS pinned,
                           COUNT(m.id) AS message_count
                    FROM conversations c
                    LEFT JOIN messages m ON m.conversation_id = c.id
                    GROUP BY c.id
-                   ORDER BY c.updated_at DESC, c.id DESC"""
+                   ORDER BY c.pinned DESC, c.updated_at DESC, c.id DESC"""
             )
         ]
+    for row in rows:
+        row["pinned"] = bool(row["pinned"])
+    return rows
 
 
 def search_conversations(query: str):
@@ -198,10 +211,11 @@ def search_conversations(query: str):
             .replace("%", "\\%").replace("_", "\\_") + "%")
     init_db()
     with _conn() as conn:
-        return [
+        rows = [
             dict(r)
             for r in conn.execute(
                 """SELECT c.id, c.title, c.created_at, c.updated_at,
+                          c.pinned AS pinned,
                           COUNT(m.id) AS message_count
                    FROM conversations c
                    LEFT JOIN messages m ON m.conversation_id = c.id
@@ -210,10 +224,13 @@ def search_conversations(query: str):
                                  WHERE mm.conversation_id = c.id
                                    AND mm.text LIKE ? ESCAPE '\\')
                    GROUP BY c.id
-                   ORDER BY c.updated_at DESC, c.id DESC""",
+                   ORDER BY c.pinned DESC, c.updated_at DESC, c.id DESC""",
                 (like, like),
             )
         ]
+    for row in rows:
+        row["pinned"] = bool(row["pinned"])
+    return rows
 
 
 def get_conversation(conversation_id: int):
@@ -237,6 +254,43 @@ def rename_conversation(conversation_id: int, title: str) -> bool:
              _now(), conversation_id),
         )
         return cur.rowcount > 0
+
+
+def set_conversation_pinned(conversation_id: int, pinned: bool) -> bool:
+    """Pin or unpin a conversation. False when the id doesn't exist."""
+    init_db()
+    with _conn() as conn:
+        cur = conn.execute(
+            "UPDATE conversations SET pinned = ?, updated_at = ? "
+            "WHERE id = ?",
+            (1 if pinned else 0, _now(), conversation_id),
+        )
+        return cur.rowcount > 0
+
+
+def truncate_conversation(conversation_id: int, keep: int):
+    """Delete all messages after the first `keep` messages of one
+    conversation (ordered by message id, oldest first). Returns
+    (kept, deleted). A conversation with no messages returns (0, 0)
+    — the endpoint checks the conversation exists first, so an
+    unknown id never reaches here as a success."""
+    init_db()
+    keep = max(0, int(keep))
+    with _conn() as conn:
+        total = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id = ?",
+            (conversation_id,),
+        ).fetchone()[0]
+        kept = min(keep, total)
+        if kept >= total:
+            return (kept, 0)
+        cur = conn.execute(
+            """DELETE FROM messages WHERE conversation_id = ? AND id NOT IN (
+                   SELECT id FROM messages WHERE conversation_id = ?
+                   ORDER BY id ASC LIMIT ?)""",
+            (conversation_id, conversation_id, kept),
+        )
+        return (kept, cur.rowcount)
 
 
 def delete_conversation(conversation_id: int) -> bool:
