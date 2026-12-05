@@ -31,6 +31,12 @@
   var micBtn = document.getElementById("micBtn");
   var listenHint = document.getElementById("listenHint");
   var form = document.getElementById("composer");
+  var offlineBanner = document.getElementById("offlineBanner");
+  var editHint = document.getElementById("editHint");
+  var editCancelBtn = document.getElementById("editCancelBtn");
+  var attachBtn = document.getElementById("attachBtn");
+  var fileInput = document.getElementById("fileInput");
+  var splash = document.getElementById("splash");
 
   // Settings modal
   var settingsModal = document.getElementById("settingsModal");
@@ -47,6 +53,8 @@
   var setMaxSteps = document.getElementById("setMaxSteps");
   var setApiToken = document.getElementById("setApiToken");
   var setAutoSpeak = document.getElementById("setAutoSpeak");
+  var setDarkMode = document.getElementById("setDarkMode");
+  var installAppBtn = document.getElementById("installAppBtn");
   // No messaging fields here (v0.7): WhatsApp/Instagram auto-reply is
   // controlled by talking to Linda in chat; tokens live in .env only.
 
@@ -115,6 +123,11 @@
   var lastUserText = ""; // last message the user sent (for the retry button)
   var chatSearchQuery = ""; // chats-modal search text ("" = show all)
   var chatSearchTimer = null;
+  var chatMsgCount = 0; // messages rendered in the open chat (user + agent)
+  var editingMsg = null; // { keep: N } while the user edits message N
+  var deferredInstallPrompt = null; // stashed beforeinstallprompt event
+  var offlineRetryTimer = null; // auto-reconnect timer while offline
+  var offlineRetryStep = 0; // index into OFFLINE_BACKOFF
 
   function escapeHtml(s) {
     return String(s)
@@ -136,9 +149,36 @@
     }, 3500);
   }
 
+  // ---- Dark mode (Settings toggle, browser-only, default light) ----
+  // Persisted in localStorage as "linda-dark-mode" ("1"/"0"); applied
+  // via [data-theme="dark"] on <html> — the dark palette lives in
+  // style.css. An inline script in index.html applies it before first
+  // paint so there is no light flash on reload.
+  var DARK_MODE_KEY = "linda-dark-mode";
+  function isDarkMode() {
+    try { return localStorage.getItem(DARK_MODE_KEY) === "1"; } catch (e) { return false; }
+  }
+  function applyDarkMode(on) {
+    document.documentElement.setAttribute("data-theme", on ? "dark" : "light");
+    try { localStorage.setItem(DARK_MODE_KEY, on ? "1" : "0"); } catch (e) {}
+    if (setDarkMode) setDarkMode.checked = !!on;
+  }
+  function loadDarkMode() { applyDarkMode(isDarkMode()); }
+  if (setDarkMode) {
+    setDarkMode.addEventListener("change", function () {
+      applyDarkMode(setDarkMode.checked);
+    });
+  }
+
   function addBubble(role, html, isError, when) {
     var msg = document.createElement("div");
     msg.className = "msg " + role;
+    // Message index inside the open chat (0-based, user + agent in
+    // order) — the edit button needs it for the truncate call.
+    if (role === "user" || role === "agent") {
+      msg.dataset.msgIndex = chatMsgCount;
+      chatMsgCount++;
+    }
     var bubble = document.createElement("div");
     bubble.className = "bubble" + (isError ? " error" : "");
     bubble.innerHTML = html;
@@ -148,6 +188,9 @@
     // Every message gets a copy button (agent's stays hidden until the
     // reply is final, like the speaker button).
     attachCopyButton(msg, bubble, role === "agent");
+    // User messages get an edit button — it loads the text back into
+    // the composer for editing (see startEditMessage).
+    if (role === "user") attachEditButton(msg, bubble);
     // Agent messages also get a retry button — hidden unless the reply
     // is an error (unhidden at finish/history time for error replies).
     if (role === "agent") attachRetryButton(msg, bubble);
@@ -201,7 +244,7 @@
 
   function startListening() {
     if (!SpeechRecognition) {
-      showToast("Voice input doesn't work in this browser — try Chrome (phone or laptop).", true);
+      showToast("Voice input needs Chrome", true);
       return;
     }
     if (listening) { stopListening(); return; }
@@ -372,6 +415,83 @@
     return btn;
   }
 
+  // ---- Edit your own message ----
+  // The pencil on a user bubble loads that message back into the
+  // composer. On send, the client first truncates the conversation
+  // (POST /conversations/{id}/truncate {"keep": N} keeps the first N
+  // messages — i.e. everything before the edited one), then sends the
+  // edited text as a fresh message. If truncate is unavailable, the
+  // edited text stays in the composer and nothing is re-sent.
+  function attachEditButton(msgEl, bubbleEl) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "edit-btn";
+    btn.innerHTML = PENCIL_ICON;
+    btn.title = "Edit message";
+    btn.setAttribute("aria-label", "Edit message");
+    btn.addEventListener("click", function () { startEditMessage(msgEl, bubbleEl); });
+    msgEl.appendChild(btn);
+    return btn;
+  }
+
+  function startEditMessage(msgEl, bubbleEl) {
+    if (currentTaskId) {
+      showToast("Wait for the current task to finish, or stop it first.", true);
+      return;
+    }
+    var idx = parseInt(msgEl.dataset.msgIndex, 10);
+    if (isNaN(idx)) return;
+    var text = bubbleEl.dataset.copyText || bubbleEl.innerText || "";
+    editingMsg = { keep: idx };
+    inputEl.value = text.trim();
+    autosizeComposer();
+    editHint.classList.remove("hidden");
+    inputEl.focus();
+  }
+
+  function cancelEdit() {
+    if (!editingMsg) return;
+    editingMsg = null;
+    editHint.classList.add("hidden");
+    inputEl.value = readDraft();
+    inputEl.style.removeProperty("height");
+    autosizeComposer();
+  }
+
+  function submitEdit(text) {
+    var keep = editingMsg.keep;
+    var convId = currentConversationId;
+    if (!convId) {
+      showToast("Couldn't edit that message — try again.", true);
+      return;
+    }
+    apiFetch("/conversations/" + convId + "/truncate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ keep: keep }),
+    })
+      .then(function (r) { if (!r.ok) throw new Error("truncate"); return r.json(); })
+      .then(function () {
+        // Truncated on the server — drop the stale bubbles, reload the
+        // kept history, then send the edited text as a new message.
+        editingMsg = null;
+        editHint.classList.add("hidden");
+        inputEl.value = "";
+        inputEl.style.removeProperty("height");
+        clearDraft();
+        clearChatBubbles();
+        return loadChatHistory(convId);
+      })
+      .then(function () { sendMessage(text); })
+      .catch(function () {
+        // Truncate failed (endpoint missing or server down) — do NOT
+        // re-send; the edited text stays in the composer.
+        showToast("Couldn't edit that message — try again.", true);
+      });
+  }
+
+  if (editCancelBtn) editCancelBtn.addEventListener("click", cancelEdit);
+
   // ---- Copy button on every message ----
   // Copies the message text (the plain text, not the HTML). Uses the
   // Clipboard API where available (secure contexts: localhost/https),
@@ -430,6 +550,69 @@
     return btn;
   }
 
+  // ---- Code blocks in replies ----
+  // Replies are plain text, but fenced ``` blocks become real
+  // <pre><code> blocks with a Copy button (Clipboard API + the same
+  // textarea fallback as message copy; the button flips to "Copied"
+  // for a moment). One delegated listener covers every bubble,
+  // including history restored later.
+  function renderMessageHtml(text) {
+    var parts = String(text || "").split(/```/);
+    var html = "";
+    for (var i = 0; i < parts.length; i++) {
+      if (i % 2 === 1) {
+        // Inside a fence: an optional language tag on the first line.
+        var code = parts[i].replace(/^\n/, "");
+        var nl = code.indexOf("\n");
+        var lang = "";
+        if (nl !== -1) {
+          var first = code.slice(0, nl).trim();
+          if (/^[A-Za-z0-9_+-]{1,20}$/.test(first)) {
+            lang = first;
+            code = code.slice(nl + 1);
+          }
+        }
+        code = code.replace(/\n$/, "");
+        html += '<pre class="code-block"><button type="button" class="code-copy-btn" title="Copy code">Copy</button>' +
+          (lang ? '<span class="code-lang">' + escapeHtml(lang) + "</span>" : "") +
+          "<code>" + escapeHtml(code) + "</code></pre>";
+      } else if (parts[i]) {
+        html += "<p>" + escapeHtml(parts[i]).replace(/\n/g, "<br>") + "</p>";
+      }
+    }
+    return html || "<p></p>";
+  }
+
+  messagesEl.addEventListener("click", function (e) {
+    var btn = e.target && e.target.closest
+      ? e.target.closest(".code-copy-btn") : null;
+    if (!btn) return;
+    var pre = btn.parentElement;
+    var codeEl = pre ? pre.querySelector("code") : null;
+    if (!codeEl) return;
+    var codeText = codeEl.textContent || "";
+    if (!codeText) return;
+    function done(ok) {
+      if (ok) {
+        btn.textContent = "Copied";
+        btn.classList.add("copied");
+        setTimeout(function () {
+          btn.textContent = "Copy";
+          btn.classList.remove("copied");
+        }, 1200);
+      } else {
+        showToast("Couldn't copy the code.", true);
+      }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(codeText)
+        .then(function () { done(true); })
+        .catch(function () { done(copyTextFallback(codeText)); });
+    } else {
+      done(copyTextFallback(codeText));
+    }
+  });
+
   // ---- Retry button on failed/error agent replies ----
   // Re-sends the last user message. Attached (hidden) to every agent
   // bubble; unhidden only when the reply is an error — at task finish,
@@ -464,15 +647,58 @@
     if (brandSub) brandSub.textContent = online ? "Gemini • Online" : "Offline";
   }
 
+  // ---- Offline indicator + auto-reconnect ----
+  // When a /health or /chat call fails with a network error, the
+  // banner ("Offline — reconnecting…") shows and /health is retried
+  // with backoff: 2s, 5s, 10s, then every 15s. The first success
+  // hides the banner and restores the Ready state.
+  var OFFLINE_BACKOFF = [2000, 5000, 10000, 15000];
+  function showOfflineBanner() {
+    if (offlineBanner) offlineBanner.classList.remove("hidden");
+  }
+  function hideOfflineBanner() {
+    if (offlineBanner) offlineBanner.classList.add("hidden");
+  }
+  function isOfflineShown() {
+    return offlineBanner && !offlineBanner.classList.contains("hidden");
+  }
+  function markOnline() {
+    var wasOffline = isOfflineShown();
+    setStatus(true);
+    hideOfflineBanner();
+    offlineRetryStep = 0;
+    if (offlineRetryTimer) { clearTimeout(offlineRetryTimer); offlineRetryTimer = null; }
+    if (wasOffline) showToast("Back online");
+  }
+  function markOffline() {
+    setStatus(false);
+    showOfflineBanner();
+    scheduleOfflineRetry();
+  }
+  function scheduleOfflineRetry() {
+    if (offlineRetryTimer) return;
+    var delay = OFFLINE_BACKOFF[Math.min(offlineRetryStep, OFFLINE_BACKOFF.length - 1)];
+    offlineRetryTimer = setTimeout(function () {
+      offlineRetryTimer = null;
+      apiFetch("/health")
+        .then(function (r) { if (!r.ok) throw new Error("health"); return r.json(); })
+        .then(function () { markOnline(); })
+        .catch(function () {
+          offlineRetryStep++;
+          scheduleOfflineRetry();
+        });
+    }, delay);
+  }
+
   // ---- Health / status line ----
   function refreshHealth() {
     apiFetch("/health")
       .then(function (r) { return r.json(); })
       .then(function (h) {
-        setStatus(true);
+        markOnline();
       })
       .catch(function () {
-        setStatus(false);
+        markOffline();
       });
   }
 
@@ -489,7 +715,10 @@
     });
   });
   document.addEventListener("keydown", function (e) {
-    if (e.key === "Escape") closeAllModals();
+    if (e.key === "Escape") {
+      closeAllModals();
+      if (editingMsg) cancelEdit(); // Esc cancels an in-progress edit
+    }
     // Ctrl+K (Cmd+K on Mac) = new chat, from anywhere in the app.
     if ((e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "K")) {
       e.preventDefault();
@@ -683,8 +912,70 @@
   // Mic button: tap to talk, tap again (or pause) to stop.
   micBtn.addEventListener("click", startListening);
 
+  // ---- File upload (attach button) ----
+  // The file goes to POST /chat/upload as multipart field "file"
+  // (200 {"name","size","path":"uploads/<name>"}; 400 on a disallowed
+  // type or oversize file). On success the client sends a chat
+  // message pointing Linda at the file, so it can open it with its
+  // file tools. If the endpoint is not there yet, the user gets a
+  // toast and nothing else happens.
+  function uploadFile(file) {
+    var formData = new FormData();
+    formData.append("file", file);
+    showToast("Uploading " + file.name + "…");
+    apiFetch("/chat/upload", { method: "POST", body: formData })
+      .then(function (r) {
+        return r.json().then(function (d) { return { ok: r.ok, status: r.status, d: d }; });
+      })
+      .then(function (res) {
+        if (!res.ok) {
+          if (res.status === 404) throw new Error("File upload isn't available on this server yet.");
+          throw new Error((res.d && res.d.detail) || "Upload failed.");
+        }
+        var name = (res.d && res.d.name) || file.name;
+        var path = (res.d && res.d.path) || ("uploads/" + name);
+        sendMessage("I attached " + name + " — please read it: " + path);
+      })
+      .catch(function (err) {
+        showToast(err.message || "Couldn't upload the file.", true);
+      });
+  }
+
+  if (attachBtn && fileInput) {
+    attachBtn.addEventListener("click", function () {
+      if (currentTaskId) {
+        showToast("Wait for the current task to finish, or stop it first.", true);
+        return;
+      }
+      fileInput.click();
+    });
+    fileInput.addEventListener("change", function () {
+      var file = fileInput.files && fileInput.files[0];
+      fileInput.value = ""; // allow picking the same file again
+      if (!file) return;
+      uploadFile(file);
+    });
+  }
+
   // ---- Status / health panel ----
-  function renderHealth(data) {
+  // One clean panel with sections: uptime, model in use, token/config
+  // status, connections summary, then the individual checks. Uptime
+  // comes from GET /health/detailed ("uptime_seconds", "started_at")
+  // — if those fields are absent the row is omitted, never guessed.
+  // Connections come from GET /connections (same data as Settings).
+  function formatUptime(seconds) {
+    seconds = Math.max(0, Math.floor(seconds || 0));
+    var d = Math.floor(seconds / 86400);
+    var h = Math.floor((seconds % 86400) / 3600);
+    var m = Math.floor((seconds % 3600) / 60);
+    var parts = [];
+    if (d) parts.push(d + "d");
+    if (h || d) parts.push(h + "h");
+    parts.push(m + "m");
+    return parts.join(" ");
+  }
+
+  function renderHealth(data, connData) {
     if (!data || !data.checks) {
       healthList.innerHTML = '<p class="steps-empty">Status check failed.</p>';
       return;
@@ -698,17 +989,55 @@
       fail: '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="12" cy="12" r="9.2" fill="#DC2626"/><path d="M8.4 8.4 L15.6 15.6 M15.6 8.4 L8.4 15.6" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/></svg>',
       skip: '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><circle cx="12" cy="12" r="9.2" fill="#94A3C8"/><path d="M8 12 h8" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/></svg>'
     };
-    // Active-brain summary at the top, so the user can tell at a glance
-    // which model is answering and whether the Gemini key is set.
+    // Server section: uptime only when the server actually reports it.
+    if (data.uptime_seconds !== undefined && data.uptime_seconds !== null) {
+      html += "<div class='health-section'>Server</div>" +
+        "<div class='health-row ok'>" +
+        "<div class='health-head'><span class='health-icon'>" +
+        HEALTH_ICONS.ok + "</span>Uptime: " +
+        escapeHtml(formatUptime(data.uptime_seconds)) + "</div>";
+      if (data.started_at) {
+        html += "<div class='health-detail'>Started: " +
+          escapeHtml(String(data.started_at)) + "</div>";
+      }
+      html += "</div>";
+    }
+    // Model section: which brain is answering + whether the key is set.
     if (data.provider) {
       var brainLine = "Active brain: Gemini" +
         (data.model ? " (" + data.model + ")" : "");
       var keyLine = data.gemini_key_set ? "Gemini key: set" : "Gemini key: not set";
-      html += "<div class='health-row ok'>" +
+      html += "<div class='health-section'>Model</div>" +
+        "<div class='health-row ok'>" +
         "<div class='health-head'><span class='health-icon'>" +
         HEALTH_ICONS.ok + "</span>" + escapeHtml(brainLine) + "</div>" +
         "<div class='health-detail'>" + escapeHtml(keyLine) + "</div></div>";
     }
+    // Connections summary (WhatsApp / Instagram / Gmail).
+    var conns = (connData && connData.connections) || [];
+    if (conns.length) {
+      var CONN_LABEL = {
+        connected: "Connected",
+        incomplete: "Setup incomplete",
+        not_connected: "Not connected",
+      };
+      html += "<div class='health-section'>Connections</div>";
+      conns.forEach(function (c) {
+        var status = CONN_LABEL[c.status] || c.status || "";
+        var cls = c.status === "connected" ? "ok"
+          : (c.status === "incomplete" ? "fail" : "skip");
+        html += "<div class='health-row " + cls + "'>" +
+          "<div class='health-head'><span class='health-icon'>" +
+          (HEALTH_ICONS[cls] || HEALTH_ICONS.skip) + "</span>" +
+          escapeHtml(c.name) + ": " + escapeHtml(status) + "</div>";
+        if (c.detail) {
+          html += "<div class='health-detail'>" + escapeHtml(c.detail) + "</div>";
+        }
+        html += "</div>";
+      });
+    }
+    // Individual checks.
+    html += "<div class='health-section'>Checks</div>";
     data.checks.forEach(function (c) {
       var icon = HEALTH_ICONS[c.status] || HEALTH_ICONS.skip;
       html += "<div class='health-row " + c.status + "'>" +
@@ -733,19 +1062,24 @@
   function loadHealth(autoShow) {
     healthList.innerHTML = '<p class="steps-empty">Checking…</p>';
     healthMsg.classList.add("hidden");
-    apiFetch("/health/detailed")
+    var detailed = apiFetch("/health/detailed")
+      .then(function (r) { return r.json(); });
+    var conns = apiFetch("/connections")
       .then(function (r) { return r.json(); })
-      .then(function (data) {
-        renderHealth(data);
+      .catch(function () { return null; }); // connections are a bonus
+    Promise.all([detailed, conns])
+      .then(function (results) {
+        renderHealth(results[0], results[1]);
         // First run: if something is broken, show the panel on its own
         // so the user sees what to fix instead of a silent failure.
-        if (autoShow && !data.all_ok && !healthAutoShown) {
+        if (autoShow && !results[0].all_ok && !healthAutoShown) {
           healthAutoShown = true;
           openModal(healthModal);
         }
       })
       .catch(function () {
         healthList.innerHTML = '<p class="steps-empty">Status check failed — is the server running?</p>';
+        markOffline();
       });
   }
 
@@ -1026,7 +1360,7 @@
       } else {
         text = "Error: " + (task.error || "something went wrong.");
       }
-      agentBubble.innerHTML = "<p>" + escapeHtml(text).replace(/\n/g, "<br>") + "</p>";
+      agentBubble.innerHTML = renderMessageHtml(text);
       if (task.status === "error") agentBubble.classList.add("error");
       // Final reply: enable its speaker button, and read it aloud if
       // auto-speak is on (done replies only — not errors).
@@ -1079,7 +1413,9 @@
         }
       })
       .catch(function () {
-        // Transient network hiccup — keep polling.
+        // Transient network hiccup — keep polling, and show the
+        // offline banner (the retry loop re-checks /health).
+        markOffline();
       });
   }
 
@@ -1118,7 +1454,7 @@
     lastUserText = text; // the retry button re-sends this
     stopSpeaking(); // a new message silences the previous reply
 
-    var userBubble = addBubble("user", "<p>" + escapeHtml(text).replace(/\n/g, "<br>") + "</p>");
+    var userBubble = addBubble("user", renderMessageHtml(text));
     userBubble.dataset.copyText = text;
     agentBubble = addBubble(
       "agent",
@@ -1154,9 +1490,10 @@
         stopPolling();
         currentTaskId = null;
         syncBrowserStopBtn();
+        markOffline(); // the /chat call itself failed to reach the server
         if (agentBubble) {
           var errText = "Error: " + (err.message || "couldn't reach the server. Is it running?");
-          agentBubble.innerHTML = "<p>" + escapeHtml(errText) + "</p>";
+          agentBubble.innerHTML = renderMessageHtml(errText);
           agentBubble.classList.add("error");
           agentBubble.dataset.speakText = errText;
           agentBubble.dataset.copyText = errText;
@@ -1184,6 +1521,8 @@
   // the reply always lands in the chat it was sent from.
   var TRASH_ICON = '<svg class="btn-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M5.2 6.4 H18.8 M9.2 6.4 V4.6 a1.4 1.4 0 0 1 1.4 -1.4 h2.8 a1.4 1.4 0 0 1 1.4 1.4 V6.4 M6.6 6.4 L7.4 19.2 a1.6 1.6 0 0 0 1.6 1.4 h6 a1.6 1.6 0 0 0 1.6 -1.4 L17.4 6.4 M10 10.2 V16.6 M14 10.2 V16.6" fill="none" stroke="url(#voiceGrad)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   var PENCIL_ICON = '<svg class="btn-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M16.8 4.2 a1.9 1.9 0 0 1 2.7 0 l.3.3 a1.9 1.9 0 0 1 0 2.7 L8.6 18.4 L3.6 19.6 L4.8 14.6 Z M14.9 6.1 L17.9 9.1" fill="none" stroke="url(#voiceGrad)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  // Pin marker for the chats list (custom map-pin glyph, same gradient).
+  var PIN_SVG = '<svg class="btn-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 21.5 C12 21.5 5.5 15.4 5.5 10.2 a6.5 6.5 0 0 1 13 0 C18.5 15.4 12 21.5 12 21.5 Z" fill="none" stroke="url(#voiceGrad)" stroke-width="1.8" stroke-linejoin="round"/><circle cx="12" cy="10" r="2.3" fill="url(#voiceGrad)"/></svg>';
 
   function clearChatBubbles() {
     // Keep the static welcome bubble (first child); drop the rest.
@@ -1193,6 +1532,7 @@
     shownSecureCards = {};
     agentBubble = null;
     agentStepLine = null;
+    chatMsgCount = 0;
   }
 
   function renderHistoryMessages(messages) {
@@ -1205,7 +1545,7 @@
       var isError = m.role === "agent" && text.indexOf("Error: ") === 0;
       var bubble = addBubble(
         m.role,
-        "<p>" + escapeHtml(text).replace(/\n/g, "<br>") + "</p>",
+        renderMessageHtml(text),
         isError,
         m.created_at
       );
@@ -1234,6 +1574,7 @@
       .then(function (d) {
         if (d && d.conversation_id) currentConversationId = d.conversation_id;
         renderHistoryMessages((d && d.messages) || []);
+        restoreDraft(); // the open chat's unsent draft comes back
       })
       .catch(function () {
         // Server down or history unavailable — the chat just starts
@@ -1310,9 +1651,15 @@
           : "No chats yet — start a new one.") + "</p>";
       return;
     }
-    conversations.forEach(function (c) {
+    // Pinned chats stay on top (the server also returns them first;
+    // the client sort keeps it true even if the server order changes).
+    var ordered = conversations.slice().sort(function (a, b) {
+      return (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+    });
+    ordered.forEach(function (c) {
       var row = document.createElement("div");
-      row.className = "chat-item" + (c.id === currentConversationId ? " active" : "");
+      row.className = "chat-item" + (c.id === currentConversationId ? " active" : "") +
+        (c.pinned ? " pinned" : "");
       var main = document.createElement("button");
       main.type = "button";
       main.className = "chat-item-main";
@@ -1321,6 +1668,16 @@
         '<span class="chat-item-meta">' + escapeHtml(formatChatDate(c.updated_at)) +
         (c.message_count ? " · " + c.message_count + " messages" : "") + "</span>";
       main.addEventListener("click", function () { openConversation(c.id); });
+      var pin = document.createElement("button");
+      pin.type = "button";
+      pin.className = "chat-pin-btn" + (c.pinned ? " active" : "");
+      pin.title = c.pinned ? "Unpin chat" : "Pin chat";
+      pin.setAttribute("aria-label", c.pinned ? "Unpin chat" : "Pin chat");
+      pin.innerHTML = PIN_SVG;
+      pin.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        togglePinConversation(c.id, !c.pinned);
+      });
       var ren = document.createElement("button");
       ren.type = "button";
       ren.className = "chat-rename-btn";
@@ -1342,10 +1699,28 @@
         deleteConversation(c.id, c.title);
       });
       row.appendChild(main);
+      row.appendChild(pin);
       row.appendChild(ren);
       row.appendChild(del);
       chatsList.appendChild(row);
     });
+  }
+
+  // ---- Pinned chats ----
+  // POST /conversations/{id}/pin {"pinned": true|false} -> 200 {"pinned": bool}.
+  // If the endpoint is not there yet (parallel build), the row just
+  // stays as it is and the user gets a toast — nothing breaks.
+  function togglePinConversation(id, pinned) {
+    apiFetch("/conversations/" + id + "/pin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pinned: !!pinned }),
+    })
+      .then(function (r) { if (!r.ok) throw new Error("pin"); return r.json(); })
+      .then(function () { return loadConversations(); })
+      .catch(function () {
+        showToast("Couldn't pin the chat — try again.", true);
+      });
   }
 
   function loadConversations() {
@@ -1386,6 +1761,8 @@
       showToast("Wait for the current task to finish, or stop it first.", true);
       return;
     }
+    saveDraftNow(); // keep the old chat's draft under its own id
+    if (editingMsg) { editingMsg = null; editHint.classList.add("hidden"); }
     currentConversationId = id;
     clearChatBubbles();
     closeModal(chatsModal);
@@ -1478,6 +1855,34 @@
   newChatBtn2.addEventListener("click", newConversation);
   if (exportChatBtn) exportChatBtn.addEventListener("click", exportChat);
 
+  // ---- Draft auto-save (per open chat) ----
+  // The composer text is saved to localStorage as the user types
+  // (debounced 300ms), under a key that includes the conversation id,
+  // restored when that chat is reopened, and cleared on send.
+  var DRAFT_PREFIX = "linda-draft-";
+  var draftTimer = null;
+  function draftKey() { return DRAFT_PREFIX + (currentConversationId || "new"); }
+  function readDraft() {
+    try { return localStorage.getItem(draftKey()) || ""; } catch (e) { return ""; }
+  }
+  function saveDraftNow() {
+    try { localStorage.setItem(draftKey(), inputEl.value); } catch (e) {}
+  }
+  function scheduleDraftSave() {
+    if (draftTimer) clearTimeout(draftTimer);
+    draftTimer = setTimeout(saveDraftNow, 300);
+  }
+  function clearDraft() {
+    try { localStorage.removeItem(draftKey()); } catch (e) {}
+  }
+  function restoreDraft() {
+    var d = readDraft();
+    if (d) {
+      inputEl.value = d;
+      autosizeComposer();
+    }
+  }
+
   // Composer grows as you type (up to 120px). The grow logic lives in
   // one place so typing and sending can never disagree about height.
   function autosizeComposer() {
@@ -1488,11 +1893,20 @@
   form.addEventListener("submit", function (e) {
     e.preventDefault();
     var text = inputEl.value;
+    if (!text.trim()) return;
+    if (editingMsg) {
+      // Edit mode: truncate first (submitEdit clears the composer
+      // only once the truncate succeeded — on failure the edited
+      // text stays put and nothing is re-sent).
+      submitEdit(text);
+      return;
+    }
     inputEl.value = "";
     // Snap back to a single line IMMEDIATELY on send: drop the inline
     // height entirely (back to the rows="1" default) instead of leaving
     // a stale two-line height behind after the programmatic clear.
     inputEl.style.removeProperty("height");
+    clearDraft();
     sendMessage(text);
   });
 
@@ -1504,6 +1918,7 @@
     }
   });
   inputEl.addEventListener("input", autosizeComposer);
+  inputEl.addEventListener("input", scheduleDraftSave);
 
   // ---- Approval buttons (ask mode only) ----
   function decide(approve) {
@@ -1686,6 +2101,43 @@
   stepsClose.addEventListener("click", closeSheet);
   backdrop.addEventListener("click", closeSheet);
 
+  // ---- PWA: install prompt + splash screen ----
+  // beforeinstallprompt is stashed; the "Install app" button in
+  // Settings appears only when the browser offers installation, and
+  // tapping it calls prompt(). The splash overlay (index.html) fades
+  // out once the app is ready; the fallback timer covers the case
+  // where the load event already fired or never fires.
+  window.addEventListener("beforeinstallprompt", function (e) {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    if (installAppBtn) installAppBtn.classList.remove("hidden");
+  });
+  if (installAppBtn) {
+    installAppBtn.addEventListener("click", function () {
+      if (!deferredInstallPrompt) return;
+      deferredInstallPrompt.prompt();
+      deferredInstallPrompt.userChoice.then(function (choice) {
+        if (choice && choice.outcome === "accepted") {
+          showToast("Linda is installing — look for it on your home screen.");
+        }
+        deferredInstallPrompt = null;
+        installAppBtn.classList.add("hidden");
+      }).catch(function () {
+        deferredInstallPrompt = null;
+      });
+    });
+  }
+
+  var splashHidden = false;
+  function hideSplash() {
+    if (splashHidden || !splash) return;
+    splashHidden = true;
+    splash.classList.add("splash-hide");
+    setTimeout(function () { if (splash.parentNode) splash.parentNode.removeChild(splash); }, 600);
+  }
+  window.addEventListener("load", function () { setTimeout(hideSplash, 250); });
+  setTimeout(hideSplash, 2500);
+
   // ---- PWA: register the service worker ----
   if ("serviceWorker" in navigator) {
     window.addEventListener("load", function () {
@@ -1695,6 +2147,7 @@
     });
   }
 
+  loadDarkMode(); // apply the saved theme before first paint settles
   refreshHealth();
   setInterval(refreshHealth, 30000);
   loadHealth(true); // Auto-show the Status panel on first run if broken.
