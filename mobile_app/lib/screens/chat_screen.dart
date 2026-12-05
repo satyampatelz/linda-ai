@@ -60,6 +60,13 @@ class _ChatScreenState extends State<ChatScreen> {
   int? _conversationId;
   List<Conversation> _conversations = [];
 
+  // Editing an earlier message: the history index being replaced
+  // (null when composing a fresh message).
+  int? _editingHistoryIndex;
+
+  // Composer draft: saved per open chat (debounced) as the user types.
+  Timer? _draftTimer;
+
   // Secure credential box (v0.7): pending token/ID requests, shown as
   // masked input cards in the chat. Dismissed ones stay hidden for
   // this session.
@@ -76,6 +83,7 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void initState() {
     super.initState();
+    _input.addListener(_onInputChanged);
     _initConversations();
     _checkMessagingPending();
   }
@@ -136,6 +144,54 @@ class _ChatScreenState extends State<ChatScreen> {
       }
     });
     _scrollToBottom();
+    // Restore this chat's unsent draft, if the composer is empty.
+    final draft = await DraftPrefs.loadDraft(resolvedId);
+    if (!mounted) return;
+    if (draft != null && _input.text.isEmpty) {
+      setState(() => _input.text = draft);
+    }
+  }
+
+  /// Composer draft auto-save: every keystroke restarts a 400ms
+  /// timer; when it fires, the draft is saved for the open chat.
+  void _onInputChanged() {
+    _draftTimer?.cancel();
+    _draftTimer = Timer(const Duration(milliseconds: 400), _saveDraftNow);
+  }
+
+  void _saveDraftNow() {
+    unawaited(DraftPrefs.saveDraft(_conversationId, _input.text));
+  }
+
+  /// Save the current composer text right now (used when leaving a
+  /// chat before the debounce timer fires).
+  void _flushDraft() {
+    _draftTimer?.cancel();
+    _draftTimer = null;
+    _saveDraftNow();
+  }
+
+  /// Edit one of my own messages: load its text into the composer.
+  /// Sending replaces it (and everything after it) via truncate.
+  /// Blocked while a task runs — the reply always lands in the chat
+  /// it was sent from.
+  void _startEdit(int listIndex) {
+    if (_taskId != null) return;
+    // _messages[0] is the welcome bubble, not history.
+    final historyIndex = listIndex - 1;
+    if (historyIndex < 0) return;
+    setState(() {
+      _editingHistoryIndex = historyIndex;
+      _input.text = _messages[listIndex].text;
+    });
+    _scrollToBottom();
+  }
+
+  void _cancelEdit() {
+    setState(() {
+      _editingHistoryIndex = null;
+      _input.clear();
+    });
   }
 
   /// Switch to another side chat. Blocked while a task runs — the
@@ -147,6 +203,11 @@ class _ChatScreenState extends State<ChatScreen> {
       }
       return;
     }
+    // Keep the old chat's unsent draft, clear the composer for the
+    // new chat (its own draft is restored by _loadChatHistory).
+    _flushDraft();
+    _input.clear();
+    if (mounted) setState(() => _editingHistoryIndex = null);
     _conversationId = id;
     _steps = [];
     _pendingApproval = null;
@@ -207,6 +268,26 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  /// Pin or unpin a side chat — pinned chats stay on top of the list.
+  /// An older server without POST /conversations/{id}/pin answers 404:
+  /// show a snackbar and leave the list as it is, never crash.
+  Future<void> _togglePin(Conversation c) async {
+    try {
+      await widget.api.pinConversation(c.id, !c.pinned);
+      await _loadConversations();
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            "Pinning needs a newer server — this server doesn't support it yet.",
+          ),
+          backgroundColor: LindaTheme.amber,
+        ),
+      );
+    }
+  }
+
   String _formatChatDate(String iso) {
     final d = DateTime.tryParse(iso)?.toLocal();
     if (d == null) return '';
@@ -248,6 +329,7 @@ class _ChatScreenState extends State<ChatScreen> {
   void dispose() {
     _pollTimer?.cancel();
     _listenWatchdog?.cancel();
+    _draftTimer?.cancel();
     unawaited(_voice.dispose());
     _input.dispose();
     _scroll.dispose();
@@ -284,9 +366,38 @@ class _ChatScreenState extends State<ChatScreen> {
   Future<void> _send() async {
     final text = _input.text.trim();
     if (text.isEmpty || _taskId != null || _sending) return;
+    setState(() => _sending = true);
+    // Editing an earlier message: first cut the transcript back to
+    // just before it, so the edited text takes its place. If the
+    // server can't truncate (older version), stop here — do not resend.
+    if (_editingHistoryIndex != null) {
+      final keep = _editingHistoryIndex!;
+      final convId = _conversationId;
+      if (convId == null) {
+        if (mounted) setState(() => _sending = false);
+        _showError("Couldn't edit — reopen the chat and try again.");
+        return;
+      }
+      try {
+        await widget.api.truncateConversation(convId, keep);
+      } catch (_) {
+        if (!mounted) return;
+        setState(() => _sending = false);
+        _showError(
+          "Couldn't edit this message — this server doesn't support editing yet.",
+        );
+        return;
+      }
+      if (!mounted) return;
+      setState(() {
+        _messages.removeRange(keep + 1, _messages.length);
+        _editingHistoryIndex = null;
+      });
+    }
     await _voice.stopSpeaking(); // a new message silences the old reply
     if (mounted) setState(() => _speakingIndex = -1);
     _input.clear();
+    unawaited(DraftPrefs.clearDraft(_conversationId));
     setState(() {
       _messages.add(_ChatMsg(role: 'user', text: text));
       _messages.add(
@@ -498,8 +609,8 @@ class _ChatScreenState extends State<ChatScreen> {
           maxChildSize: 0.9,
           builder: (context, scrollController) {
             return Container(
-              decoration: const BoxDecoration(
-                color: Color(0xF2FFFFFF),
+              decoration: BoxDecoration(
+                color: LindaTheme.sheetFor(context),
                 borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
               ),
               child: Column(
@@ -525,12 +636,12 @@ class _ChatScreenState extends State<ChatScreen> {
                   ),
                   Expanded(
                     child: _steps.isEmpty
-                        ? const Center(
+                        ? Center(
                             child: Padding(
                               padding: EdgeInsets.all(24),
                               child: Text(
                                 'Your agent\'s steps will appear here live.',
-                                style: TextStyle(color: LindaTheme.muted),
+                                style: TextStyle(color: LindaTheme.mutedFor(context)),
                                 textAlign: TextAlign.center,
                               ),
                             ),
@@ -573,8 +684,8 @@ class _ChatScreenState extends State<ChatScreen> {
               maxChildSize: 0.9,
               builder: (context, scrollController) {
                 return Container(
-                  decoration: const BoxDecoration(
-                    color: Color(0xF2FFFFFF),
+                  decoration: BoxDecoration(
+                    color: LindaTheme.sheetFor(context),
                     borderRadius: BorderRadius.vertical(
                       top: Radius.circular(18),
                     ),
@@ -620,13 +731,13 @@ class _ChatScreenState extends State<ChatScreen> {
                       ),
                       Expanded(
                         child: _conversations.isEmpty
-                            ? const Center(
+                            ? Center(
                                 child: Padding(
                                   padding: EdgeInsets.all(24),
                                   child: Text(
                                     'No chats yet — start a new one.',
                                     style: TextStyle(
-                                      color: LindaTheme.muted,
+                                      color: LindaTheme.mutedFor(context),
                                     ),
                                     textAlign: TextAlign.center,
                                   ),
@@ -645,35 +756,77 @@ class _ChatScreenState extends State<ChatScreen> {
                                   return Card(
                                     margin: const EdgeInsets.only(bottom: 8),
                                     color: active
-                                        ? const Color(0xFFEEF2FF)
+                                        ? (LindaTheme.isDark(context)
+                                            ? const Color(0xFF2A3358)
+                                            : const Color(0xFFEEF2FF))
                                         : null,
                                     child: ListTile(
-                                      title: Text(
-                                        c.title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          fontWeight: FontWeight.w600,
-                                        ),
+                                      title: Row(
+                                        children: [
+                                          if (c.pinned)
+                                            const Padding(
+                                              padding: EdgeInsets.only(
+                                                right: 6,
+                                              ),
+                                              child: LindaIcon(
+                                                'pin',
+                                                size: 14,
+                                                color: LindaTheme.accent,
+                                              ),
+                                            ),
+                                          Expanded(
+                                            child: Text(
+                                              c.title,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
                                       ),
                                       subtitle: Text(
                                         '${_formatChatDate(c.updatedAt)}'
                                         '${c.messageCount > 0 ? ' · ${c.messageCount} messages' : ''}',
-                                        style: const TextStyle(
-                                          color: LindaTheme.muted,
+                                        style: TextStyle(
+                                          color: LindaTheme.mutedFor(context),
                                           fontSize: 12,
                                         ),
                                       ),
-                                      trailing: IconButton(
-                                        icon: const LindaIcon(
-                                          'trash',
-                                          size: 18,
-                                        ),
-                                        tooltip: 'Delete chat',
-                                        onPressed: () async {
-                                          await _deleteConversation(c);
-                                          setSheetState(() {});
-                                        },
+                                      trailing: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          IconButton(
+                                            icon: LindaIcon(
+                                              'pin',
+                                              size: 18,
+                                              color: c.pinned
+                                                  ? LindaTheme.accent
+                                                  : LindaTheme.mutedFor(
+                                                      context,
+                                                    ),
+                                            ),
+                                            tooltip: c.pinned
+                                                ? 'Unpin chat'
+                                                : 'Pin chat',
+                                            onPressed: () async {
+                                              await _togglePin(c);
+                                              setSheetState(() {});
+                                            },
+                                          ),
+                                          IconButton(
+                                            icon: const LindaIcon(
+                                              'trash',
+                                              size: 18,
+                                            ),
+                                            tooltip: 'Delete chat',
+                                            onPressed: () async {
+                                              await _deleteConversation(c);
+                                              setSheetState(() {});
+                                            },
+                                          ),
+                                        ],
                                       ),
                                       onTap: () async {
                                         Navigator.pop(sheetContext);
@@ -708,14 +861,14 @@ class _ChatScreenState extends State<ChatScreen> {
                 avatar: const LindaIcon('chat', size: 18),
                 label: const Text('Chats'),
                 onPressed: _openChatsSheet,
-                backgroundColor: LindaTheme.glassStrong,
+                backgroundColor: LindaTheme.glassStrongFor(context),
               ),
               const SizedBox(width: 8),
               ActionChip(
                 avatar: const LindaIcon('plus', size: 18),
                 label: const Text('New chat'),
                 onPressed: () => unawaited(_newConversation()),
-                backgroundColor: LindaTheme.glassStrong,
+                backgroundColor: LindaTheme.glassStrongFor(context),
               ),
             ],
           ),
@@ -731,6 +884,11 @@ class _ChatScreenState extends State<ChatScreen> {
                 msg: m,
                 speaking: _speakingIndex == i,
                 onSpeak: () => _speakMessage(i),
+                // My own saved messages (not the welcome bubble) get an
+                // edit action while no task is running.
+                onEdit: m.role == 'user' && _taskId == null && i > 0
+                    ? () => _startEdit(i)
+                    : null,
               );
             },
           ),
@@ -756,7 +914,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   'Live steps (${_steps.length}) — tap to view',
                 ),
                 onPressed: _openStepsSheet,
-                backgroundColor: LindaTheme.glassStrong,
+                backgroundColor: LindaTheme.glassStrongFor(context),
               ),
             ),
           ),
@@ -766,9 +924,12 @@ class _ChatScreenState extends State<ChatScreen> {
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
               decoration: BoxDecoration(
-                color: LindaTheme.glassStrong,
+                color: LindaTheme.glassStrongFor(context),
                 borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: Colors.white, width: 0.75),
+                border: Border.all(
+                  color: LindaTheme.borderFor(context),
+                  width: 0.75,
+                ),
               ),
               child: const Row(
                 mainAxisSize: MainAxisSize.min,
@@ -782,6 +943,40 @@ class _ChatScreenState extends State<ChatScreen> {
                       style: TextStyle(fontSize: 13),
                       textAlign: TextAlign.center,
                     ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        if (_editingHistoryIndex != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+            child: Container(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 7,
+              ),
+              decoration: BoxDecoration(
+                color: LindaTheme.glassStrongFor(context),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                  color: LindaTheme.borderFor(context),
+                  width: 0.75,
+                ),
+              ),
+              child: Row(
+                children: [
+                  const LindaIcon('edit', size: 16),
+                  const SizedBox(width: 7),
+                  const Expanded(
+                    child: Text(
+                      'Editing a message — sending replaces it and everything after it',
+                      style: TextStyle(fontSize: 13),
+                    ),
+                  ),
+                  InkWell(
+                    onTap: _cancelEdit,
+                    child: const LindaIcon('close', size: 18),
                   ),
                 ],
               ),
@@ -806,11 +1001,13 @@ class _MessageBubble extends StatelessWidget {
     required this.msg,
     required this.onSpeak,
     required this.speaking,
+    this.onEdit,
   });
 
   final _ChatMsg msg;
   final VoidCallback onSpeak;
   final bool speaking;
+  final VoidCallback? onEdit;
 
   @override
   Widget build(BuildContext context) {
@@ -837,14 +1034,19 @@ class _MessageBubble extends StatelessWidget {
                     ),
                     decoration: BoxDecoration(
                       gradient: isUser ? LindaTheme.userBubbleGradient : null,
-                      color: isUser ? null : LindaTheme.agentBubble,
+                      color: isUser
+                          ? null
+                          : LindaTheme.agentBubbleFor(context),
                       borderRadius: BorderRadius.only(
                         topLeft: const Radius.circular(18),
                         topRight: const Radius.circular(18),
                         bottomLeft: Radius.circular(isUser ? 18 : 5),
                         bottomRight: Radius.circular(isUser ? 5 : 18),
                       ),
-                      border: Border.all(color: Colors.white, width: 0.75),
+                      border: Border.all(
+                        color: LindaTheme.borderFor(context),
+                        width: 0.75,
+                      ),
                       boxShadow: const [
                         BoxShadow(
                           color: Color(0x145A6EA0),
@@ -884,15 +1086,15 @@ class _MessageBubble extends StatelessWidget {
                                   ? Colors.white
                                   : (msg.isError
                                       ? LindaTheme.danger
-                                      : LindaTheme.text),
+                                      : LindaTheme.textFor(context)),
                             ),
                           ),
                         if (msg.isWorking && msg.stepLine != null) ...[
                           const SizedBox(height: 4),
                           Text(
                             msg.stepLine!,
-                            style: const TextStyle(
-                              color: LindaTheme.muted,
+                            style: TextStyle(
+                              color: LindaTheme.mutedFor(context),
                               fontSize: 13,
                             ),
                           ),
@@ -916,9 +1118,12 @@ class _MessageBubble extends StatelessWidget {
                               : null,
                           color: speaking
                               ? null
-                              : Colors.white.withValues(alpha: 0.92),
+                              : LindaTheme.glassStrongFor(context),
                           shape: BoxShape.circle,
-                          border: Border.all(color: Colors.white, width: 0.75),
+                          border: Border.all(
+                            color: LindaTheme.borderFor(context),
+                            width: 0.75,
+                          ),
                           boxShadow: const [
                             BoxShadow(
                               color: Color(0x335A6EA0),
@@ -938,6 +1143,41 @@ class _MessageBubble extends StatelessWidget {
                                     color: Colors.white,
                                   )
                                 : const LindaIcon('speaker', size: 17),
+                          ),
+                        ),
+                      ),
+                    ),
+                  // Edit badge on my own messages — loads the text into
+                  // the composer; sending replaces it (and everything
+                  // after it) via truncate. Mirrors the speaker badge
+                  // on the bubble's bottom-left corner.
+                  if (isUser && onEdit != null)
+                    Positioned(
+                      left: -8,
+                      bottom: 2,
+                      child: Container(
+                        width: 30,
+                        height: 30,
+                        decoration: BoxDecoration(
+                          color: LindaTheme.glassStrongFor(context),
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: LindaTheme.borderFor(context),
+                            width: 0.75,
+                          ),
+                          boxShadow: const [
+                            BoxShadow(
+                              color: Color(0x335A6EA0),
+                              blurRadius: 12,
+                              offset: Offset(0, 4),
+                            ),
+                          ],
+                        ),
+                        child: InkWell(
+                          onTap: onEdit,
+                          customBorder: const CircleBorder(),
+                          child: const Center(
+                            child: LindaIcon('edit', size: 16),
                           ),
                         ),
                       ),
@@ -964,7 +1204,9 @@ class _ApprovalCard extends StatelessWidget {
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: const Color(0xFFFFFBEB),
+        color: LindaTheme.isDark(context)
+            ? const Color(0xFF3A2F10)
+            : const Color(0xFFFFFBEB),
         border: Border.all(color: const Color(0xFFF59E0B)),
         borderRadius: BorderRadius.circular(18),
       ),
@@ -978,7 +1220,10 @@ class _ApprovalCard extends StatelessWidget {
           const SizedBox(height: 4),
           Text(
             '${approval.action} — ${approval.detail}',
-            style: const TextStyle(color: LindaTheme.muted, fontSize: 13),
+            style: TextStyle(
+              color: LindaTheme.mutedFor(context),
+              fontSize: 13,
+            ),
           ),
           const SizedBox(height: 10),
           Row(
@@ -1146,10 +1391,12 @@ class _SecureCredentialCardState extends State<_SecureCredentialCard> {
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        gradient: const LinearGradient(
+        gradient: LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
-          colors: [Color(0xFFEEF2FF), Color(0xFFFDF4FF), Color(0xFFFFF7ED)],
+          colors: LindaTheme.isDark(context)
+              ? [Color(0xFF1B2340), Color(0xFF2A2140), Color(0xFF3A2F10)]
+              : [Color(0xFFEEF2FF), Color(0xFFFDF4FF), Color(0xFFFFF7ED)],
         ),
         border: Border.all(color: const Color(0xFFC7D2FE)),
         borderRadius: BorderRadius.circular(18),
@@ -1177,11 +1424,14 @@ class _SecureCredentialCardState extends State<_SecureCredentialCard> {
           if (_doneMessage != null)
             Text(_doneMessage!)
           else ...[
-            const Text(
+            Text(
               'Paste the token here — this is not a chat message, and the '
               'token will never be shown (it stays masked). Auto-reply '
               'starts as soon as you save.',
-              style: TextStyle(color: LindaTheme.muted, fontSize: 13),
+              style: TextStyle(
+                color: LindaTheme.mutedFor(context),
+                fontSize: 13,
+              ),
             ),
             const SizedBox(height: 8),
             for (final field in _orderedFields) ...[
@@ -1208,8 +1458,8 @@ class _SecureCredentialCardState extends State<_SecureCredentialCard> {
                   padding: const EdgeInsets.only(top: 2, bottom: 8),
                   child: Text(
                     meta[field]![1],
-                    style: const TextStyle(
-                      color: LindaTheme.muted,
+                    style: TextStyle(
+                      color: LindaTheme.mutedFor(context),
                       fontSize: 12,
                     ),
                   ),
@@ -1271,8 +1521,13 @@ class _Composer extends StatelessWidget {
         10 + MediaQuery.of(context).padding.bottom,
       ),
       decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.45),
-        border: const Border(top: BorderSide(color: Colors.white, width: 0.75)),
+        color: LindaTheme.glassFor(context),
+        border: Border(
+          top: BorderSide(
+            color: LindaTheme.borderFor(context),
+            width: 0.75,
+          ),
+        ),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.end,
@@ -1309,13 +1564,18 @@ class _Composer extends StatelessWidget {
                       end: Alignment.bottomRight,
                       colors: [Color(0xFFFCA5A5), Color(0xFFF87171)],
                     )
-                  : const LinearGradient(
+                  : LinearGradient(
                       begin: Alignment.topLeft,
                       end: Alignment.bottomRight,
-                      colors: [Color(0xF5FFFFFF), Color(0xEBE9E2FD)],
+                      colors: LindaTheme.isDark(context)
+                          ? [Color(0xF51E2748), Color(0xEB2A3358)]
+                          : [Color(0xF5FFFFFF), Color(0xEBE9E2FD)],
                     ),
               shape: BoxShape.circle,
-              border: Border.all(color: Colors.white, width: 0.75),
+              border: Border.all(
+                color: LindaTheme.borderFor(context),
+                width: 0.75,
+              ),
               boxShadow: [
                 BoxShadow(
                   color: LindaTheme.accent.withValues(alpha: 0.28),
@@ -1534,10 +1794,12 @@ class _BrowserPanelState extends State<_BrowserPanel> {
     return Container(
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
       decoration: BoxDecoration(
-        color: LindaTheme.glassStrong,
+        color: LindaTheme.glassStrongFor(context),
         borderRadius: BorderRadius.circular(14),
         border: Border.all(
-          color: controlled ? LindaTheme.accent : Colors.white,
+          color: controlled
+              ? LindaTheme.accent
+              : LindaTheme.borderFor(context),
           width: controlled ? 1.5 : 0.75,
         ),
         boxShadow: [
@@ -1582,7 +1844,9 @@ class _BrowserPanelState extends State<_BrowserPanel> {
                   style: TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.w600,
-                    color: controlled ? LindaTheme.accent : LindaTheme.muted,
+                    color: controlled
+                        ? LindaTheme.accent
+                        : LindaTheme.mutedFor(context),
                   ),
                 ),
               ],
@@ -1590,15 +1854,25 @@ class _BrowserPanelState extends State<_BrowserPanel> {
           ),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
-            decoration: const BoxDecoration(
-              color: Color(0x8CFFFFFF),
-              border: Border(top: BorderSide(color: Colors.white, width: 0.75)),
+            decoration: BoxDecoration(
+              color: LindaTheme.isDark(context)
+                  ? const Color(0x8C1B2340)
+                  : const Color(0x8CFFFFFF),
+              border: Border(
+                top: BorderSide(
+                  color: LindaTheme.borderFor(context),
+                  width: 0.75,
+                ),
+              ),
             ),
             child: Text(
               state.url,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 11, color: LindaTheme.muted),
+              style: TextStyle(
+                fontSize: 11,
+                color: LindaTheme.mutedFor(context),
+              ),
             ),
           ),
           LayoutBuilder(
@@ -1737,7 +2011,10 @@ class _StepCard extends StatelessWidget {
               const SizedBox(height: 2),
               Text(
                 step.thought,
-                style: const TextStyle(color: LindaTheme.muted, fontSize: 12),
+                style: TextStyle(
+                  color: LindaTheme.mutedFor(context),
+                  fontSize: 12,
+                ),
               ),
             ],
             if (step.result.isNotEmpty) ...[
@@ -1746,9 +2023,15 @@ class _StepCard extends StatelessWidget {
                 width: double.infinity,
                 padding: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
-                  color: const Color(0xFFF1F5FF),
+                  color: LindaTheme.isDark(context)
+                      ? const Color(0xFF1B2340)
+                      : const Color(0xFFF1F5FF),
                   borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: const Color(0xFFE0E7FF)),
+                  border: Border.all(
+                    color: LindaTheme.isDark(context)
+                        ? LindaTheme.darkBorder
+                        : const Color(0xFFE0E7FF),
+                  ),
                 ),
                 child: Text(step.result, style: const TextStyle(fontSize: 12)),
               ),
