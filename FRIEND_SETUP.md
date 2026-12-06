@@ -6,12 +6,14 @@ and it does the work — writes code, pushes to GitHub, researches the
 web, makes Excel reports, manages files, works in a browser inside
 the chat, and more.
 
-It runs at **₹0**: the brain is Google Gemini's free tier, and
-everything else is free too. Your chat history and files stay on
-**your** laptop.
+It runs at **₹0**: the brain can be a free-tier API key (Gemini,
+Groq or OpenRouter), and everything else is free too. If you already
+pay for Claude or ChatGPT, you can use those instead — your key,
+your choice. Your chat history and files stay on **your** laptop.
 
-**You need:** a Windows 10/11 laptop, an internet connection, and a
-Google account (for the free Gemini key). About 15 minutes.
+**You need:** a Windows 10/11 laptop, an internet connection, and an
+account with one AI provider (a Google account is enough for the
+free Gemini key). About 15 minutes.
 
 ---
 
@@ -48,21 +50,37 @@ Double-click **`run.bat`**. Your browser opens to
 (If the browser doesn't open by itself, just type that address in
 Chrome/Edge.)
 
-## Step 5 — Add your free Gemini key
+## Step 5 — Add your API key (your choice of brain)
 
-Linda's brain is Google Gemini (free tier — needs internet).
+Linda's brain is an online AI API (needs internet). You bring your
+own key — it stays on your laptop and is never shared.
+
+**Easiest — Gemini (free, no card):**
 
 1. Go to [aistudio.google.com](https://aistudio.google.com) → sign in
    with your Google account → **Get API key** → create a key.
-   No card needed.
 2. In Linda, tap the **⚙️ Settings** button (top right).
-3. Paste the key in **Gemini API key**, then **Save settings**.
+3. **Brain provider** = *Google Gemini (free)* (already the default),
+   paste the key in **Gemini API key**, then **Save settings**.
+4. Tap **Test key** — it should say the key works.
+
+**Other options (same Settings screen):** *Groq* and *OpenRouter*
+also have free tiers; *Anthropic Claude* and *OpenAI ChatGPT* are
+paid and use your own credits. Pick the provider, paste that
+provider's key, save, test. You can switch anytime.
 
 ## Step 6 — Check everything is green
 
 Tap **Status** (top right). Everything should show green checks —
-server online, Gemini key valid, browser ready. If something is red,
+server online, API key valid, browser ready. If something is red,
 the panel tells you the fix right under it.
+
+On first run a short **welcome tour** points out the main buttons.
+And try this: tell Linda *"mera naam <your name> hai, yaad rakh lo"*,
+open a **new chat**, and ask *"mera naam kya hai?"* — she remembers
+across chats. Everything she remembers is listed in Settings →
+**"What Linda remembers about you"**, where you can add or delete
+facts anytime.
 
 Then just chat. Try one of these:
 
@@ -91,7 +109,7 @@ Linda replies in whatever language you use — English, Hindi, Hinglish.
 |---|---|
 | `python is not recognized` | Python was installed without the PATH tick. Reinstall Python and tick **"Add Python to PATH"**, then run `setup.bat` again. |
 | Browser didn't open after `run.bat` | Open http://127.0.0.1:8000 yourself. If it says the site can't be reached, wait a few seconds and refresh — the server takes a moment to start. |
-| "Gemini API key not set" / key rejected | Open Settings and paste the full key again (no spaces). Make a fresh key at aistudio.google.com if needed. |
+| "API key not set" / key rejected | Open Settings, check the **Brain provider** matches the key you pasted, paste the full key again (no spaces), save, and tap **Test key**. Make a fresh key at your provider's site if needed (Gemini: aistudio.google.com). |
 | Status shows a red check | Read the fix written under it in the Status panel — it names the exact thing to do. |
 | Chat works but tasks fail mid-way | Check your internet — the brain needs it. Then try the task again; free-tier quota resets on its own. |
 

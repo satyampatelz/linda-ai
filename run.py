@@ -9,10 +9,11 @@ Default: http://127.0.0.1:8000 (laptop only).
 For phone access on the same Wi-Fi, set HOST=0.0.0.0 in .env and restart —
 then open http://<laptop-LAN-IP>:8000 on the phone. See README.md.
 
-The brain is Google Gemini's free-tier API — add a free key in
-Settings (aistudio.google.com, no card). If no key is set, the server
-still starts (with a warning) — the Status panel in the app will show
-exactly what to fix.
+The brain is an online API with your own key (BYOK) — pick a provider
+in Settings: Gemini (default), Groq or OpenRouter free tiers, or
+Claude/ChatGPT paid. Easiest free key: aistudio.google.com (no card).
+If no key is set, the server still starts (with a warning) — the
+Status panel in the app will show exactly what to fix.
 """
 import uvicorn
 
