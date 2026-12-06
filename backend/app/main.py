@@ -41,7 +41,9 @@ API:
   POST /browser/control         {"action": "take"|"release"} panel Take control
   POST /browser/input           forward a panel click/type/key/scroll (control mode only)
   POST /browser/stop            panel "Stop task" — stop the running task
-  GET  /memory                  saved facts
+  GET  /memory                  saved facts ("What Linda remembers about you")
+  POST /memory                  save/update one fact {"key", "value"}
+  DELETE /memory/{key}          forget one fact
   GET  /messaging/pending       outstanding secure-box credential requests
   POST /messaging/credentials   save a messaging token/ID from the secure box
   GET  /webhook/whatsapp        Meta's WhatsApp webhook verification
@@ -880,7 +882,55 @@ def stop_task(task_id: str):
 
 @app.get("/memory")
 def list_memory():
-    return {"memories": [{"key": k, "value": v} for k, v in memory.list_memories()]}
+    """Everything Linda remembers about the user — the Settings
+    "What Linda remembers about you" list. Plain key/value facts,
+    newest first; the user can add and delete them right there."""
+    return {"memories": memory.list_memories_detailed()}
+
+
+class MemoryFactRequest(BaseModel):
+    """One fact to remember (from Settings). The key is a short name
+    ("name", "github_username"); the value is the fact itself."""
+
+    key: str
+    value: str
+
+    @field_validator("key")
+    @classmethod
+    def _check_key(cls, v):
+        v = (v or "").strip()
+        if not v:
+            raise ValueError("Give the fact a short name (like 'name').")
+        if len(v) > 64:
+            raise ValueError("That name is too long — 64 characters max.")
+        return v
+
+    @field_validator("value")
+    @classmethod
+    def _check_value(cls, v):
+        v = (v or "").strip()
+        if not v:
+            raise ValueError("The fact itself is empty — type what to remember.")
+        if len(v) > 500:
+            raise ValueError("That fact is too long — 500 characters max.")
+        return v
+
+
+@app.post("/memory")
+def add_memory(req: MemoryFactRequest):
+    """Save (or update) one remembered fact from Settings. The agent
+    sees it from the next task on."""
+    memory.remember(req.key, req.value)
+    return {"ok": True, "memories": memory.list_memories_detailed()}
+
+
+@app.delete("/memory/{key}")
+def remove_memory(key: str):
+    """Forget one fact. The agent stops knowing it from the next
+    task on."""
+    if not memory.delete_memory(key):
+        raise HTTPException(status_code=404, detail="That fact isn't saved.")
+    return {"ok": True, "memories": memory.list_memories_detailed()}
 
 
 @app.get("/messaging/pending")

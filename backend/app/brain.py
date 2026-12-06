@@ -17,6 +17,7 @@ model answers.
 API shapes verified against the providers' docs, Dec 2026. Keys live
 in .env (see config.py) and are never logged or printed.
 """
+import json
 import logging
 import time
 
@@ -94,6 +95,300 @@ def _chat_once(messages: list, temperature: float, timeout: int) -> str:
     }[provider]
     return _chat_openai_compatible(
         messages, temperature, timeout, base_url=base, provider=provider)
+
+
+# ---------------------------------------------------------------------------
+# Streaming — the same providers, reply text as it arrives.
+#
+# chat_stream() is the streaming twin of chat(): it calls on_text with
+# the accumulated reply after every chunk (the agent shows the
+# user-visible slice live in the chat bubble) and returns the full
+# text, so the JSON tool-call flow works exactly as before. Streaming
+# is an enhancement, never a requirement: if a stream fails before
+# any text arrives, chat_stream falls back to the plain chat() call
+# (which has all the fallbacks and produces the user-facing error).
+# If a stream dies after some text arrived, the text so far is
+# returned and the agent's JSON parser decides what to do with it.
+# ---------------------------------------------------------------------------
+def chat_stream(messages: list, on_text=None, temperature: float = 0.2,
+                timeout: int = 180) -> str:
+    """Like chat(), but reports the reply as it streams in.
+
+    on_text(accumulated) is called after every chunk that adds text
+    (None = no live updates). Returns the full reply text."""
+    try:
+        return _chat_stream_once(messages, temperature, timeout, on_text)
+    except BrainError as e:
+        # No text arrived — streaming is unavailable for this call
+        # (provider hiccup, a model without streaming, ...). The
+        # plain call has all the fallbacks, so use it; its error (if
+        # any) is the one the user sees.
+        logger.warning("Streaming failed before any text (%s); "
+                       "falling back to a normal call", e)
+        return chat(messages, temperature, timeout)
+
+
+def _chat_stream_once(messages: list, temperature: float, timeout: int,
+                      on_text) -> str:
+    provider = settings.provider
+    if provider == "gemini":
+        # The Gemini path keeps its own 90s timeout + fallbacks.
+        return _stream_gemini(messages, temperature, timeout=90,
+                              on_text=on_text)
+    if provider == "anthropic":
+        return _stream_anthropic(messages, temperature, timeout, on_text)
+    base = {
+        "groq": GROQ_API_BASE_URL,
+        "openrouter": OPENROUTER_API_BASE_URL,
+        "openai": OPENAI_API_BASE_URL,
+    }[provider]
+    return _stream_openai_compatible(
+        messages, temperature, timeout, base_url=base, provider=provider,
+        on_text=on_text)
+
+
+def _emit(on_text, accumulated: str):
+    """Report streamed text so far. A broken UI callback must never
+    break the brain call."""
+    if on_text is not None:
+        try:
+            on_text(accumulated)
+        except Exception:  # noqa: BLE001 — UI updates are best-effort
+            logger.warning("on_text callback failed", exc_info=True)
+
+
+def _stream_transport_error(provider: str, exc: Exception,
+                            accumulated: str) -> str:
+    """Mid-stream transport failure: keep the text already received,
+    or raise a transient BrainError when nothing arrived yet (the
+    caller then falls back to the plain call)."""
+    if accumulated:
+        logger.warning("%s stream cut off mid-reply; keeping %d chars",
+                       provider, len(accumulated))
+        return accumulated
+    label = settings.provider_label(provider)
+    if isinstance(exc, httpx.ConnectError):
+        raise BrainError(
+            f"Couldn't connect to the {label} API. Check your internet.",
+            transient=True,
+        )
+    if isinstance(exc, httpx.TimeoutException):
+        raise BrainError(
+            f"The {label} API took too long to reply (timeout).",
+            transient=True,
+        )
+    logger.exception("%s stream transport error", provider)
+    raise BrainError(
+        f"An error occurred while talking to the {label} API. Check "
+        "your internet and try again.",
+        transient=True,
+    )
+
+
+def _stream_openai_compatible(messages: list, temperature: float,
+                              timeout: int, base_url: str, provider: str,
+                              on_text) -> str:
+    """OpenAI-compatible streaming (Groq / OpenRouter / OpenAI): SSE
+    `data:` lines, text in choices[0].delta.content."""
+    key = _provider_key_or_raise(provider)
+    payload = {
+        "model": settings.model_for(provider),
+        "messages": [{"role": m.get("role"), "content": m.get("content", "")}
+                     for m in messages],
+        "temperature": temperature,
+        "stream": True,
+    }
+    headers = {"Authorization": f"Bearer {key}"}
+    if provider == "openrouter":
+        headers["HTTP-Referer"] = "https://localhost"
+        headers["X-Title"] = "Linda"
+    accumulated = ""
+    try:
+        # trust_env=False for the same reason as _post_json.
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
+            with client.stream("POST", f"{base_url}/chat/completions",
+                               headers=headers, json=payload) as resp:
+                if resp.status_code != 200:
+                    resp.read()
+                    raise _http_error(provider, resp.status_code, resp.text)
+                for line in resp.iter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[len("data:"):].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data)
+                    except ValueError:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = ((choices[0] or {}).get("delta") or {}).get(
+                        "content")
+                    if delta:
+                        accumulated += delta
+                        _emit(on_text, accumulated)
+    except BrainError:
+        raise
+    except Exception as e:  # noqa: BLE001 — transport errors, cleanly
+        return _stream_transport_error(provider, e, accumulated)
+    if accumulated.strip():
+        return accumulated
+    raise BrainError(
+        f"{settings.provider_label(provider)}'s reply was empty. "
+        "Try the task again in a little while.",
+        transient=True,
+    )
+
+
+def _stream_anthropic(messages: list, temperature: float, timeout: int,
+                      on_text) -> str:
+    """Claude streaming: SSE events; text arrives as content_block_delta
+    events with delta.type == "text_delta"."""
+    key = _provider_key_or_raise("anthropic")
+    system_text, turns = _to_anthropic_messages(messages)
+    payload = {
+        "model": settings.anthropic_model,
+        "max_tokens": ANTHROPIC_MAX_TOKENS,
+        "messages": turns,
+        "temperature": temperature,
+        "stream": True,
+    }
+    if system_text:
+        payload["system"] = system_text
+    accumulated = ""
+    try:
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
+            with client.stream(
+                "POST", ANTHROPIC_API_URL,
+                headers={
+                    "x-api-key": key,
+                    "anthropic-version": ANTHROPIC_VERSION,
+                },
+                json=payload,
+            ) as resp:
+                if resp.status_code != 200:
+                    resp.read()
+                    raise _http_error("anthropic", resp.status_code,
+                                      resp.text)
+                for line in resp.iter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    try:
+                        event = json.loads(line[len("data:"):].strip())
+                    except ValueError:
+                        continue
+                    etype = event.get("type")
+                    if etype == "content_block_delta":
+                        delta = event.get("delta") or {}
+                        if delta.get("type") == "text_delta" \
+                                and delta.get("text"):
+                            accumulated += delta["text"]
+                            _emit(on_text, accumulated)
+                    elif etype == "error":
+                        if accumulated:
+                            return accumulated
+                        err = (event.get("error") or {}).get("message", "")
+                        raise BrainError(
+                            f"Claude stream error: {err}".strip(),
+                            transient=True)
+    except BrainError:
+        raise
+    except Exception as e:  # noqa: BLE001 — transport errors, cleanly
+        return _stream_transport_error("anthropic", e, accumulated)
+    if accumulated.strip():
+        return accumulated
+    raise BrainError(
+        "Claude's reply was empty. Try the task again in a little while.",
+        transient=True,
+    )
+
+
+def _stream_gemini(messages: list, temperature: float, timeout: int,
+                   on_text) -> str:
+    """Gemini streaming (:streamGenerateContent with alt=sse): each SSE
+    chunk is a generateContent-shaped object whose parts carry the
+    next slice of text. Same model-fallback list as _chat_gemini; the
+    empty-reply nudge dance stays in the plain path (chat_stream falls
+    back to it when a stream yields nothing)."""
+    if not settings.gemini_api_key:
+        raise BrainError(
+            "Gemini API key not set. Open Settings (⚙️) in the app and add a "
+            "Gemini key — a free key is available at aistudio.google.com "
+            "(needs a Google account, no card)."
+        )
+    system_text, contents = _to_gemini_contents(messages)
+    payload = {
+        "contents": contents,
+        "generationConfig": {"temperature": temperature},
+    }
+    if system_text:
+        payload["system_instruction"] = {"parts": [{"text": system_text}]}
+
+    candidates = [settings.gemini_model] + [
+        m for m in GEMINI_FALLBACK_MODELS if m != settings.gemini_model
+    ]
+    for model in candidates:
+        url = f"{GEMINI_API_URL}/{model}:streamGenerateContent"
+        accumulated = ""
+        try:
+            with httpx.Client(timeout=timeout, trust_env=False) as client:
+                with client.stream(
+                    "POST", url,
+                    params={"key": settings.gemini_api_key, "alt": "sse"},
+                    json=payload,
+                ) as resp:
+                    if resp.status_code == 404:
+                        logger.warning(
+                            "Gemini model %s returned 404 (stream); "
+                            "trying next candidate", model)
+                        continue
+                    if resp.status_code != 200:
+                        resp.read()
+                        raise _http_error("gemini", resp.status_code,
+                                          resp.text)
+                    for line in resp.iter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        try:
+                            data = json.loads(line[len("data:"):].strip())
+                        except ValueError:
+                            continue
+                        text, problem = _gemini_reply_text(data)
+                        if problem and problem.startswith("blocked"):
+                            raise BrainError(
+                                "Gemini's safety filter blocked this "
+                                "step. Try the task again with slightly "
+                                "different wording."
+                            )
+                        if text:
+                            accumulated += text
+                            _emit(on_text, accumulated)
+        except BrainError:
+            raise
+        except Exception as e:  # noqa: BLE001 — transport errors, cleanly
+            return _stream_transport_error("gemini", e, accumulated)
+        if accumulated.strip():
+            if model != settings.gemini_model:
+                logger.info(
+                    "Gemini model %s works (stream); saving it as the "
+                    "configured model", model)
+                try:
+                    from .config import save_settings
+
+                    save_settings({"gemini_model": model})
+                except Exception:  # noqa: BLE001 — reply matters more
+                    logger.exception(
+                        "Couldn't persist the working Gemini model")
+            return accumulated
+        logger.warning("Gemini stream empty (model %s); trying next "
+                       "candidate", model)
+    raise BrainError(
+        "Gemini's streamed reply was empty on every model. "
+        "Try the task again in a little while.",
+        transient=True,
+    )
 
 
 def describe() -> str:

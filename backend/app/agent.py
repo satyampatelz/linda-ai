@@ -33,6 +33,26 @@ MAX_OBSERVATION_CHARS = 3000
 MAX_PARSE_FAILURES = 3
 
 # ---------------------------------------------------------------------------
+# Memory tools — durable facts about the user, kept across chats.
+# The user sees and edits the same store in Settings ("What Linda
+# remembers about you") — nothing hidden, no profiling.
+# ---------------------------------------------------------------------------
+def _memory_remember(key: str, value: str) -> str:
+    """Save a durable fact. One-time codes are masked before saving —
+    a code must never land in long-term memory (the model is told not
+    to save one; this is the safety net)."""
+    memory.remember(key, redact_otp_text(str(value)))
+    return f"Saved: {key}."
+
+
+def _memory_forget(key: str) -> str:
+    """Forget a saved fact."""
+    if memory.delete_memory(key):
+        return f"Forgotten: {key}."
+    return f"Nothing saved under '{key}'."
+
+
+# ---------------------------------------------------------------------------
 # Tool registry — the agent only knows the tools listed here.
 # ---------------------------------------------------------------------------
 TOOL_SPECS = [
@@ -101,10 +121,12 @@ TOOL_SPECS = [
     {"name": "kaggle_submit", "fn": kaggle_tool.kaggle_submit,
      "desc": 'Submit a CSV to a competition. args: {"competition": "titanic", "file": "rel/submission.csv", "message": "note"}'},
     # Memory
-    {"name": "memory_remember", "fn": memory.remember,
-     "desc": 'Save a fact for later. args: {"key": "github_username", "value": "..."}'},
+    {"name": "memory_remember", "fn": _memory_remember,
+     "desc": 'Save a durable fact about the user for future chats (name, preferences, recurring instructions). args: {"key": "name", "value": "..."}'},
     {"name": "memory_recall", "fn": lambda key: memory.recall(key) or "(not remembered)",
-     "desc": 'Recall a saved fact. args: {"key": "github_username"}'},
+     "desc": 'Recall a saved fact. args: {"key": "name"}'},
+    {"name": "memory_forget", "fn": _memory_forget,
+     "desc": 'Forget a saved fact. args: {"key": "name"}'},
     # Messaging — WhatsApp / Instagram auto-reply, controlled from chat
     {"name": "set_messaging", "fn": messaging_tool.set_messaging,
      "desc": 'Turn WhatsApp/Instagram auto-reply ON or OFF. args: {"platform": "whatsapp" or "instagram", "enabled": true or false}'},
@@ -143,6 +165,12 @@ RULES
 - If the user only asked a question (no task), answer directly with a finish action — no tools needed.
 - Keep answers short.
 - Reply in the same language and script the user used in their message — from their very first message, no matter what language they start in; default to English when unclear. Mirror it exactly: Hinglish in, Hinglish out; Hindi in, Hindi out. Never answer in English when the user wrote in Hinglish.
+
+MEMORY (what you remember about the user across chats)
+- When the user tells you a durable fact about themselves — their name, a preference, a recurring instruction like "always reply in Hinglish" — save it with memory_remember so you remember it in future chats. Confirm in one short line that you saved it.
+- When the user says to forget something ("mera naam bhool jao", "forget my GitHub username"), use memory_forget with that key.
+- Saved facts are shown to you at the top of every task under "THINGS THE USER TOLD YOU TO REMEMBER" — use them without asking again.
+- Never save one-time codes, passwords, or secrets with memory_remember.
 
 MESSAGING (WhatsApp / Instagram auto-reply)
 - The user controls WhatsApp/Instagram auto-reply by TALKING to you in chat — there is no Settings UI for it, and tokens/IDs live in .env only (never ask the user to paste a token or secret in chat).
@@ -238,6 +266,11 @@ class TaskStore:
                 "steps": [],
                 "result": None,
                 "error": None,
+                # The user-visible slice of the reply that is still
+                # streaming in ({"kind": "answer"|"thought", "text"}),
+                # or None. Display only — never persisted; the final
+                # reply replaces it when the task finishes.
+                "partial": None,
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
         return task_id
@@ -278,6 +311,7 @@ class TaskStore:
                 conversation_id = self._tasks[task_id].get("conversation_id")
                 self._tasks[task_id]["status"] = "stopped"
                 self._tasks[task_id]["result"] = message
+                self._tasks[task_id]["partial"] = None
         # The stop message is what the user sees in the chat bubble —
         # save it to the transcript (v0.9: the chat survives reopening).
         if existed:
@@ -307,6 +341,15 @@ class TaskStore:
             if task_id in self._tasks:
                 self._tasks[task_id]["status"] = status
 
+    def set_partial(self, task_id: str, partial):
+        """Store the user-visible slice of the reply still streaming in
+        ({"kind": "answer"|"thought", "text": ...} or None). The UI
+        polls it and renders the reply as it is generated. Display
+        only — the final reply replaces it on finish."""
+        with self._lock:
+            if task_id in self._tasks:
+                self._tasks[task_id]["partial"] = partial
+
     def finish(self, task_id: str, result=None, error=None):
         existed = False
         conversation_id = None
@@ -318,6 +361,7 @@ class TaskStore:
                 self._tasks[task_id]["status"] = "error" if error else "done"
                 self._tasks[task_id]["result"] = result
                 self._tasks[task_id]["error"] = error
+                self._tasks[task_id]["partial"] = None
         # The final reply is what the user sees in the chat bubble —
         # save exactly that text to the transcript (v0.9: the chat
         # survives reopening the app). Errors show as "Error: ..." in
@@ -375,6 +419,75 @@ def extract_json(text: str):
                     return parsed if isinstance(parsed, dict) else None
                 except json.JSONDecodeError:
                     return None
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Streaming display — the user-visible slice of a still-arriving reply.
+#
+# The model speaks JSON; the user must never see raw JSON. While a
+# reply streams in, only two fields are user-visible: the "answer" of
+# a finish reply (what they will read) and the "thought" of a tool
+# call (the plan line). These helpers pull whichever has started
+# arriving out of the partial JSON text — tolerantly, because the
+# string is usually still incomplete.
+# ---------------------------------------------------------------------------
+_JSON_ESCAPES = {'n': '\n', 't': '\t', 'r': '\r', 'b': '\b', 'f': '\f',
+                 '"': '"', '\\': '\\', '/': '/'}
+
+
+def _partial_json_string(raw: str, key: str):
+    """The (possibly incomplete) string value of "key" in partial JSON
+    text, unescaped. Returns None when the key/value hasn't started
+    yet; "" when it has started but no characters arrived."""
+    match = re.search(r'"' + re.escape(key) + r'"\s*:\s*"', raw)
+    if not match:
+        return None
+    i = match.end()
+    out = []
+    while i < len(raw):
+        ch = raw[i]
+        if ch == '"':
+            break
+        if ch == "\\":
+            if i + 1 >= len(raw):
+                break  # escape split across chunks — wait for more
+            esc = raw[i + 1]
+            if esc in _JSON_ESCAPES:
+                out.append(_JSON_ESCAPES[esc])
+                i += 2
+                continue
+            if esc == "u":
+                hexpart = raw[i + 2:i + 6]
+                if len(hexpart) < 4 or not all(
+                        c in "0123456789abcdefABCDEF" for c in hexpart):
+                    break  # incomplete \u escape — wait for more
+                out.append(chr(int(hexpart, 16)))
+                i += 6
+                continue
+            out.append(esc)  # unknown escape — keep the character
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _visible_partial(raw: str):
+    """The user-visible slice of a reply that is still streaming in:
+    {"kind": "answer", "text": ...} for a finish reply,
+    {"kind": "thought", "text": ...} for a tool call, or None when
+    nothing user-visible has arrived yet. The text is redacted like
+    everything else the UI can show — a one-time code the model
+    echoes mid-stream is masked here too."""
+    if not raw:
+        return None
+    answer = _partial_json_string(raw, "answer")
+    if answer is not None:
+        return {"kind": "answer", "text": redact_otp_text(answer)}
+    thought = _partial_json_string(raw, "thought")
+    if thought is not None:
+        return {"kind": "thought", "text": redact_otp_text(thought)}
     return None
 
 
@@ -483,12 +596,45 @@ def _wait_for_browser_control(task_id: str, user_message: str,
     return False
 
 
+# Caps for the saved-facts block in the system prompt — memory must
+# never crowd out the actual task, however much the user saves.
+_MAX_MEMORY_FACTS = 50
+_MAX_MEMORY_VALUE_CHARS = 200
+_MAX_MEMORY_BLOCK_CHARS = 4000
+
+
+def _memory_context() -> str:
+    """The saved-facts block appended to the system prompt for every
+    task, so Linda knows the user's durable facts in every chat.
+    Empty string when nothing is saved (or the store can't be read —
+    memory must never break a task)."""
+    try:
+        facts = memory.list_memories()
+    except Exception:  # noqa: BLE001 — memory is a bonus, not the task
+        logger.warning("Could not load saved facts", exc_info=True)
+        return ""
+    if not facts:
+        return ""
+    lines = []
+    total = 0
+    for key, value in facts[:_MAX_MEMORY_FACTS]:
+        line = f"- {key}: {str(value)[:_MAX_MEMORY_VALUE_CHARS]}"
+        if total + len(line) > _MAX_MEMORY_BLOCK_CHARS:
+            break
+        lines.append(line)
+        total += len(line) + 1
+    if not lines:
+        return ""
+    return ("\n\nTHINGS THE USER TOLD YOU TO REMEMBER (saved facts — "
+            "use them, they are true for this user):\n" + "\n".join(lines))
+
+
 def _run_task_inner(task_id: str, user_message: str):
     # What gets logged to the DB: the user's message with any OTP code
     # masked (the LLM still gets the original — it needs the digits).
     log_message = redact_otp_text(user_message)
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": SYSTEM_PROMPT + _memory_context()},
         {"role": "user", "content": user_message},
     ]
     parse_failures = 0
@@ -496,8 +642,22 @@ def _run_task_inner(task_id: str, user_message: str):
     for step_no in range(1, settings.max_steps + 1):
         if _stop_now(task_id, user_message):
             return
+        # Stream the reply: as chunks arrive, publish the user-visible
+        # slice (the finish "answer" or the tool-call "thought") so
+        # the chat bubble fills in live. The full text still goes
+        # through the same JSON parsing below — tool calls are
+        # unaffected by streaming.
+        task_store.set_partial(task_id, None)
+        last_partial = [None]
+
+        def _on_stream_text(accumulated, _last=last_partial):
+            visible = _visible_partial(accumulated)
+            if visible is not None and visible != _last[0]:
+                _last[0] = visible
+                task_store.set_partial(task_id, visible)
+
         try:
-            raw = brain.chat(messages)
+            raw = brain.chat_stream(messages, on_text=_on_stream_text)
         except brain.BrainError as e:
             task_store.finish(task_id, error=str(e))
             memory.log_task(task_id, log_message, "", "error")
@@ -512,6 +672,9 @@ def _run_task_inner(task_id: str, user_message: str):
             )
             memory.log_task(task_id, log_message, "", "error")
             return
+        # The reply is complete — the step/final render takes over
+        # from the streamed partial.
+        task_store.set_partial(task_id, None)
         if _stop_now(task_id, user_message):
             return
 

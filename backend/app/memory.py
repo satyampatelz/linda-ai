@@ -145,6 +145,29 @@ def list_memories():
         ]
 
 
+def list_memories_detailed():
+    """All saved facts with their last-updated time, newest first —
+    what the Settings "What Linda remembers about you" list shows.
+    Returns [{"key", "value", "updated_at"}]."""
+    init_db()
+    with _conn() as conn:
+        return [
+            dict(r)
+            for r in conn.execute(
+                "SELECT key, value, updated_at FROM memories "
+                "ORDER BY updated_at DESC"
+            )
+        ]
+
+
+def delete_memory(key: str) -> bool:
+    """Forget one saved fact. False when the key doesn't exist."""
+    init_db()
+    with _conn() as conn:
+        cur = conn.execute("DELETE FROM memories WHERE key = ?", (key,))
+        return cur.rowcount > 0
+
+
 def log_task(task_id: str, task: str, result: str, status: str):
     """Record a finished task (status: done / error / stopped)."""
     init_db()
