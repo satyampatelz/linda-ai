@@ -5,8 +5,8 @@ import '../storage.dart';
 import '../theme.dart';
 
 /// Settings tab — server connection (URL + API token, kept in secure
-/// storage) and the same server settings the PWA offers: Gemini key
-/// and model, approval mode, browser mode, max steps.
+/// storage) and the same server settings the PWA offers: brain
+/// provider + key + model, approval mode, browser mode, max steps.
 ///
 /// There is deliberately NO language option: the agent auto-adapts its
 /// reply language to whatever the user chats in (English default).
@@ -45,18 +45,60 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   final _urlCtrl = TextEditingController();
   final _tokenCtrl = TextEditingController();
-  final _geminiKeyCtrl = TextEditingController();
-  final _geminiModelCtrl = TextEditingController();
+  final _keyCtrl = TextEditingController();
+  final _modelCtrl = TextEditingController();
   final _maxStepsCtrl = TextEditingController();
   // No messaging fields (v0.7): WhatsApp/Instagram auto-reply is
   // controlled by talking to Linda in chat; tokens live in .env only.
 
+  /// One entry per brain provider: label, key hint, default model.
+  /// "Free" / "Paid" is honest, not a price promise: Gemini, Groq
+  /// and OpenRouter have free tiers / free models; Claude and
+  /// ChatGPT need paid credits.
+  static const _providers = {
+    'gemini': (
+      label: 'Gemini',
+      hint:
+          'Free key: aistudio.google.com → Get API key (no card needed). Leave blank to keep the current key.',
+      model: 'gemini-2.5-flash',
+    ),
+    'groq': (
+      label: 'Groq',
+      hint:
+          'Free key: console.groq.com → API Keys (free tier). Leave blank to keep the current key.',
+      model: 'llama-3.3-70b-versatile',
+    ),
+    'openrouter': (
+      label: 'OpenRouter',
+      hint:
+          'Free key: openrouter.ai → Keys. Free models work without credits; paid models need credits. Leave blank to keep the current key.',
+      model: 'meta-llama/llama-3.3-70b-instruct:free',
+    ),
+    'anthropic': (
+      label: 'Anthropic Claude',
+      hint:
+          'Paid: console.anthropic.com → API Keys — Claude needs paid credits. Leave blank to keep the current key.',
+      model: 'claude-sonnet-4-5',
+    ),
+    'openai': (
+      label: 'OpenAI ChatGPT',
+      hint:
+          'Paid: platform.openai.com → API Keys — ChatGPT needs paid credits. Leave blank to keep the current key.',
+      model: 'gpt-4o-mini',
+    ),
+  };
+
   String _approval = 'auto';
   String _browser = 'visible';
-  bool _geminiKeySet = false;
-  String _geminiKeyMasked = '';
+  String _provider = 'gemini';
+  bool _keySet = false;
+  String _keyMasked = '';
+  AppSettings? _settings; // last GET /settings payload
   bool _loading = true;
   bool _saving = false;
+  bool _testing = false;
+  String? _testMessage;
+  bool _testIsError = false;
   String? _message;
   bool _messageIsError = false;
   bool _autoSpeak = false; // voice: read replies aloud (default OFF)
@@ -102,10 +144,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void dispose() {
     _urlCtrl.dispose();
     _tokenCtrl.dispose();
-    _geminiKeyCtrl.dispose();
-    _geminiModelCtrl.dispose();
+    _keyCtrl.dispose();
+    _modelCtrl.dispose();
     _maxStepsCtrl.dispose();
     super.dispose();
+  }
+
+  /// Key prefixes that identify a provider reliably — only used to
+  /// pre-fill the dropdown when a key is pasted. A bare "sk-..." key
+  /// is ambiguous (OpenAI and Groq both use it) and never auto-picks.
+  static String? _detectProviderHint(String key) {
+    const hints = {
+      'AIza': 'gemini',
+      'gsk_': 'groq',
+      'sk-or-': 'openrouter',
+      'sk-ant-': 'anthropic',
+      'sk-proj-': 'openai',
+    };
+    for (final e in hints.entries) {
+      if (key.startsWith(e.key)) return e.value;
+    }
+    return null;
+  }
+
+  /// Show one provider's saved key/model state in the fields.
+  void _showProvider(String provider) {
+    final s = _settings;
+    final meta = _providers[provider] ?? _providers['gemini']!;
+    setState(() {
+      _provider = provider;
+      _keyCtrl.clear();
+      _keySet = s?.providerKeySet[provider] ?? false;
+      _keyMasked = s?.providerKeyMasked[provider] ?? '';
+      final savedModel = s?.providerModels[provider] ?? '';
+      _modelCtrl.text = savedModel.isNotEmpty ? savedModel : meta.model;
+      _testMessage = null;
+    });
   }
 
   Future<void> _load() async {
@@ -113,9 +187,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final s = await widget.api.getSettings();
       if (!mounted) return;
       setState(() {
-        _geminiModelCtrl.text = s.geminiModel;
-        _geminiKeySet = s.geminiKeySet;
-        _geminiKeyMasked = s.geminiKeyMasked;
+        _settings = s;
+        _provider = _providers.containsKey(s.provider) ? s.provider : 'gemini';
+        _keySet = s.keySet;
+        _keyMasked = s.keyMasked;
+        _modelCtrl.text = s.model;
         _approval = s.approvalMode;
         _browser = s.browserHeadless ? 'headless' : 'visible';
         _maxStepsCtrl.text = s.maxAgentSteps.toString();
@@ -127,6 +203,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _loading = false;
         _message = e.toString();
         _messageIsError = true;
+      });
+    }
+  }
+
+  /// "Test key": one tiny call with the SAVED key of the selected
+  /// provider. A rejected key is a test result, shown inline.
+  Future<void> _testKey() async {
+    setState(() {
+      _testing = true;
+      _testMessage = null;
+    });
+    try {
+      final (ok, message) = await widget.api.testProvider(_provider);
+      if (!mounted) return;
+      setState(() {
+        _testing = false;
+        _testMessage = message;
+        _testIsError = !ok;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _testing = false;
+        _testMessage = e.toString();
+        _testIsError = true;
       });
     }
   }
@@ -159,15 +260,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
     widget.api.updateConfig(config);
     widget.onConfigChanged(config);
 
-    // The rest goes to the server (same as the PWA).
+    // The rest goes to the server (same as the PWA). The key/model
+    // fields always belong to the selected provider.
     final payload = <String, dynamic>{
-      'gemini_model': _geminiModelCtrl.text.trim(),
+      'provider': _provider,
       'approval_mode': _approval,
       'browser_headless': _browser == 'headless',
       'max_agent_steps': maxSteps,
+      '${_provider}_model': _modelCtrl.text.trim(),
     };
-    if (_geminiKeyCtrl.text.trim().isNotEmpty) {
-      payload['gemini_api_key'] = _geminiKeyCtrl.text.trim();
+    if (_keyCtrl.text.trim().isNotEmpty) {
+      payload['${_provider}_api_key'] = _keyCtrl.text.trim();
     }
     try {
       await widget.api.updateSettings(payload);
@@ -176,7 +279,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _saving = false;
         _message = 'Settings saved — applied without a restart.';
         _messageIsError = false;
-        _geminiKeyCtrl.clear();
+        _keyCtrl.clear();
       });
       await _load();
     } catch (e) {
@@ -455,23 +558,88 @@ class _SettingsScreenState extends State<SettingsScreen> {
             hintText: 'Not needed for a laptop server',
           ),
         ),
-        _section('Brain — Google Gemini (free tier)'),
+        _section('Brain'),
         _fieldLabel(
-          'Gemini API key',
-          'Free key: aistudio.google.com → Get API key (no card needed). Leave blank to keep the current key.',
+          'Brain provider',
+          'Pick whose key you paste below. Gemini, Groq and OpenRouter have free tiers; Claude and ChatGPT need paid credits.',
+        ),
+        DropdownButtonFormField<String>(
+          initialValue: _provider,
+          decoration: const InputDecoration(),
+          items: const [
+            DropdownMenuItem(
+              value: 'gemini',
+              child: Text('Gemini — free (default)'),
+            ),
+            DropdownMenuItem(
+              value: 'groq',
+              child: Text('Groq — free'),
+            ),
+            DropdownMenuItem(
+              value: 'openrouter',
+              child: Text('OpenRouter — free models'),
+            ),
+            DropdownMenuItem(
+              value: 'anthropic',
+              child: Text('Anthropic Claude — paid, needs credits'),
+            ),
+            DropdownMenuItem(
+              value: 'openai',
+              child: Text('OpenAI ChatGPT — paid, needs credits'),
+            ),
+          ],
+          onChanged: (v) {
+            if (v != null && v != _provider) _showProvider(v);
+          },
+        ),
+        _fieldLabel(
+          '${_providers[_provider]?.label ?? 'Gemini'} API key',
+          _providers[_provider]?.hint,
         ),
         TextField(
-          controller: _geminiKeyCtrl,
+          controller: _keyCtrl,
           obscureText: true,
           autocorrect: false,
+          onChanged: (v) {
+            // Pasting a key pre-fills the provider from its prefix
+            // (a bare "sk-..." key is ambiguous and never auto-picks).
+            final hint = _detectProviderHint(v.trim());
+            if (hint != null && hint != _provider) _showProvider(hint);
+          },
           decoration: InputDecoration(
-            hintText: _geminiKeySet
-                ? 'Key set: $_geminiKeyMasked'
-                : 'No key set yet',
+            hintText: _keySet ? 'Key set: $_keyMasked' : 'No key set yet',
           ),
         ),
-        _fieldLabel('Gemini model name'),
-        TextField(controller: _geminiModelCtrl, autocorrect: false),
+        const SizedBox(height: 10),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: OutlinedButton(
+            onPressed: _testing ? null : _testKey,
+            child: Text(_testing ? 'Testing…' : 'Test key'),
+          ),
+        ),
+        if (_testMessage != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              _testMessage!,
+              style: TextStyle(
+                color: _testIsError
+                    ? LindaTheme.danger
+                    : LindaTheme.green,
+                fontSize: 12,
+              ),
+            ),
+          ),
+        Text(
+          'Checks the saved key with one tiny call to the provider. Just pasted a new key? Tap Save settings first, then Test key.',
+          style: TextStyle(
+            color: LindaTheme.mutedFor(context),
+            fontSize: 12,
+          ),
+        ),
+        _fieldLabel('${_providers[_provider]?.label ?? 'Gemini'} model name'),
+        TextField(controller: _modelCtrl, autocorrect: false),
         _section('Connections'),
         Text(
           'WhatsApp and Instagram auto-reply, and Gmail reading — what is connected right now. Tokens are never shown here.',

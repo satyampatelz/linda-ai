@@ -254,17 +254,19 @@ class _StatusScreenState extends State<StatusScreen> {
                   ),
                   _sectionTitle('Model'),
                   _row(
-                    'Model in use',
-                    (settings?.geminiModel ?? '').isNotEmpty
-                        ? settings!.geminiModel
-                        : "Couldn't load",
-                  ),
-                  _row(
-                    'Gemini key',
+                    'Brain',
                     settings == null
                         ? "Couldn't load"
-                        : settings.geminiKeySet
-                        ? 'Set (${settings.geminiKeyMasked})'
+                        : (settings.model.isNotEmpty
+                            ? '${settings.providerLabel} (${settings.model})'
+                            : settings.providerLabel),
+                  ),
+                  _row(
+                    '${settings?.providerLabel ?? 'Brain'} key',
+                    settings == null
+                        ? "Couldn't load"
+                        : settings.keySet
+                        ? 'Set (${settings.keyMasked})'
                         : 'Not set',
                   ),
                   _sectionTitle('Config'),
