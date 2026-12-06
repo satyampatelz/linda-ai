@@ -21,8 +21,10 @@ from .client import search_messages
 _KEYWORDS = r"(?:otp|one[- ]?time\s+password|verification\s+code|verify\s+code|security\s+code|login\s+code|confirmation\s+code|code|pin)"
 
 # Digits NEAR a keyword (either order), up to 40 non-digit chars apart.
+# The leading \b matters: without it, "code" matches inside "decode"
+# (and "pin" inside "shipping"-style words), grabbing wrong digits.
 _NEAR_AFTER = re.compile(
-    rf"{_KEYWORDS}\b[^0-9]{{0,40}}?(\d{{4,8}})", re.IGNORECASE)
+    rf"\b{_KEYWORDS}\b[^0-9]{{0,40}}?(\d{{4,8}})", re.IGNORECASE)
 _NEAR_BEFORE = re.compile(
     rf"(\d{{4,8}})[^0-9]{{0,40}}?\b{_KEYWORDS}\b", re.IGNORECASE)
 # Fallback: a standalone 6-digit token.
