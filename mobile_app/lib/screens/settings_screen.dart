@@ -48,6 +48,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _keyCtrl = TextEditingController();
   final _modelCtrl = TextEditingController();
   final _maxStepsCtrl = TextEditingController();
+  final _memoryKeyCtrl = TextEditingController();
+  final _memoryValueCtrl = TextEditingController();
   // No messaging fields (v0.7): WhatsApp/Instagram auto-reply is
   // controlled by talking to Linda in chat; tokens live in .env only.
 
@@ -104,6 +106,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _autoSpeak = false; // voice: read replies aloud (default OFF)
   List<ConnectionStatus> _connections = [];
   bool _connectionsLoading = true;
+  List<MemoryFact> _memories = [];
+  bool _memoriesLoading = true;
+  bool _memoryBusy = false;
+  String? _memoryMessage;
+  bool _memoryIsError = false;
 
   @override
   void initState() {
@@ -112,7 +119,75 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _tokenCtrl.text = widget.config.apiToken;
     _load();
     _loadConnections();
+    _loadMemories();
     _loadVoicePrefs();
+  }
+
+  Future<void> _loadMemories() async {
+    try {
+      final list = await widget.api.getMemories();
+      if (!mounted) return;
+      setState(() {
+        _memories = list;
+        _memoriesLoading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _memoriesLoading = false);
+    }
+  }
+
+  Future<void> _addMemory() async {
+    final key = _memoryKeyCtrl.text.trim();
+    final value = _memoryValueCtrl.text.trim();
+    if (key.isEmpty || value.isEmpty) {
+      setState(() {
+        _memoryMessage = 'Give the fact a name and the fact itself.';
+        _memoryIsError = true;
+      });
+      return;
+    }
+    setState(() => _memoryBusy = true);
+    try {
+      final list = await widget.api.addMemory(key, value);
+      if (!mounted) return;
+      setState(() {
+        _memories = list;
+        _memoryBusy = false;
+        _memoryMessage = 'Saved — Linda will remember it in every chat.';
+        _memoryIsError = false;
+      });
+      _memoryKeyCtrl.clear();
+      _memoryValueCtrl.clear();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _memoryBusy = false;
+        _memoryMessage = e.toString();
+        _memoryIsError = true;
+      });
+    }
+  }
+
+  Future<void> _deleteMemory(String key) async {
+    setState(() => _memoryBusy = true);
+    try {
+      final list = await widget.api.deleteMemory(key);
+      if (!mounted) return;
+      setState(() {
+        _memories = list;
+        _memoryBusy = false;
+        _memoryMessage = 'Forgotten: $key.';
+        _memoryIsError = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _memoryBusy = false;
+        _memoryMessage = e.toString();
+        _memoryIsError = true;
+      });
+    }
   }
 
   Future<void> _loadConnections() async {
@@ -147,6 +222,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _keyCtrl.dispose();
     _modelCtrl.dispose();
     _maxStepsCtrl.dispose();
+    _memoryKeyCtrl.dispose();
+    _memoryValueCtrl.dispose();
     super.dispose();
   }
 
@@ -661,6 +738,97 @@ class _SettingsScreenState extends State<SettingsScreen> {
           )
         else
           ..._connections.map(_connectionRow),
+        _section('What Linda remembers about you'),
+        Text(
+          'Facts Linda saved about you — she uses them in every chat. Add or delete them here anytime. Nothing is saved without you telling her.',
+          style: TextStyle(
+            color: LindaTheme.mutedFor(context),
+            fontSize: 13,
+          ),
+        ),
+        const SizedBox(height: 10),
+        if (_memoriesLoading)
+          const Center(child: CircularProgressIndicator())
+        else if (_memories.isEmpty)
+          Text(
+            'Nothing saved yet — tell Linda "mera naam … hai, yaad rakh lo" in chat, or add a fact below.',
+            style: TextStyle(
+              color: LindaTheme.mutedFor(context),
+              fontSize: 13,
+            ),
+          )
+        else
+          ..._memories.map(
+            (fact) => Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: RichText(
+                      text: TextSpan(
+                        style: TextStyle(
+                          color: LindaTheme.textFor(context),
+                          fontSize: 13.5,
+                        ),
+                        children: [
+                          TextSpan(
+                            text: fact.key,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          TextSpan(text: ': ${fact.value}'),
+                        ],
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: _memoryBusy
+                        ? null
+                        : () => _deleteMemory(fact.key),
+                    child: const Text('Delete'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        _fieldLabel('Add a fact'),
+        TextField(
+          controller: _memoryKeyCtrl,
+          autocorrect: false,
+          decoration: const InputDecoration(
+            hintText: 'Name (e.g. name)',
+          ),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _memoryValueCtrl,
+          autocorrect: false,
+          decoration: const InputDecoration(
+            hintText: 'Fact (e.g. Satyam)',
+          ),
+        ),
+        const SizedBox(height: 10),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: OutlinedButton(
+            onPressed: _memoryBusy ? null : _addMemory,
+            child: const Text('Remember'),
+          ),
+        ),
+        if (_memoryMessage != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              _memoryMessage!,
+              style: TextStyle(
+                color: _memoryIsError
+                    ? LindaTheme.danger
+                    : LindaTheme.green,
+                fontSize: 12,
+              ),
+            ),
+          ),
         _section('How the agent works'),
         _fieldLabel('Approval mode'),
         DropdownButtonFormField<String>(

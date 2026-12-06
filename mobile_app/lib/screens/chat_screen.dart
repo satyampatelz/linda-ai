@@ -43,6 +43,10 @@ class _ChatMsg {
   final bool isError;
   bool isWorking;
   String? stepLine;
+
+  /// The reply text still streaming in (shown in the working bubble
+  /// as it is generated; replaced by the final text on finish).
+  String? partialText;
 }
 
 class _ChatScreenState extends State<ChatScreen> {
@@ -542,9 +546,19 @@ class _ChatScreenState extends State<ChatScreen> {
         (m) => m.role == 'agent' && m.isWorking,
         orElse: () => _messages.last,
       );
-      if (bubble.isWorking && task.steps.isNotEmpty) {
-        final last = task.steps.last;
-        bubble.stepLine = 'Step ${last.n}: ${last.action}';
+      if (bubble.isWorking) {
+        // Streaming: an "answer" partial fills the bubble as the
+        // reply is generated; a "thought" partial is the plan line.
+        if (task.partialKind == 'answer' &&
+            (task.partialText ?? '').isNotEmpty) {
+          bubble.partialText = task.partialText;
+        } else if (task.partialKind == 'thought' &&
+            (task.partialText ?? '').isNotEmpty) {
+          bubble.stepLine = task.partialText;
+        } else if (task.steps.isNotEmpty) {
+          final last = task.steps.last;
+          bubble.stepLine = 'Step ${last.n}: ${last.action}';
+        }
       }
     });
     if (task.isFinished) {
@@ -1268,7 +1282,32 @@ class _MessageBubble extends StatelessWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        if (msg.isWorking)
+                        if (msg.isWorking &&
+                            (msg.partialText ?? '').isNotEmpty)
+                          // The reply is streaming in — show it as it
+                          // is generated, with a small spinner below.
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                msg.partialText!,
+                                style: TextStyle(
+                                  fontSize:
+                                      LindaTheme.chatFontSize(fontSize),
+                                  color: LindaTheme.textFor(context),
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              const SizedBox(
+                                width: 12,
+                                height: 12,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              ),
+                            ],
+                          )
+                        else if (msg.isWorking)
                           const Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
