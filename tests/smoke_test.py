@@ -12,9 +12,14 @@ Covers, without touching any real service:
   * task stop (running task stops cleanly at the next checkpoint)
   * brain error handling when the Gemini API is unreachable
   * brain retry: one retry on a transient 500, none on a permanent 400
-  * brain is Gemini-only: with a key set, chat() goes to Gemini;
-    without a key it fails cleanly (local stubs, no live API calls);
-    no Ollama references remain in brain.py
+  * multi-provider brain (BYOK): Gemini (default) + Groq / OpenRouter /
+    Anthropic Claude / OpenAI ChatGPT — each adapter hits the right
+    endpoint with the right payload and parses a tool-call JSON reply
+    back into the agent flow (local stubs, no live API calls); provider
+    switching persists via Settings + .env; wrong keys fail cleanly
+    with a useful message; provider detection hints only pre-fill the
+    dropdown (ambiguous "sk-..." never auto-picks); Gemini fallback +
+    empty-reply retry still work; no Ollama references remain in brain.py
   * kaggle tool's no-credentials error (no real API call)
   * browser tool headless launch (skipped if Chromium is not installed)
   * settings endpoints: read, write + live apply, key masking, validation
@@ -406,7 +411,7 @@ def test_pwa_voice_wiring():
                  "Listening…", "autoSpeakEnabled"):
         assert want in js, f"app.js missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v29" in sw, "service worker cache not bumped to v29"
+    assert "linda-shell-v30" in sw, "service worker cache not bumped to v30"
     # The Flutter app declares the voice packages.
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "speech_to_text:" in pubspec, "pubspec missing speech_to_text"
@@ -480,6 +485,8 @@ def test_health_endpoint():
     # The Ollama brain is gone — its checks must not come back.
     assert "ollama_reachable" not in by_id and "ollama_model" not in by_id
     assert data["provider"] == "gemini" and data["model"], data
+    assert data["provider_label"] == "Gemini", data
+    assert "provider_key_set" in data, data
     for c in data["checks"]:
         assert c["status"] in ("ok", "fail", "skip"), c
         assert c["label"] and isinstance(c["label"], str)
@@ -505,7 +512,13 @@ def test_settings_masking():
     masked = data["gemini_api_key_masked"]
     assert masked.startswith("AIza") and masked.endswith("cdef"), masked
     assert "•" in masked, masked
-    assert data["gemini_key_set"] is True
+    assert data["gemini_key_set"] is True, data
+    # Provider fields: Gemini is the default, other keys unset.
+    assert data["provider"] == "gemini", data
+    assert data["provider_label"] == "Gemini", data
+    assert data["model"] == "gemini-2.5-flash", data
+    assert data["groq_key_set"] is False, data
+    assert data["groq_model"] == "llama-3.3-70b-versatile", data
 
 
 def test_settings_write_and_validate():
@@ -631,15 +644,9 @@ def test_settings_test_gemini():
     finally:
         (brain.GEMINI_API_URL, settings.gemini_api_key) = orig
         server.shutdown()
-
-    # PWA wiring: button in the Settings modal + handler in app.js.
-    static = ROOT / "backend" / "static"
-    html = (static / "index.html").read_text()
-    assert 'id="testGeminiBtn"' in html, "index.html missing Test key button"
-    assert 'id="testGeminiMsg"' in html, "index.html missing test result line"
-    js = (static / "app.js").read_text()
-    for want in ("testGeminiKey", "/settings/test-gemini", "testGeminiBtn"):
-        assert want in js, f"app.js missing {want}"
+    # The old endpoint stays working for older clients (the new one is
+    # POST /settings/test-provider — wired in the PWA, tested in
+    # test_settings_test_provider below).
 
 
 def test_task_stop():
@@ -911,11 +918,11 @@ def test_gemini_empty_reply_gives_up_cleanly():
         server.shutdown()
 
 
-def test_brain_gemini_only():
-    """Gemini is the only brain: with a key set, chat() goes to Gemini;
-    with no key it fails cleanly without any HTTP call. And no Ollama
-    code is left in brain.py. All endpoints are local stubs — no live
-    API calls."""
+def test_brain_gemini_default():
+    """Gemini is the DEFAULT brain: with a key set, chat() goes to
+    Gemini; with no key it fails cleanly without any HTTP call. And no
+    Ollama code is left in brain.py. All endpoints are local stubs —
+    no live API calls."""
     import json as _json
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -974,6 +981,486 @@ def test_brain_gemini_only():
         (brain.GEMINI_API_URL, settings.gemini_api_key,
          settings.gemini_model) = orig
         gemini_server.shutdown()
+
+
+# --- v0.12: multi-provider brain (BYOK) ------------------------------------
+def _start_stub(handler_cls):
+    """One local stub HTTP server on a free port (daemon thread)."""
+    from http.server import ThreadingHTTPServer
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_provider_key_hint():
+    """detect_provider_hint only pre-fills the dropdown from a
+    RELIABLE key prefix. A bare "sk-..." key is ambiguous (OpenAI and
+    Groq both use it) and must never auto-pick a provider."""
+    from backend.app.config import detect_provider_hint
+
+    assert detect_provider_hint("AIzaSyAbc123") == "gemini"
+    assert detect_provider_hint("gsk_abc123") == "groq"
+    assert detect_provider_hint("sk-or-v1-abc123") == "openrouter"
+    assert detect_provider_hint("sk-ant-api03-abc") == "anthropic"
+    assert detect_provider_hint("sk-proj-abc123") == "openai"
+    # Ambiguous / unknown: never auto-pick.
+    assert detect_provider_hint("sk-abc123") is None
+    assert detect_provider_hint("whatever") is None
+    assert detect_provider_hint("") is None
+    assert detect_provider_hint("  gsk_abc123  ") == "groq"  # trimmed
+
+
+def test_brain_openai_compatible_providers():
+    """Groq / OpenRouter / OpenAI all speak OpenAI chat completions:
+    POST {base}/chat/completions with a Bearer key, the same system
+    prompt + messages Gemini gets, and choices[0].message.content
+    parsed back. The reply is a JSON tool call, exactly what the agent
+    loop consumes. Local stub servers — no live API calls."""
+    import json as _json
+    from http.server import BaseHTTPRequestHandler
+
+    from backend.app.config import settings
+
+    seen = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(length)
+            seen["path"] = self.path
+            seen["auth"] = self.headers.get("Authorization")
+            seen["referer"] = self.headers.get("HTTP-Referer")
+            seen["title"] = self.headers.get("X-Title")
+            seen["body"] = _json.loads(raw.decode())
+            tool_call = ('{"thought": "t", "action": "finish", '
+                         '"answer": "stub provider ok"}')
+            body = _json.dumps({"choices": [
+                {"message": {"role": "assistant", "content": tool_call}}
+            ]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = _start_stub(Handler)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    messages = [
+        {"role": "system", "content": "You are Linda. Reply with JSON only."},
+        {"role": "user", "content": "hi"},
+    ]
+    cases = (
+        ("groq", "GROQ_API_BASE_URL", "groq_api_key",
+         "gsk-test-key-1234567890", "llama-3.3-70b-versatile"),
+        ("openrouter", "OPENROUTER_API_BASE_URL", "openrouter_api_key",
+         "sk-or-v1-test-key-1234567890",
+         "meta-llama/llama-3.3-70b-instruct:free"),
+        ("openai", "OPENAI_API_BASE_URL", "openai_api_key",
+         "sk-test-key-1234567890", "gpt-4o-mini"),
+    )
+    orig_provider = settings.provider
+    orig_bases = {attr: getattr(brain, attr) for _, attr, _, _, _ in cases}
+    orig_keys = {}
+    try:
+        for provider, base_attr, key_attr, key, model in cases:
+            orig_keys[key_attr] = getattr(settings, key_attr)
+            setattr(brain, base_attr, base)
+            setattr(settings, key_attr, key)
+            settings.provider = provider
+            seen.clear()
+            out = brain.chat(messages, timeout=10)
+            assert out == ('{"thought": "t", "action": "finish", '
+                           '"answer": "stub provider ok"}'), out
+            assert seen["path"] == "/chat/completions", seen
+            assert seen["auth"] == f"Bearer {key}", seen
+            assert key not in str(seen["body"]), "key leaked into payload"
+            assert seen["body"]["model"] == model, seen["body"]
+            assert seen["body"]["messages"] == messages, seen["body"]
+            assert seen["body"]["temperature"] == 0.2, seen["body"]
+            if provider == "openrouter":
+                assert seen["referer"], "OpenRouter needs HTTP-Referer"
+                assert seen["title"] == "Linda", seen
+            assert brain.describe().startswith(
+                settings.provider_label()), brain.describe()
+    finally:
+        settings.provider = orig_provider
+        for attr, value in orig_bases.items():
+            setattr(brain, attr, value)
+        for key_attr, value in orig_keys.items():
+            setattr(settings, key_attr, value)
+        server.shutdown()
+
+
+def test_brain_anthropic():
+    """Claude uses the native Messages API: x-api-key + anthropic-version
+    headers, the system prompt as a top-level field, alternating roles
+    (consecutive same-role turns merged), max_tokens required. Text
+    blocks join into the reply; non-text blocks are ignored. The reply
+    is a JSON tool call for the agent loop. Local stub — no live calls."""
+    import json as _json
+    from http.server import BaseHTTPRequestHandler
+
+    from backend.app.config import settings
+
+    seen = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(length)
+            seen["path"] = self.path
+            seen["x-api-key"] = self.headers.get("x-api-key")
+            seen["anthropic-version"] = self.headers.get("anthropic-version")
+            seen["body"] = _json.loads(raw.decode())
+            body = _json.dumps({"content": [
+                {"type": "text", "text":
+                 '{"thought": "t", "action": "finish", '
+                 '"answer": "claude ok"}'},
+                {"type": "tool_use", "id": "x", "name": "f", "input": {}},
+            ], "stop_reason": "end_turn"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = _start_stub(Handler)
+    orig = (brain.ANTHROPIC_API_URL, settings.provider,
+            settings.anthropic_api_key)
+    try:
+        brain.ANTHROPIC_API_URL = (
+            f"http://127.0.0.1:{server.server_address[1]}/v1/messages")
+        settings.provider = "anthropic"
+        settings.anthropic_api_key = "sk-ant-test-key-1234567890"
+        messages = [
+            {"role": "system",
+             "content": "You are Linda. Reply with JSON only."},
+            {"role": "user", "content": "first"},
+            {"role": "user", "content": "second"},
+            {"role": "assistant", "content": "ack"},
+            {"role": "user", "content": "go"},
+        ]
+        out = brain.chat(messages, timeout=10)
+        assert out == ('{"thought": "t", "action": "finish", '
+                       '"answer": "claude ok"}'), out
+        assert seen["path"] == "/v1/messages", seen
+        assert seen["x-api-key"] == "sk-ant-test-key-1234567890", seen
+        assert seen["anthropic-version"] == "2023-06-01", seen
+        body = seen["body"]
+        assert body["system"] == "You are Linda. Reply with JSON only.", body
+        # Consecutive user turns merged; roles alternate.
+        assert body["messages"] == [
+            {"role": "user", "content": "first\n\nsecond"},
+            {"role": "assistant", "content": "ack"},
+            {"role": "user", "content": "go"},
+        ], body
+        assert body["model"] == "claude-sonnet-4-5", body
+        assert body["max_tokens"] == 4096, body
+        assert brain.describe().startswith("Anthropic Claude"), brain.describe()
+    finally:
+        (brain.ANTHROPIC_API_URL, settings.provider,
+         settings.anthropic_api_key) = orig
+        server.shutdown()
+
+
+def test_brain_provider_agent_loop():
+    """The full agent loop runs on a non-Gemini provider: a Groq stub
+    returns a files_write tool call, then finish — the file is written
+    and the task completes, exactly like the Gemini stub loop."""
+    import json as _json
+    from http.server import BaseHTTPRequestHandler
+
+    from backend.app.config import settings
+
+    script = [
+        '{"thought": "groq file likhta hoon", "action": "files_write",'
+        ' "args": {"path": "groqstub/hello.txt", "content": "hello from groq"}}',
+        '{"thought": "ho gaya", "action": "finish",'
+        ' "answer": "Groq stub task complete."}',
+    ]
+    calls = {"n": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            calls["n"] += 1
+            length = int(self.headers.get("Content-Length", 0))
+            self.rfile.read(length)
+            body = _json.dumps({"choices": [{"message": {
+                "role": "assistant",
+                "content": script[min(calls["n"] - 1, len(script) - 1)],
+            }}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = _start_stub(Handler)
+    orig = (brain.GROQ_API_BASE_URL, settings.provider, settings.groq_api_key)
+    try:
+        brain.GROQ_API_BASE_URL = (
+            f"http://127.0.0.1:{server.server_address[1]}")
+        settings.provider = "groq"
+        settings.groq_api_key = "gsk-test-key-1234567890"
+        task_id = agent.task_store.create("groq stub task")
+        agent.run_task(task_id, "groq stub task: ek file likho")
+        task = agent.task_store.get(task_id)
+        assert task["status"] == "done", task
+        assert task["result"] == "Groq stub task complete."
+        assert (TMP / "workspace" / "groqstub" / "hello.txt").read_text() == \
+            "hello from groq"
+        assert len(task["steps"]) == 2
+    finally:
+        (brain.GROQ_API_BASE_URL, settings.provider,
+         settings.groq_api_key) = orig
+        server.shutdown()
+
+
+def test_brain_provider_switch_persists():
+    """POST /settings switches the provider + saves its key to .env
+    (MODEL_PROVIDER + GROQ_API_KEY), GET /settings reports it masked,
+    and switching back to Gemini restores the baseline. A bad provider
+    id is a 400."""
+    from backend.app.config import settings
+    from dotenv import dotenv_values
+
+    client = _client()
+    env_file = Path(os.environ["LINDA_ENV_FILE"])
+    resp = client.post("/settings", json={
+        "provider": "groq",
+        "groq_api_key": "gsk-test-key-1234567890",
+        "groq_model": "llama-test-model",
+    })
+    assert resp.status_code == 200, resp.text
+    assert settings.provider == "groq"
+    assert settings.groq_api_key == "gsk-test-key-1234567890"
+    assert settings.groq_model == "llama-test-model"
+    data = client.get("/settings").json()
+    assert data["provider"] == "groq"
+    assert data["provider_label"] == "Groq"
+    assert data["model"] == "llama-test-model"
+    assert data["groq_key_set"] is True
+    assert data["groq_key_masked"].startswith("gsk-")
+    assert "gsk-test-key-1234567890" not in client.get("/settings").text
+    saved = dotenv_values(str(env_file))
+    assert saved.get("MODEL_PROVIDER") == "groq", saved
+    assert saved.get("GROQ_API_KEY") == "gsk-test-key-1234567890", saved
+    # /health follows the switch.
+    assert client.get("/health").json()["provider"] == "groq"
+    assert client.get("/health/detailed").json()["provider"] == "groq"
+    # Bad provider id is rejected, provider unchanged.
+    resp = client.post("/settings", json={"provider": "not-a-provider"})
+    assert resp.status_code == 400, resp.text
+    assert settings.provider == "groq"
+    # Switch back to the test baseline (Gemini + fake key), clearing the
+    # Groq key/model again so later tests see a clean slate.
+    resp = client.post("/settings", json={
+        "provider": "gemini",
+        "gemini_api_key": "AIzaSyFakeTestKey1234cdef",
+        "groq_api_key": "",
+        "groq_model": "llama-3.3-70b-versatile",
+    })
+    assert resp.status_code == 200, resp.text
+    assert settings.provider == "gemini"
+    assert settings.gemini_api_key == "AIzaSyFakeTestKey1234cdef"
+    assert settings.groq_api_key == ""
+    assert settings.groq_model == "llama-3.3-70b-versatile"
+
+
+def test_brain_wrong_key_fails_cleanly():
+    """A wrong key fails cleanly, never retries, and the Settings test
+    endpoint reports it as a result (200, ok False) with a useful
+    message. No key at all means no HTTP call."""
+    from http.server import BaseHTTPRequestHandler
+
+    from backend.app.config import settings
+
+    calls = {"n": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def _deny(self):
+            calls["n"] += 1
+            self.send_response(401)
+            self.end_headers()
+            self.wfile.write(b'{"error": "invalid key"}')
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            self.rfile.read(length)
+            self._deny()
+
+        def do_GET(self):
+            self._deny()
+
+        def log_message(self, *a):
+            pass
+
+    server = _start_stub(Handler)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    orig = (settings.provider, brain.GROQ_API_BASE_URL, settings.groq_api_key)
+    client = _client()
+    try:
+        brain.GROQ_API_BASE_URL = base
+        settings.provider = "groq"
+        settings.groq_api_key = "gsk-wrong-key-1234567890"
+        # 1. chat(): BrainError, not transient, names the key problem.
+        try:
+            brain.chat([{"role": "user", "content": "hi"}], timeout=10)
+        except brain.BrainError as e:
+            assert "key" in str(e).lower(), str(e)
+            assert "Groq" in str(e), str(e)
+            assert not e.transient, "wrong key must not be transient"
+        else:
+            raise AssertionError("BrainError was NOT raised for a wrong Groq key")
+        assert calls["n"] == 1, calls  # no retry on auth failure
+        # 2. Settings test endpoint: same failure as a clean result.
+        resp = client.post("/settings/test-provider", json={"provider": "groq"})
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["ok"] is False, data
+        assert "rejected" in data["message"].lower(), data
+        assert "gsk-wrong-key-1234567890" not in resp.text
+        # 3. No key: clean "not set" result, zero HTTP calls.
+        before = calls["n"]
+        settings.groq_api_key = ""
+        resp = client.post("/settings/test-provider", json={"provider": "groq"})
+        data = resp.json()
+        assert data["ok"] is False and "not set" in data["message"], data
+        assert calls["n"] == before, "HTTP call made without a key"
+        # 4. Unknown provider: 400, not a crash.
+        resp = client.post("/settings/test-provider",
+                           json={"provider": "nope"})
+        assert resp.status_code == 400, resp.text
+    finally:
+        (settings.provider, brain.GROQ_API_BASE_URL,
+         settings.groq_api_key) = orig
+        server.shutdown()
+
+
+def test_settings_test_provider():
+    """POST /settings/test-provider checks the SAVED key of any
+    provider: 200 for a good key, a clean rejection for a bad one.
+    Groq / OpenRouter / OpenAI / Gemini use the models-list call;
+    Claude gets one tiny real call. PWA wiring checked (provider
+    dropdown + key field + Test button)."""
+    import json as _json
+    from http.server import BaseHTTPRequestHandler
+    from urllib.parse import parse_qs, urlparse
+
+    from backend.app.config import settings
+
+    calls = {"models": 0, "messages": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def _ok(self, body):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _deny(self):
+            self.send_response(401)
+            self.end_headers()
+            self.wfile.write(b'{"error": "bad key"}')
+
+        def do_GET(self):  # /models (Gemini query key / Bearer key)
+            calls["models"] += 1
+            query = parse_qs(urlparse(self.path).query)
+            auth = self.headers.get("Authorization", "")
+            key = query.get("key", [""])[0]
+            if auth.startswith("Bearer "):
+                key = auth[len("Bearer "):]
+            if key == "good-test-key-123":
+                self._ok(b'{"data": []}')
+            else:
+                self._deny()
+
+        def do_POST(self):  # /v1/messages (Claude test)
+            calls["messages"] += 1
+            length = int(self.headers.get("Content-Length", 0))
+            self.rfile.read(length)
+            if self.headers.get("x-api-key") == "good-test-key-123":
+                body = _json.dumps({"content": [
+                    {"type": "text", "text": "OK"}]}).encode()
+                self._ok(body)
+            else:
+                self._deny()
+
+        def log_message(self, *a):
+            pass
+
+    server = _start_stub(Handler)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    client = _client()
+    orig = (brain.GEMINI_API_URL, brain.GROQ_API_BASE_URL,
+            brain.OPENROUTER_API_BASE_URL, brain.OPENAI_API_BASE_URL,
+            brain.ANTHROPIC_API_URL, settings.provider)
+    keys_orig = {attr: getattr(settings, attr) for attr in (
+        "gemini_api_key", "groq_api_key", "openrouter_api_key",
+        "anthropic_api_key", "openai_api_key")}
+    try:
+        brain.GEMINI_API_URL = base
+        brain.GROQ_API_BASE_URL = base
+        brain.OPENROUTER_API_BASE_URL = base
+        brain.OPENAI_API_BASE_URL = base
+        brain.ANTHROPIC_API_URL = base + "/v1/messages"
+        for provider, key_attr in (
+                ("gemini", "gemini_api_key"),
+                ("groq", "groq_api_key"),
+                ("openrouter", "openrouter_api_key"),
+                ("anthropic", "anthropic_api_key"),
+                ("openai", "openai_api_key")):
+            setattr(settings, key_attr, "good-test-key-123")
+            resp = client.post("/settings/test-provider",
+                               json={"provider": provider})
+            assert resp.status_code == 200, resp.text
+            data = resp.json()
+            assert data["ok"] is True, data
+            assert data["provider"] == provider, data
+            assert "Key works" in data["message"], data
+            assert "good-test-key-123" not in resp.text, "key echoed back!"
+        # Bad key: rejected, still 200.
+        settings.groq_api_key = "bad-test-key-456"
+        resp = client.post("/settings/test-provider", json={"provider": "groq"})
+        assert resp.json()["ok"] is False, resp.text
+        assert "rejected" in resp.json()["message"].lower(), resp.text
+        # No provider in the body: tests the ACTIVE provider.
+        settings.provider = "openai"
+        settings.openai_api_key = "good-test-key-123"
+        resp = client.post("/settings/test-provider", json={})
+        assert resp.json()["ok"] is True, resp.text
+        assert resp.json()["provider"] == "openai", resp.text
+    finally:
+        (brain.GEMINI_API_URL, brain.GROQ_API_BASE_URL,
+         brain.OPENROUTER_API_BASE_URL, brain.OPENAI_API_BASE_URL,
+         brain.ANTHROPIC_API_URL, settings.provider) = orig
+        for attr, value in keys_orig.items():
+            setattr(settings, attr, value)
+        server.shutdown()
+
+    # PWA wiring: provider dropdown + key field + Test button + model.
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    for want in ('id="setProvider"', 'id="setProviderKey"',
+                 'id="testProviderBtn"', 'id="testProviderMsg"',
+                 'id="setProviderModel"'):
+        assert want in html, f"index.html missing {want}"
+    js = (static / "app.js").read_text()
+    for want in ("testProviderKey", "/settings/test-provider",
+                 "testProviderBtn", "PROVIDER_META", "setProvider",
+                 "detectProviderHint"):
+        assert want in js, f"app.js missing {want}"
 
 
 def test_browser_live_view():
@@ -1402,7 +1889,7 @@ def test_browser_panel_buttons_wiring():
     for want in (".btn-open", ".btn-stop-task"):
         assert want in css, f"style.css missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v29" in sw, "service worker cache not bumped to v29"
+    assert "linda-shell-v30" in sw, "service worker cache not bumped to v30"
     dart = "".join(
         p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
     )
@@ -2854,6 +3341,10 @@ def test_conversations_migration():
     from backend.app import memory as mem
 
     legacy = TMP / "legacy.db"
+    # Isolation: a previous run in this same process (or a crashed run)
+    # leaves a migrated file behind; bare CREATE TABLE below would then
+    # fail with "table already exists" instead of testing the migration.
+    legacy.unlink(missing_ok=True)
     conn = sqlite3.connect(legacy)
     conn.execute("""CREATE TABLE messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3017,7 +3508,7 @@ def test_pwa_header_logo():
     Flutter): index.html uses an <img class="logo"> pointing at
     /icons/icon-192.png (the plain "L" div is gone), the .logo CSS
     fits an image (object-fit), Flutter's LindaLogo renders
-    assets/icon.png, and the service-worker cache is v29 so installed
+    assets/icon.png, and the service-worker cache is v30 so installed
     PWAs pick the new shell up."""
     static = ROOT / "backend" / "static"
     html = (static / "index.html").read_text()
@@ -3029,7 +3520,7 @@ def test_pwa_header_logo():
     assert ".logo {" in css and "object-fit: cover" in css, \
         "style.css .logo is not image-ready"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v29" in sw, "service worker cache not bumped to v29"
+    assert "linda-shell-v30" in sw, "service worker cache not bumped to v30"
     dart = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
     assert "Image.asset(" in dart and "'assets/icon.png'" in dart, \
         "Flutter LindaLogo does not use the app icon asset"
@@ -3059,7 +3550,8 @@ def test_premium_header():
                  "border-radius: 28px", "width: 48px; height: 48px"):
         assert want in css, f"style.css missing premium {want!r}"
     dart_main = (ROOT / "mobile_app" / "lib" / "main.dart").read_text()
-    assert "Gemini • Online" in dart_main and "● Ready" in dart_main, \
+    assert "• Online" in dart_main and "_providerLabel" in dart_main \
+        and "● Ready" in dart_main, \
         "Flutter AppBar missing subtitle / Ready pill"
     theme = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
     assert "0xFF5B8DEF" in theme and "0xFF7C6CF0" in theme, \
@@ -3323,6 +3815,9 @@ def test_conversations_pin_migration():
     from backend.app import memory as mem
 
     legacy = TMP / "legacy-pin.db"
+    # Isolation: same as test_conversations_migration — a stale file
+    # from an earlier run in this process must not break this test.
+    legacy.unlink(missing_ok=True)
     conn = sqlite3.connect(legacy)
     conn.execute("""CREATE TABLE conversations (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3667,9 +4162,9 @@ def test_pwa_install_splash():
     css = (static / "style.css").read_text()
     for want in (".splash", ".splash-hide", ".splash-logo", ".splash-name"):
         assert want in css, f"style.css missing {want}"
-    # The service worker cache is bumped to v29 with this batch.
+    # The service worker cache is bumped to v30 with this batch.
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v29" in sw, "service worker cache not bumped to v29"
+    assert "linda-shell-v30" in sw, "service worker cache not bumped to v30"
 
 
 def test_pwa_health_panel():
@@ -3682,7 +4177,7 @@ def test_pwa_health_panel():
     js = (static / "app.js").read_text()
     for want in ("formatUptime", "renderHealth", "health-section",
                  "uptime_seconds", "started_at", "/connections",
-                 "Connections", "Uptime: ", "Active brain: Gemini"):
+                 "Connections", "Uptime: ", "Active brain: "):
         assert want in js, f"app.js missing {want}"
     css = (static / "style.css").read_text()
     assert ".health-section" in css, "style.css missing .health-section"
@@ -3824,7 +4319,7 @@ def test_service_worker_never_caches_api():
     old handler cached GET /browser/bookmarks at first load, so after
     adding a bookmark and reloading, the list still showed empty."""
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v29" in sw, "service worker cache not bumped to v29"
+    assert "linda-shell-v30" in sw, "service worker cache not bumped to v30"
     for want in ("isShell", "SHELL_FILES.indexOf(url.pathname)",
                  "event.respondWith(fetch(event.request))"):
         assert want in sw, f"sw.js missing {want}"
@@ -3838,7 +4333,7 @@ def test_pwa_backup():
     """Backup & restore (PWA, Settings): an Export button downloads
     the backup as JSON (GET /backup/export), a Restore button reads a
     .json file and POSTs it to /backup/restore (merge, or replace with
-    an explicit double confirm). The service-worker cache is v29
+    an explicit double confirm). The service-worker cache is v30
     with this batch."""
     static = ROOT / "backend" / "static"
     html = (static / "index.html").read_text()
@@ -3859,7 +4354,7 @@ def test_pwa_backup():
     assert "function backupMsg(text, isError)" in js, \
         "app.js missing the backupMsg helper"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v29" in sw, "service worker cache not bumped to v29"
+    assert "linda-shell-v30" in sw, "service worker cache not bumped to v30"
 
 
 def test_pwa_in_chat_search():
@@ -4038,7 +4533,17 @@ if __name__ == "__main__":
     check("gemini_reply_extraction", test_gemini_reply_extraction)
     check("gemini_empty_reply_retried", test_gemini_empty_reply_retried)
     check("gemini_empty_reply_gives_up", test_gemini_empty_reply_gives_up_cleanly)
-    check("brain_gemini_only", test_brain_gemini_only)
+    check("brain_gemini_default", test_brain_gemini_default)
+    check("provider_key_hint", test_provider_key_hint)
+    check("brain_openai_compatible_providers",
+          test_brain_openai_compatible_providers)
+    check("brain_anthropic", test_brain_anthropic)
+    check("brain_provider_agent_loop", test_brain_provider_agent_loop)
+    check("brain_provider_switch_persists",
+          test_brain_provider_switch_persists)
+    check("brain_wrong_key_fails_cleanly",
+          test_brain_wrong_key_fails_cleanly)
+    check("settings_test_provider", test_settings_test_provider)
     check("browser_live_view", test_browser_live_view)
     check("browser_tool_arg_aliases", test_browser_tool_arg_aliases)
     check("pwa_browser_live_wiring", test_pwa_browser_live_wiring)
