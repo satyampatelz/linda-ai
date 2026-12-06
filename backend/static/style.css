@@ -205,6 +205,15 @@ body::after {
 
 .step-line { font-size: 13px; color: var(--muted); margin-top: 4px; }
 
+/* Blinking block at the end of a reply that is still streaming in. */
+.stream-cursor {
+  display: inline-block; width: 8px; height: 14px;
+  background: var(--accent); border-radius: 2px;
+  vertical-align: -2px; margin-left: 2px;
+  animation: stream-blink 0.9s steps(1) infinite;
+}
+@keyframes stream-blink { 50% { opacity: 0; } }
+
 /* ---- Approval card ---- */
 .approval {
   margin: 0 12px 8px; padding: 12px; border-radius: var(--radius);
@@ -619,13 +628,13 @@ body::after {
   background: #eef2ff; padding: 1px 5px; border-radius: 5px;
   font-size: 11px; color: #4338ca;
 }
-.field select, .field input {
+.field select, .field input, .memory-add input {
   background: #ffffff; color: var(--text);
   border: 1px solid #dbe4f5; border-radius: 10px;
   padding: 10px 11px; font-size: 14px; font-family: inherit; outline: none;
   width: 100%;
 }
-.field select:focus, .field input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(167, 139, 250, 0.2); }
+.field select:focus, .field input:focus, .memory-add input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(167, 139, 250, 0.2); }
 
 /* Checkbox row (auto-speak toggle in Settings). */
 .field-check .check-row { display: flex; gap: 10px; align-items: flex-start; }
@@ -699,6 +708,25 @@ body::after {
   border: 1px solid var(--glass-border); box-shadow: var(--shadow-card);
   flex: none; align-self: flex-start;
 }
+
+/* "What Linda remembers about you" — saved-facts list + add row. */
+.memory-list { display: flex; flex-direction: column; gap: 8px; }
+.memory-row {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; border: 1px solid var(--glass-border); border-radius: 14px;
+  padding: 9px 12px; background: var(--glass-strong);
+  box-shadow: var(--shadow-card);
+}
+.memory-text { font-size: 13.5px; word-break: break-word; }
+.memory-key { font-weight: 700; }
+.btn-memory-delete {
+  padding: 6px 12px; border-radius: 10px; flex: none;
+  background: var(--glass-strong); color: var(--text);
+  border: 1px solid var(--glass-border); box-shadow: var(--shadow-card);
+}
+.memory-add { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.memory-add input { flex: 1 1 130px; min-width: 0; }
+.memory-add .btn { flex: none; }
 
 /* Narrow phones: keep the Ready pill visible (it is the premium
    header's status signal) — hide the export button and the Status
@@ -904,6 +932,7 @@ html[data-theme="dark"] .modal-footer { border-color: #1e293b; }
 html[data-theme="dark"] .modal-section { border-color: #1e293b; }
 html[data-theme="dark"] .field select,
 html[data-theme="dark"] .field input,
+html[data-theme="dark"] .memory-add input,
 html[data-theme="dark"] .chats-search,
 html[data-theme="dark"] .browser-type-row input {
   background: #1e293b; color: var(--text); border-color: #334155;

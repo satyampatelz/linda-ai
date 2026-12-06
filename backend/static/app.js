@@ -957,6 +957,11 @@
   // secure box for that platform; Gmail "Connect" shows the one-time
   // terminal auth steps (Gmail has no in-app OAuth button).
   var connectionsList = document.getElementById("connectionsList");
+  var memoryList = document.getElementById("memoryList");
+  var memoryKeyEl = document.getElementById("memoryKey");
+  var memoryValueEl = document.getElementById("memoryValue");
+  var memoryAddBtn = document.getElementById("memoryAddBtn");
+  var memoryMsgEl = document.getElementById("memoryMsg");
   var CONN_STATUS = {
     connected: { label: "Connected", cls: "conn-ok" },
     incomplete: { label: "Setup incomplete", cls: "conn-fail" },
@@ -1028,6 +1033,101 @@
       });
   }
 
+  // ---- What Linda remembers about you (Settings) ----
+  // The same saved-facts store the agent reads at the top of every
+  // task. The user can see every fact, add one, and delete one —
+  // nothing is remembered invisibly.
+  function memoryMsg(text, isError) {
+    if (!memoryMsgEl) return;
+    memoryMsgEl.textContent = text || "";
+    memoryMsgEl.className = "form-msg" + (isError ? " error" : "") +
+      (text ? "" : " hidden");
+  }
+
+  function renderMemories(list) {
+    if (!memoryList) return;
+    if (!list || list.length === 0) {
+      memoryList.innerHTML =
+        '<p class="steps-empty">Nothing saved yet — tell Linda ' +
+        '"mera naam … hai, yaad rakh lo" in chat, or add a fact below.</p>';
+      return;
+    }
+    memoryList.innerHTML = "";
+    list.forEach(function (fact) {
+      var row = document.createElement("div");
+      row.className = "memory-row";
+      var text = document.createElement("div");
+      text.className = "memory-text";
+      var keyEl = document.createElement("span");
+      keyEl.className = "memory-key";
+      keyEl.textContent = fact.key;
+      var valEl = document.createElement("span");
+      valEl.className = "memory-value";
+      valEl.textContent = fact.value;
+      text.appendChild(keyEl);
+      text.appendChild(document.createTextNode(": "));
+      text.appendChild(valEl);
+      row.appendChild(text);
+      var del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn btn-memory-delete";
+      del.textContent = "Delete";
+      del.addEventListener("click", function () { deleteMemory(fact.key); });
+      row.appendChild(del);
+      memoryList.appendChild(row);
+    });
+  }
+
+  function loadMemories() {
+    if (!memoryList) return;
+    memoryList.innerHTML = '<p class="steps-empty">Loading…</p>';
+    apiFetch("/memory")
+      .then(function (r) { return r.json(); })
+      .then(function (d) { renderMemories((d && d.memories) || []); })
+      .catch(function () {
+        memoryList.innerHTML =
+          '<p class="steps-empty">Couldn\'t load saved facts — is the server running?</p>';
+      });
+  }
+
+  function deleteMemory(key) {
+    apiFetch("/memory/" + encodeURIComponent(key), { method: "DELETE" })
+      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+      .then(function (res) {
+        if (!res.ok) throw new Error((res.d && res.d.detail) || "Couldn't delete that fact.");
+        renderMemories(res.d.memories || []);
+        memoryMsg("Forgotten: " + key + ".", false);
+      })
+      .catch(function (err) { memoryMsg(err.message, true); });
+  }
+
+  if (memoryAddBtn) {
+    memoryAddBtn.addEventListener("click", function () {
+      var key = (memoryKeyEl.value || "").trim();
+      var value = (memoryValueEl.value || "").trim();
+      if (!key || !value) {
+        memoryMsg("Give the fact a name and the fact itself.", true);
+        return;
+      }
+      memoryAddBtn.disabled = true;
+      apiFetch("/memory", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: key, value: value }),
+      })
+        .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+        .then(function (res) {
+          if (!res.ok) throw new Error((res.d && res.d.detail) || "Couldn't save that fact.");
+          renderMemories(res.d.memories || []);
+          memoryKeyEl.value = "";
+          memoryValueEl.value = "";
+          memoryMsg("Saved — Linda will remember it in every chat.", false);
+        })
+        .catch(function (err) { memoryMsg(err.message, true); })
+        .then(function () { memoryAddBtn.disabled = false; });
+    });
+  }
+
   function saveSettings() {
     // Server API token lives in this browser only — never sent to /settings.
     setToken(setApiToken.value.trim());
@@ -1080,6 +1180,7 @@
     settingsDirty = false; // fresh open — the fetch may fill the form
     loadSettings();
     loadConnections();
+    loadMemories();
     openModal(settingsModal);
   });
   // Any edit marks the form dirty, so the in-flight /settings fetch
@@ -1644,12 +1745,31 @@
     }
   }
 
+  // ---- Streaming reply rendering ----
+  // While the model is still writing, the task carries `partial`:
+  // the user-visible slice of the reply so far. An "answer" partial
+  // fills the agent bubble as it is generated (with a blinking
+  // cursor); a "thought" partial shows the plan line under the
+  // spinner. The final reply replaces both when the task finishes.
+  function renderPartial(task) {
+    if (!agentBubble || !task.partial) return;
+    if (task.partial.kind === "answer" && task.partial.text) {
+      agentBubble.innerHTML =
+        renderMessageHtml(task.partial.text) +
+        '<span class="stream-cursor"></span>';
+      scrollChat();
+    } else if (task.partial.kind === "thought" && agentStepLine) {
+      agentStepLine.textContent = task.partial.text;
+    }
+  }
+
   function pollTask() {
     if (!currentTaskId) return;
     apiFetch("/tasks/" + currentTaskId)
       .then(function (r) { return r.json(); })
       .then(function (task) {
         renderSteps(task.steps);
+        renderPartial(task);
 
         if (task.pending_approval) {
           approvalDetail.textContent =
@@ -1661,23 +1781,36 @@
 
         if (task.status === "done" || task.status === "error" || task.status === "stopped") {
           finishTaskUI(task);
+        } else {
+          // Poll faster while a reply is streaming in, so the text
+          // grows smoothly; back to the calm pace otherwise.
+          schedulePoll(task.partial ? 350 : 900);
         }
       })
       .catch(function () {
         // Transient network hiccup — keep polling, and show the
         // offline banner (the retry loop re-checks /health).
         markOffline();
+        schedulePoll(900);
       });
+  }
+
+  function schedulePoll(delay) {
+    stopPolling();
+    pollTimer = setTimeout(pollTask, delay);
   }
 
   function startPolling() {
     stopPolling();
-    pollTimer = setInterval(pollTask, 900);
     pollTask();
   }
 
   function stopPolling() {
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
   }
 
   // ---- Stop a running task ----

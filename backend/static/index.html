@@ -191,6 +191,18 @@
           <p class="steps-empty">Loading connections…</p>
         </div>
 
+        <div class="modal-section">What Linda remembers about you</div>
+        <p class="modal-note">Facts Linda saved about you — she uses them in every chat. Add or delete them here anytime. Nothing is saved without you telling her.</p>
+        <div id="memoryList" class="memory-list">
+          <p class="steps-empty">Loading…</p>
+        </div>
+        <div class="memory-add">
+          <input id="memoryKey" type="text" placeholder="Name (e.g. name)" autocomplete="off">
+          <input id="memoryValue" type="text" placeholder="Fact (e.g. Satyam)" autocomplete="off">
+          <button id="memoryAddBtn" class="btn btn-test-key" type="button">Remember</button>
+        </div>
+        <div id="memoryMsg" class="form-msg hidden"></div>
+
         <label class="field">
           <span class="field-label" id="providerModelLabel">Gemini model name</span>
           <input id="setProviderModel" type="text" placeholder="gemini-2.5-flash" autocomplete="off">
