@@ -69,7 +69,10 @@ def send_text(to: str, text: str, token: str, phone_number_id: str,
         body = body[: MAX_TEXT_LEN - 3].rstrip() + "..."
     url = f"{GRAPH_BASE}/{GRAPH_VERSION}/{phone_number_id}/messages"
     try:
-        with httpx.Client(timeout=timeout) as client:
+        # trust_env=False: ignore proxy env vars — a malformed NO_PROXY
+        # entry (e.g. bracketed IPv6) otherwise crashes Client
+        # construction before any request (same reason as brain.py).
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
             resp = client.post(
                 url,
                 headers={"Authorization": f"Bearer {token}"},
