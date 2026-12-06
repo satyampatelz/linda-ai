@@ -13,7 +13,7 @@
 - [ ] An email address (any — Gmail works)
 - [ ] Debit or credit card (only for verification — **no charge**)
 - [ ] Your laptop + phone (for the steps in this guide)
-- [ ] A free Gemini API key — [aistudio.google.com](https://aistudio.google.com) → **Get API key** (with a Google account, no card needed). The cloud VM has no GPU, so the brain there runs on Gemini.
+- [ ] An API key for your brain provider — easiest is a free Gemini key ([aistudio.google.com](https://aistudio.google.com) → **Get API key**, with a Google account, no card needed). Groq/OpenRouter free keys work too, and Claude/ChatGPT if you pay for them. The cloud VM has no GPU, so the brain always runs on an online API.
 
 ---
 
@@ -115,7 +115,7 @@ nano deploy/.env
 
 - In place of `DOMAIN=`, write: `DOMAIN=<PUBLIC_IP>.nip.io`
   (for example, if the IP is `123.45.67.89`, then `DOMAIN=123.45.67.89.nip.io` — nip.io is a free service that turns an IP into a real DNS name, which gets you a free HTTPS certificate. No signup, no cost.)
-- Paste your free Gemini key in place of `GEMINI_API_KEY=` (from Step 0).
+- Paste your API key in place of `GEMINI_API_KEY=` (from Step 0). Using a different provider? Set `MODEL_PROVIDER=` to `groq` / `openrouter` / `anthropic` / `openai` and fill that provider's key line instead (see `deploy/.env.example`). You can also change provider and key later from the app's Settings screen — settings saved there live in the data volume and win over this file.
 - Save: `Ctrl+O`, `Enter`, `Ctrl+X`.
 
 Then deploy again:
@@ -189,7 +189,7 @@ docker compose up -d              # start again
 | `Out of capacity` (Step 2) | Retry at odd hours; wait for the A1 shape (AMD micro is too small). |
 | `https://DOMAIN` won't open | (1) Check the Step 3 security-list rules (ports 80+443). (2) On the VM, `sudo iptables -L INPUT` — deploy.sh should have added the rules. (3) `docker compose ps` — both containers should be running. (4) `docker compose logs caddy` — if you see a certificate error, wait 2–3 min (the first certificate takes time to be created). |
 | App shows `401` / token error | Check the token again in the Flutter app's Settings — copy the correct token from the VM with `grep API_TOKEN ~/linda-ai/deploy/.env`. |
-| Error in the agent's reply | Look in `docker compose logs -f linda`. Common cause: Gemini key wrong or missing → put the correct key in `deploy/.env`, then `docker compose up -d` (to restart). |
+| Error in the agent's reply | Look in `docker compose logs -f linda`. Common cause: API key wrong or missing → put the correct key in `deploy/.env` (matching `MODEL_PROVIDER`), then `docker compose up -d` (to restart). |
 | VM was reclaimed | Create the VM again from Step 2 — deploy.sh will get it running again in 15 min. |
 | Seeing a charge? | Oracle Console → Billing → Cost Analysis — Always Free resources should show **0.00**. If something paid shows up, delete it at once (you probably created a paid resource by mistake). |
 

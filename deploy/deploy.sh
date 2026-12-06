@@ -5,7 +5,8 @@
 #     bash deploy/deploy.sh
 #
 # First run: installs Docker, creates deploy/.env, generates a random
-# API_TOKEN, then STOPS and asks you to fill in DOMAIN + GEMINI_API_KEY.
+# API_TOKEN, then STOPS and asks you to fill in DOMAIN + an API key for
+# your brain provider (GEMINI_API_KEY by default).
 # Second run (after you edited .env): builds, starts everything, installs
 # the systemd unit (auto-start on boot) and the keep-alive cron.
 #
@@ -51,15 +52,27 @@ fi
 
 # --- 3. Check required values ---------------------------------------------
 DOMAIN="$(grep '^DOMAIN=' "$ENV_FILE" | cut -d= -f2- | tr -d '[:space:]' || true)"
-GEMINI_KEY="$(grep '^GEMINI_API_KEY=' "$ENV_FILE" | cut -d= -f2- | tr -d '[:space:]' || true)"
+# Any one brain-provider key is enough (GEMINI_API_KEY is the default
+# provider; set MODEL_PROVIDER in .env to use another one).
+PROVIDER_KEY=""
+for var in GEMINI_API_KEY GROQ_API_KEY OPENROUTER_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY; do
+    val="$(grep "^$var=" "$ENV_FILE" | cut -d= -f2- | tr -d '[:space:]' || true)"
+    if [ -n "$val" ]; then
+        PROVIDER_KEY="$val"
+        break
+    fi
+done
 
-if [ -z "$DOMAIN" ] || [ -z "$GEMINI_KEY" ]; then
+if [ -z "$DOMAIN" ] || [ -z "$PROVIDER_KEY" ]; then
     echo
     echo "First, fill in these 2 things in deploy/.env:"
     echo "  1. DOMAIN= — from your VM's public IP, e.g.:"
     echo "       DOMAIN=123.45.67.89.nip.io"
     echo "     (To see your public IP: curl -s ifconfig.me)"
-    echo "  2. GEMINI_API_KEY= — free key from aistudio.google.com"
+    echo "  2. An API key for your brain provider — easiest is"
+    echo "     GEMINI_API_KEY= (free key from aistudio.google.com)."
+    echo "     Groq/OpenRouter (free) and Claude/ChatGPT (paid) keys"
+    echo "     also work — see .env.example."
     echo
     echo "Open the file:  nano $ENV_FILE"
     echo "Then run this script again:  bash deploy/deploy.sh"
