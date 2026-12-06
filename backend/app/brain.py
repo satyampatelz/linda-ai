@@ -1,19 +1,45 @@
 """Model router — the agent's brain.
 
-One provider: Google Gemini's free-tier API via plain HTTPS (httpx).
-The API key lives in .env (GEMINI_API_KEY) and is set from the Settings
-screen in the app. An internet connection is needed for the brain.
+Multi-provider (BYOK): the provider picked in Settings decides which
+API answers — Google Gemini (default, free tier), Groq, OpenRouter,
+Anthropic Claude or OpenAI ChatGPT. Every provider runs the SAME agent
+flow: the same system prompt and the same JSON tool-call contract, so
+switching brains never changes what the agent can do, only which
+model answers.
+
+  * Groq / OpenRouter / OpenAI: OpenAI-compatible chat completions
+    (POST {base}/chat/completions, Bearer key, messages as-is).
+  * Claude: the native Messages API (POST /v1/messages, x-api-key
+    header, system prompt as a top-level field, max_tokens required).
+  * Gemini: the existing generateContent path, untouched in behaviour
+    (404 model fallback + nudged retry for empty replies).
+
+API shapes verified against the providers' docs, Dec 2026. Keys live
+in .env (see config.py) and are never logged or printed.
 """
 import logging
 import time
 
 import httpx
 
-from .config import settings
+from .config import PROVIDERS, settings
 
 logger = logging.getLogger("linda.brain")
 
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+
+# OpenAI-compatible chat-completion bases ("/chat/completions" is
+# appended by the adapter). Module-level so tests can point them at a
+# local stub server, like GEMINI_API_URL.
+GROQ_API_BASE_URL = "https://api.groq.com/openai/v1"
+OPENROUTER_API_BASE_URL = "https://openrouter.ai/api/v1"
+OPENAI_API_BASE_URL = "https://api.openai.com/v1"
+ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
+# Pinned API version for Claude's Messages API (the documented value).
+ANTHROPIC_VERSION = "2023-06-01"
+# Claude requires a max_tokens ceiling on every call; 4096 leaves room
+# for the agent's JSON tool calls without runaway cost.
+ANTHROPIC_MAX_TOKENS = 4096
 
 # If the configured Gemini model id is gone (404 — Google retires free-tier
 # model ids from time to time), try these known free-tier ids next, in
@@ -54,25 +80,163 @@ def chat(messages: list, temperature: float = 0.2, timeout: int = 180) -> str:
 
 
 def _chat_once(messages: list, temperature: float, timeout: int) -> str:
-    return _chat_gemini(messages, temperature, timeout=90)
+    provider = settings.provider
+    if provider == "gemini":
+        # The Gemini path keeps its own 90s timeout + fallbacks.
+        return _chat_gemini(messages, temperature, timeout=90)
+    if provider == "anthropic":
+        return _chat_anthropic(messages, temperature, timeout)
+    # Groq / OpenRouter / OpenAI all speak OpenAI chat completions.
+    base = {
+        "groq": GROQ_API_BASE_URL,
+        "openrouter": OPENROUTER_API_BASE_URL,
+        "openai": OPENAI_API_BASE_URL,
+    }[provider]
+    return _chat_openai_compatible(
+        messages, temperature, timeout, base_url=base, provider=provider)
 
 
 def describe() -> str:
     """Human-readable description of the active brain, for the UI status line."""
-    return f"Gemini ({settings.gemini_model})"
+    return f"{settings.provider_label()} ({settings.active_model()})"
+
+
+def _provider_key_or_raise(provider: str) -> str:
+    """The saved key for a provider, or a clean BrainError when unset."""
+    key = settings.key_for(provider)
+    if key:
+        return key
+    label = settings.provider_label(provider)
+    hint = PROVIDERS[provider]["key_hint"]
+    raise BrainError(
+        f"The {label} API key is not set. Open Settings (⚙️) in the app, "
+        f"pick {label}, and add a key — get one at {hint}."
+    )
+
+
+def _http_error(provider: str, status: int, body: str = "") -> BrainError:
+    """Map an HTTP failure to a user-facing BrainError.
+
+    401/403 = the key is wrong (never retry); 404 = the model id is
+    gone (never retry); 429/5xx = transient (worth one retry).
+    """
+    label = settings.provider_label(provider)
+    if status in (401, 403):
+        return BrainError(
+            f"The {label} key looks wrong (auth failed). Enter the "
+            f"correct key in Settings (⚙️) — get one at "
+            f"{PROVIDERS[provider]['key_hint']}."
+        )
+    if status == 404:
+        return BrainError(
+            f"{label} couldn't find the model '{settings.model_for(provider)}'. "
+            "In Settings (⚙️), change the model name to one that "
+            f"{label} currently offers."
+        )
+    if status == 429:
+        return BrainError(
+            f"{label} rate limit hit (quota used up). Try again in a "
+            "little while.",
+            transient=True,
+        )
+    if status >= 500:
+        return BrainError(
+            f"{label} server error ({status}). Try again in a little while.",
+            transient=True,
+        )
+    if status == 400:
+        return BrainError(
+            f"{label} rejected the request (400). The model or the "
+            "request shape may not be supported — check the model "
+            "name in Settings (⚙️)."
+        )
+    logger.warning("%s unexpected status %s: %s", label, status, body[:300])
+    return BrainError(
+        f"{label} error {status}. Try again in a little while.")
+
+
+def _post_json(url: str, headers: dict, payload: dict, timeout: int,
+               provider: str) -> dict:
+    """One POST with the shared transport error mapping.
+
+    Raises BrainError (transient on connect/timeout/5xx). Never logs
+    headers — they carry the API key.
+    """
+    try:
+        # trust_env=False: ignore proxy env vars — a malformed NO_PROXY
+        # entry (e.g. bracketed IPv6) otherwise crashes Client
+        # construction before any request (same reason as Gemini).
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
+            resp = client.post(url, headers=headers, json=payload)
+    except httpx.ConnectError:
+        raise BrainError(
+            f"Couldn't connect to the {settings.provider_label(provider)} "
+            "API. Check your internet.",
+            transient=True,
+        )
+    except httpx.TimeoutException:
+        raise BrainError(
+            f"The {settings.provider_label(provider)} API took too long "
+            "to reply (timeout).",
+            transient=True,
+        )
+    except BrainError:
+        raise
+    except Exception:  # noqa: BLE001 — any transport/config error, cleanly
+        logger.exception("%s transport error", provider)
+        raise BrainError(
+            f"An error occurred while talking to the "
+            f"{settings.provider_label(provider)} API. Check your "
+            "internet and try again.",
+            transient=True,
+        )
+    if resp.status_code != 200:
+        raise _http_error(provider, resp.status_code, resp.text)
+    try:
+        return resp.json()
+    except ValueError:
+        return {}
 
 
 def test_key(timeout: int = 15):
-    """One tiny Gemini call to check the saved key (Settings "Test key").
+    """One tiny call to check the saved key of the ACTIVE provider
+    (Settings "Test key"). Returns (ok, message): ok is True only
+    when the provider accepts the key; the message is always plain
+    English for the UI. Never raises."""
+    return test_provider(settings.provider, timeout=timeout)
 
-    Uses the models-list endpoint — validates the key without spending
-    generation quota. Returns (ok, message): ok is True only when
-    Google accepts the key; the message is always plain English for
-    the UI. Never raises.
+
+def test_provider(provider: str, timeout: int = 15):
+    """Check one provider's SAVED key. Returns (ok, message), never
+    raises. provider must be a known id; anything else is a plain
+    "unknown provider" result, not a crash.
+
+    Gemini / Groq / OpenRouter / OpenAI are tested with a models-list
+    call (validates the key without spending generation quota).
+    Claude has no key-check-only endpoint we can rely on, so it gets
+    one tiny real call (a one-word reply, a few tokens).
     """
-    if not settings.gemini_api_key:
-        return False, ("Gemini API key not set — paste a free key above "
-                       "and Save first (aistudio.google.com).")
+    provider = (provider or "").strip().lower()
+    if provider not in PROVIDERS:
+        return False, f"Unknown provider: {provider}."
+    label = settings.provider_label(provider)
+    key = settings.key_for(provider)
+    if not key:
+        return False, (f"{label} API key not set — pick {label} in "
+                       f"Settings, paste a key (get one at "
+                       f"{PROVIDERS[provider]['key_hint']}) and Save first.")
+    try:
+        if provider == "gemini":
+            return _test_gemini_key(timeout)
+        if provider == "anthropic":
+            return _test_anthropic_key(timeout)
+        return _test_openai_compatible_key(provider, timeout)
+    except Exception:  # noqa: BLE001 — any transport error, cleanly
+        return False, f"Couldn't connect to {label} — check your internet."
+
+
+def _test_gemini_key(timeout: int):
+    """Models-list call — validates the Gemini key, no generation quota."""
     try:
         # trust_env=False for the same reason as the chat call: a
         # malformed proxy env var must not crash the request.
@@ -93,6 +257,163 @@ def test_key(timeout: int = 15):
         return False, ("The key is accepted, but the free-tier quota is "
                        "used up right now — try again in a little while.")
     return False, f"Google replied: HTTP {resp.status_code} — try again in a little while."
+
+
+def _test_openai_compatible_key(provider: str, timeout: int):
+    """Models-list call for Groq / OpenRouter / OpenAI (Bearer key)."""
+    base = {
+        "groq": GROQ_API_BASE_URL,
+        "openrouter": OPENROUTER_API_BASE_URL,
+        "openai": OPENAI_API_BASE_URL,
+    }[provider]
+    label = settings.provider_label(provider)
+    try:
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
+            resp = client.get(
+                f"{base}/models",
+                headers={"Authorization": f"Bearer {settings.key_for(provider)}"},
+            )
+    except Exception:  # noqa: BLE001 — any transport error, cleanly
+        return False, f"Couldn't connect to {label} — check your internet."
+    if resp.status_code == 200:
+        return True, f"Key works — model: {settings.model_for(provider)}."
+    if resp.status_code in (400, 401, 403):
+        return False, (f"Key rejected by {label} (auth failed) — paste "
+                       f"the full key again, or make a new key at "
+                       f"{PROVIDERS[provider]['key_hint']}.")
+    if resp.status_code == 429:
+        return False, (f"The key is accepted, but {label}'s quota is "
+                       "used up right now — try again in a little while.")
+    return False, (f"{label} replied: HTTP {resp.status_code} — try "
+                   "again in a little while.")
+
+
+def _test_anthropic_key(timeout: int):
+    """One tiny Claude call (one-word reply) — the only reliable
+    key check for Anthropic. Costs a few tokens."""
+    try:
+        data = _post_json(
+            ANTHROPIC_API_URL,
+            headers={
+                "x-api-key": settings.anthropic_api_key,
+                "anthropic-version": ANTHROPIC_VERSION,
+            },
+            payload={
+                "model": settings.anthropic_model,
+                "max_tokens": 8,
+                "messages": [{"role": "user",
+                              "content": "Reply with the single word OK."}],
+            },
+            timeout=timeout,
+            provider="anthropic",
+        )
+    except BrainError as e:
+        # _http_error already wrote a plain-English message; a wrong
+        # key is a test result, not a crash — report it as one.
+        return False, str(e)
+    text = _anthropic_reply_text(data)
+    if text is not None:
+        return True, f"Key works — model: {settings.anthropic_model}."
+    return False, "Claude replied but with no text — try again in a little while."
+
+
+# ---------------------------------------------------------------------------
+# OpenAI-compatible chat completions (Groq / OpenRouter / OpenAI)
+# ---------------------------------------------------------------------------
+def _chat_openai_compatible(messages: list, temperature: float,
+                            timeout: int, base_url: str, provider: str) -> str:
+    key = _provider_key_or_raise(provider)
+    payload = {
+        "model": settings.model_for(provider),
+        "messages": [{"role": m.get("role"), "content": m.get("content", "")}
+                     for m in messages],
+        "temperature": temperature,
+    }
+    headers = {"Authorization": f"Bearer {key}"}
+    if provider == "openrouter":
+        # OpenRouter asks for these attribution headers; they also keep
+        # free-model requests out of the most restrictive rate tier.
+        headers["HTTP-Referer"] = "https://localhost"
+        headers["X-Title"] = "Linda"
+    data = _post_json(f"{base_url}/chat/completions", headers, payload,
+                      timeout, provider)
+    choices = data.get("choices") or []
+    content = None
+    if choices:
+        content = ((choices[0] or {}).get("message") or {}).get("content")
+    if content and str(content).strip():
+        return content
+    # A 200 with no text is a glitch, not an answer — transient, so the
+    # outer chat() retries once (same as Gemini's empty-reply retry).
+    raise BrainError(
+        f"{settings.provider_label(provider)}'s reply was empty. "
+        "Try the task again in a little while.",
+        transient=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Anthropic Claude (native Messages API)
+# ---------------------------------------------------------------------------
+def _to_anthropic_messages(messages: list):
+    """Split the system prompt out, merge consecutive same-role turns
+    (Claude requires alternating user/assistant roles)."""
+    system_text = None
+    turns = []
+    for msg in messages:
+        role = msg.get("role")
+        text = msg.get("content", "")
+        if role == "system":
+            system_text = text
+            continue
+        anthropic_role = "assistant" if role == "assistant" else "user"
+        if turns and turns[-1]["role"] == anthropic_role:
+            turns[-1]["content"] += "\n\n" + text
+        else:
+            turns.append({"role": anthropic_role, "content": text})
+    return system_text, turns
+
+
+def _anthropic_reply_text(data: dict):
+    """Join the text blocks of a Messages API response (non-text
+    blocks, e.g. tool_use, are ignored — the agent uses plain JSON
+    replies, not native tool calls). None when there is no text."""
+    blocks = data.get("content") or []
+    text = "".join(
+        b.get("text", "") for b in blocks
+        if isinstance(b, dict) and b.get("type") == "text"
+    )
+    return text if text.strip() else None
+
+
+def _chat_anthropic(messages: list, temperature: float, timeout: int) -> str:
+    key = _provider_key_or_raise("anthropic")
+    system_text, turns = _to_anthropic_messages(messages)
+    payload = {
+        "model": settings.anthropic_model,
+        "max_tokens": ANTHROPIC_MAX_TOKENS,
+        "messages": turns,
+        "temperature": temperature,
+    }
+    if system_text:
+        payload["system"] = system_text
+    data = _post_json(
+        ANTHROPIC_API_URL,
+        headers={
+            "x-api-key": key,
+            "anthropic-version": ANTHROPIC_VERSION,
+        },
+        payload=payload,
+        timeout=timeout,
+        provider="anthropic",
+    )
+    text = _anthropic_reply_text(data)
+    if text is not None:
+        return text
+    raise BrainError(
+        "Claude's reply was empty. Try the task again in a little while.",
+        transient=True,
+    )
 
 
 # ---------------------------------------------------------------------------

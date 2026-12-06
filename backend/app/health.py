@@ -18,8 +18,6 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-import httpx
-
 from .config import settings
 
 # When this process started — recorded once at import, so the Health
@@ -28,8 +26,8 @@ from .config import settings
 _PROCESS_STARTED_AT = datetime.now(timezone.utc)
 _PROCESS_STARTED_MONOTONIC = time.monotonic()
 
-_GEMINI_CACHE = {"at": 0.0, "result": None}
-_GEMINI_CACHE_TTL = 60.0
+_PROVIDER_KEY_CACHE = {"at": 0.0, "provider": None, "result": None}
+_PROVIDER_KEY_CACHE_TTL = 60.0
 
 CHECK_TIMEOUT = 5  # seconds per network check — the panel must stay snappy
 
@@ -47,54 +45,55 @@ def _check(check_id, label, status, detail="", hint=""):
 # ---------------------------------------------------------------------------
 # Individual checks
 # ---------------------------------------------------------------------------
-def check_gemini_key():
-    if not settings.gemini_api_key:
+def check_provider_key():
+    """The ACTIVE provider's key, set + valid (Settings "Test key"
+    logic, reused). The result is cached for 60 seconds so the panel
+    can be re-opened without re-hitting the provider. The check id is
+    "<provider>_key" — "gemini_key" while Gemini is the provider."""
+    from . import brain
+    from .config import PROVIDERS
+
+    provider = settings.provider
+    label = settings.provider_label()
+    check_id = f"{provider}_key"
+    check_label = f"{label} key set + valid"
+    if not settings.active_key():
         return _check(
-            "gemini_key", "Gemini key set + valid", "fail",
-            "Gemini key not set.",
-            "Add a Gemini key in Settings (⚙️) — a free key is available at "
-            "aistudio.google.com (no card needed).",
+            check_id, check_label, "fail",
+            f"{label} key not set.",
+            f"Add a {label} key in Settings (⚙️) — get one at "
+            f"{PROVIDERS[provider]['key_hint']}.",
         )
     now = time.monotonic()
-    if _GEMINI_CACHE["result"] is not None and now - _GEMINI_CACHE["at"] < _GEMINI_CACHE_TTL:
-        return _GEMINI_CACHE["result"]
-    # Tiny models-list call — validates the key without spending generation quota.
-    resp = None
-    try:
-        with httpx.Client(timeout=CHECK_TIMEOUT) as client:
-            resp = client.get(
-                "https://generativelanguage.googleapis.com/v1beta/models",
-                params={"key": settings.gemini_api_key, "pageSize": 1},
-            )
-    except Exception:  # noqa: BLE001
-        pass
-    if resp is None:
+    cached = _PROVIDER_KEY_CACHE["result"]
+    if (cached is not None
+            and _PROVIDER_KEY_CACHE["provider"] == provider
+            and now - _PROVIDER_KEY_CACHE["at"] < _PROVIDER_KEY_CACHE_TTL):
+        return cached
+    # Reuse the brain's key test: one tiny call, plain-English result.
+    ok, message = brain.test_provider(provider, timeout=CHECK_TIMEOUT)
+    if ok:
         result = _check(
-            "gemini_key", "Gemini key set + valid", "fail",
-            "Couldn't connect to Google.",
-            "Check your internet, then open Status again.",
-        )
-    elif resp.status_code == 200:
-        result = _check(
-            "gemini_key", "Gemini key set + valid", "ok",
-            f"Key is valid, model: {settings.gemini_model}.",
-        )
-    elif resp.status_code in (400, 401, 403):
-        result = _check(
-            "gemini_key", "Gemini key set + valid", "fail",
-            "Key rejected (auth failed).",
-            "Enter the correct key in Settings (⚙️) — you can make a new "
-            "free key at aistudio.google.com.",
+            check_id, check_label, "ok",
+            f"Key is valid, model: {settings.active_model()}.",
         )
     else:
         result = _check(
-            "gemini_key", "Gemini key set + valid", "fail",
-            f"Google replied: HTTP {resp.status_code}.",
-            "Open Status again in a little while.",
+            check_id, check_label, "fail",
+            message,
+            f"Check the {label} key in Settings (⚙️) — get a new key at "
+            f"{PROVIDERS[provider]['key_hint']}.",
         )
-    _GEMINI_CACHE["at"] = now
-    _GEMINI_CACHE["result"] = result
+    _PROVIDER_KEY_CACHE["at"] = now
+    _PROVIDER_KEY_CACHE["provider"] = provider
+    _PROVIDER_KEY_CACHE["result"] = result
     return result
+
+
+def check_gemini_key():
+    """Backwards-compatible name — the provider check above covers
+    Gemini too when Gemini is the active provider."""
+    return check_provider_key()
 
 
 def check_git():
@@ -283,7 +282,7 @@ def check_workspace_writable():
 def run_all_checks() -> dict:
     """Run every check. Never raises — a broken check reports 'fail'."""
     checks = []
-    for fn in (check_gemini_key, check_git, check_chromium,
+    for fn in (check_provider_key, check_git, check_chromium,
                check_workspace_writable, check_gmail,
                check_whatsapp_autoreply,
                check_instagram_autoreply):
@@ -297,8 +296,10 @@ def run_all_checks() -> dict:
     failed = [c for c in checks if c["status"] == "fail"]
     return {
         "all_ok": not failed,
-        "provider": "gemini",
-        "model": settings.gemini_model,
+        "provider": settings.provider,
+        "provider_label": settings.provider_label(),
+        "model": settings.active_model(),
+        "provider_key_set": bool(settings.active_key()),
         "gemini_key_set": bool(settings.gemini_api_key),
         "uptime_seconds": int(time.monotonic() - _PROCESS_STARTED_MONOTONIC),
         "started_at": _PROCESS_STARTED_AT.isoformat(),

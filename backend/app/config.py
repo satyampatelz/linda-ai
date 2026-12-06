@@ -45,12 +45,96 @@ load_dotenv(ENV_PATH)
 # (v0.7) — they come only from .env, and auto-reply is switched ON/OFF
 # by talking to Linda in chat, never from Settings.
 SETTABLE_KEYS = {
+    "provider": "MODEL_PROVIDER",
     "gemini_api_key": "GEMINI_API_KEY",
     "gemini_model": "GEMINI_MODEL",
+    "groq_api_key": "GROQ_API_KEY",
+    "groq_model": "GROQ_MODEL",
+    "openrouter_api_key": "OPENROUTER_API_KEY",
+    "openrouter_model": "OPENROUTER_MODEL",
+    "anthropic_api_key": "ANTHROPIC_API_KEY",
+    "anthropic_model": "ANTHROPIC_MODEL",
+    "openai_api_key": "OPENAI_API_KEY",
+    "openai_model": "OPENAI_MODEL",
     "approval_mode": "APPROVAL_MODE",
     "browser_headless": "BROWSER_HEADLESS",
     "max_agent_steps": "MAX_AGENT_STEPS",
 }
+
+
+# --- Brain providers (BYOK — bring your own key) -------------------------
+# The provider dropdown in Settings is the source of truth: whichever
+# provider is picked here is the one the agent talks to. Keys live only
+# in .env (via the Settings save path) — never in code, never logged.
+# "free" is honest, not a price promise: Gemini / Groq / OpenRouter all
+# have a free tier or free models; Claude / ChatGPT need paid credits.
+# Default models are real ids, verified against the providers' docs
+# Dec 2026; each can be overridden in .env (e.g. GROQ_MODEL=...).
+PROVIDERS = {
+    "gemini": {
+        "label": "Gemini",
+        "key_env": "GEMINI_API_KEY",
+        "model_env": "GEMINI_MODEL",
+        "default_model": "gemini-2.5-flash",
+        "free": True,
+        "key_hint": "aistudio.google.com → Get API key",
+    },
+    "groq": {
+        "label": "Groq",
+        "key_env": "GROQ_API_KEY",
+        "model_env": "GROQ_MODEL",
+        "default_model": "llama-3.3-70b-versatile",
+        "free": True,
+        "key_hint": "console.groq.com → API Keys",
+    },
+    "openrouter": {
+        "label": "OpenRouter",
+        "key_env": "OPENROUTER_API_KEY",
+        "model_env": "OPENROUTER_MODEL",
+        "default_model": "meta-llama/llama-3.3-70b-instruct:free",
+        "free": True,
+        "key_hint": "openrouter.ai → Keys",
+    },
+    "anthropic": {
+        "label": "Anthropic Claude",
+        "key_env": "ANTHROPIC_API_KEY",
+        "model_env": "ANTHROPIC_MODEL",
+        "default_model": "claude-sonnet-4-5",
+        "free": False,
+        "key_hint": "console.anthropic.com → API Keys",
+    },
+    "openai": {
+        "label": "OpenAI ChatGPT",
+        "key_env": "OPENAI_API_KEY",
+        "model_env": "OPENAI_MODEL",
+        "default_model": "gpt-4o-mini",
+        "free": False,
+        "key_hint": "platform.openai.com → API Keys",
+    },
+}
+
+# Key prefixes that identify a provider RELIABLY. Anything else is a
+# hint at most: a bare "sk-..." key is ambiguous (OpenAI and Groq both
+# use it), so it must never auto-pick a provider — the dropdown decides.
+_KEY_PREFIX_HINTS = (
+    ("AIza", "gemini"),
+    ("gsk_", "groq"),
+    ("sk-or-", "openrouter"),
+    ("sk-ant-", "anthropic"),
+    ("sk-proj-", "openai"),
+)
+
+
+def detect_provider_hint(key: str):
+    """Guess a provider from a pasted key's prefix, or None.
+
+    Only used to pre-fill the Settings dropdown — never to pick the
+    provider on its own. Returns None for ambiguous/unknown keys."""
+    key = (key or "").strip()
+    for prefix, provider in _KEY_PREFIX_HINTS:
+        if key.startswith(prefix):
+            return provider
+    return None
 
 
 def _int_env(name: str, default: int) -> int:
@@ -93,10 +177,20 @@ class Settings:
     # so direct assignment (tests, one-off overrides) and refresh() can
     # never disagree about which value is current.
     # The brain is Google Gemini's free-tier API (needs GEMINI_API_KEY,
-    # no card). Leftover keys in an old .env (MODEL_PROVIDER, OLLAMA_*)
-    # are simply never read, so startup can't crash on them.
+    # no card). Leftover keys in an old .env (OLLAMA_*) are simply never
+    # read, so startup can't crash on them. Other providers (Groq,
+    # OpenRouter, Claude, ChatGPT) are picked in Settings — see PROVIDERS.
+    provider = "gemini"
     gemini_api_key = ""
     gemini_model = "gemini-2.5-flash"
+    groq_api_key = ""
+    groq_model = "llama-3.3-70b-versatile"
+    openrouter_api_key = ""
+    openrouter_model = "meta-llama/llama-3.3-70b-instruct:free"
+    anthropic_api_key = ""
+    anthropic_model = "claude-sonnet-4-5"
+    openai_api_key = ""
+    openai_model = "gpt-4o-mini"
     approval_mode = "auto"
     browser_headless = True
     max_steps = 15
@@ -141,10 +235,26 @@ class Settings:
         current (environment) values.
         """
         load_dotenv(ENV_PATH, override=True)
+        provider = os.getenv("MODEL_PROVIDER", "gemini").strip().lower()
+        # An unknown provider name in .env (typo, old value) must never
+        # break startup — fall back to Gemini, the default.
+        self.provider = provider if provider in PROVIDERS else "gemini"
         self.gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
         # Free-tier model (verified Nov 2026). If Google ever rejects this id,
         # try gemini-3.8-flash or gemini-3.5-flash-lite — both also have a free tier.
         self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+        self.groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
+        self.groq_model = os.getenv(
+            "GROQ_MODEL", PROVIDERS["groq"]["default_model"])
+        self.openrouter_api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+        self.openrouter_model = os.getenv(
+            "OPENROUTER_MODEL", PROVIDERS["openrouter"]["default_model"])
+        self.anthropic_api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+        self.anthropic_model = os.getenv(
+            "ANTHROPIC_MODEL", PROVIDERS["anthropic"]["default_model"])
+        self.openai_api_key = os.getenv("OPENAI_API_KEY", "").strip()
+        self.openai_model = os.getenv(
+            "OPENAI_MODEL", PROVIDERS["openai"]["default_model"])
         # "auto" (default): every action runs immediately, no prompts.
         # "ask": external actions (git push/clone, Kaggle submit) pause and
         # wait for a one-click Approve/Reject in the UI. Nothing else is
@@ -174,13 +284,45 @@ class Settings:
             "INSTAGRAM_VERIFY_TOKEN", "").strip()
         self.instagram_app_secret = os.getenv("INSTAGRAM_APP_SECRET", "").strip()
 
+    def provider_label(self, provider: str | None = None) -> str:
+        """Display name of a provider id ("Groq"); unknown ids echo back."""
+        pid = (provider or self.provider or "gemini").strip().lower()
+        return PROVIDERS.get(pid, {}).get("label", pid)
+
+    def key_for(self, provider: str) -> str:
+        """The saved API key for a provider id ("" when none is set)."""
+        pid = (provider or "").strip().lower()
+        return getattr(self, f"{pid}_api_key", "") if pid in PROVIDERS else ""
+
+    def model_for(self, provider: str) -> str:
+        """The model id for a provider id (its default when unset)."""
+        pid = (provider or "").strip().lower()
+        if pid not in PROVIDERS:
+            return PROVIDERS["gemini"]["default_model"]
+        return getattr(self, f"{pid}_model", "") or PROVIDERS[pid]["default_model"]
+
+    def active_key(self) -> str:
+        """The saved API key for the currently selected provider."""
+        return self.key_for(self.provider)
+
+    def active_model(self) -> str:
+        """The model id for the currently selected provider."""
+        return self.model_for(self.provider)
+
     def public_dict(self) -> dict:
         """Settings safe to send to the UI — secrets are masked.
 
         No messaging fields (v0.7): messaging is controlled from chat,
         and its tokens live in .env only — the Settings UI shows neither.
+        The legacy gemini_* fields stay so older clients keep working;
+        "provider" / "model" / "key_set" describe the ACTIVE provider.
         """
-        return {
+        out = {
+            "provider": self.provider,
+            "provider_label": self.provider_label(),
+            "model": self.active_model(),
+            "key_set": bool(self.active_key()),
+            "key_masked": mask_secret(self.active_key()),
             "gemini_api_key_masked": mask_secret(self.gemini_api_key),
             "gemini_key_set": bool(self.gemini_api_key),
             "gemini_model": self.gemini_model,
@@ -188,6 +330,11 @@ class Settings:
             "browser_headless": self.browser_headless,
             "max_agent_steps": self.max_steps,
         }
+        for pid in PROVIDERS:
+            out[f"{pid}_key_set"] = bool(self.key_for(pid))
+            out[f"{pid}_key_masked"] = mask_secret(self.key_for(pid))
+            out[f"{pid}_model"] = self.model_for(pid)
+        return out
 
 
 settings = Settings()

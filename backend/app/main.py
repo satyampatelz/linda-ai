@@ -11,9 +11,11 @@ API:
   GET  /health/detailed         setup checks (Gemini, git, browser…)
   GET  /connections             WhatsApp / Instagram / Gmail status (from the same health checks)
   GET  /config                  active model/approval mode (no secrets)
-  GET  /settings                current settings (Gemini key masked)
+  GET  /settings                current settings (keys masked)
   POST /settings                save settings to .env, applied live, no restart
-  POST /settings/test-gemini    one tiny Gemini call — is the saved key valid?
+  POST /settings/test-provider  one tiny call — is the saved key valid
+                                for a provider? {"provider": "groq", ...}
+  POST /settings/test-gemini    same check, Gemini only (kept for older clients)
   POST /chat        {"message"} start a task, returns {"task_id"}
   GET  /conversations           side chats, most recently active first
   GET  /conversations/search    side chats matching ?q= (title/messages)
@@ -72,13 +74,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from . import brain, health, memory
 from .agent import redact_otp_text, run_task, task_store
 from .approvals import approvals
-from .config import (MESSAGING_CREDENTIAL_KEYS, mask_secret,
+from .config import (MESSAGING_CREDENTIAL_KEYS, PROVIDERS, mask_secret,
                      save_messaging_credentials, save_settings, settings)
 from .messaging import store as messaging_store
 from .messaging import webhooks as messaging_webhooks
@@ -297,16 +299,38 @@ class BrowserInputRequest(BaseModel):
 
 class SettingsRequest(BaseModel):
     """Partial update — only the fields present are changed. Sending
-    gemini_api_key as "" clears the stored key; omitting it keeps it."""
+    an api key as "" clears that provider's stored key; omitting it
+    keeps it. "provider" picks the active brain (gemini / groq /
+    openrouter / anthropic / openai)."""
 
+    provider: str | None = None
     gemini_api_key: str | None = None
     gemini_model: str | None = None
+    groq_api_key: str | None = None
+    groq_model: str | None = None
+    openrouter_api_key: str | None = None
+    openrouter_model: str | None = None
+    anthropic_api_key: str | None = None
+    anthropic_model: str | None = None
+    openai_api_key: str | None = None
+    openai_model: str | None = None
     approval_mode: str | None = None
     browser_headless: bool | None = None
     max_agent_steps: int | None = Field(default=None, ge=1, le=50)
     # No messaging fields (v0.7): WhatsApp/Instagram tokens live in .env
     # only, and auto-reply is switched ON/OFF by talking to Linda in
     # chat — Settings has nothing to do with messaging any more.
+
+    @field_validator("provider")
+    @classmethod
+    def _check_provider(cls, v):
+        if v is not None:
+            v = v.strip().lower()
+            if v not in PROVIDERS:
+                raise ValueError(
+                    "provider must be one of: "
+                    + ", ".join(PROVIDERS) + ".")
+        return v
 
     @field_validator("approval_mode")
     @classmethod
@@ -315,7 +339,8 @@ class SettingsRequest(BaseModel):
             raise ValueError("approval_mode must be 'auto' or 'ask'.")
         return v.strip().lower() if v is not None else None
 
-    @field_validator("gemini_model")
+    @field_validator("gemini_model", "groq_model", "openrouter_model",
+                     "anthropic_model", "openai_model")
     @classmethod
     def _check_model_name(cls, v):
         if v is not None:
@@ -326,14 +351,18 @@ class SettingsRequest(BaseModel):
                 raise ValueError("The model name can't contain spaces.")
         return v
 
-    @field_validator("gemini_api_key")
+    @field_validator("gemini_api_key", "groq_api_key", "openrouter_api_key",
+                     "anthropic_api_key", "openai_api_key")
     @classmethod
-    def _check_key(cls, v):
+    def _check_key(cls, v, info: ValidationInfo):
         if v is not None:
             v = v.strip()
             if v and (len(v) < 10 or any(ch.isspace() for ch in v)):
-                raise ValueError("The Gemini key looks wrong — paste the full "
-                                 "key (available at aistudio.google.com).")
+                label = PROVIDERS.get(
+                    info.field_name.replace("_api_key", ""),
+                    {}).get("label", "The")
+                raise ValueError(
+                    f"{label} key looks wrong — paste the full key.")
         return v
 
 
@@ -362,8 +391,9 @@ def health_basic():
         "status": "online",
         "app": settings.app_name,
         "version": settings.app_version,
-        "provider": "gemini",
-        "model": settings.gemini_model,
+        "provider": settings.provider,
+        "provider_label": settings.provider_label(),
+        "model": settings.active_model(),
         "brain": brain.describe(),
         "approval_mode": settings.approval_mode,
         "browser_headless": settings.browser_headless,
@@ -404,7 +434,8 @@ def config():
     return {
         "app": settings.app_name,
         "version": settings.app_version,
-        "provider": "gemini",
+        "provider": settings.provider,
+        "provider_label": settings.provider_label(),
         "brain": brain.describe(),
         "approval_mode": settings.approval_mode,
         "browser_headless": settings.browser_headless,
@@ -439,15 +470,40 @@ def update_settings(req: SettingsRequest):
     }
 
 
+class TestProviderRequest(BaseModel):
+    """Which provider to test — defaults to the active one."""
+
+    provider: str | None = None
+
+    @field_validator("provider")
+    @classmethod
+    def _check_provider(cls, v):
+        if v is not None:
+            v = v.strip().lower()
+            if v not in PROVIDERS:
+                raise ValueError(
+                    "provider must be one of: " + ", ".join(PROVIDERS) + ".")
+        return v
+
+
+@app.post("/settings/test-provider")
+def test_provider_key(req: TestProviderRequest | None = None):
+    """Settings "Test key" button: one tiny call with the SAVED key of
+    the given provider (or the active one when omitted). Always
+    answers 200 with {"ok", "message", "provider"} — a rejected key
+    is a test result, not a server error. Under /settings, so the
+    API-token middleware covers it on cloud servers."""
+    provider = (req.provider if req else None) or settings.provider
+    ok, message = brain.test_provider(provider)
+    return {"ok": ok, "message": message, "provider": provider}
+
+
 @app.post("/settings/test-gemini")
 def test_gemini_key():
-    """Settings "Test key" button: one tiny Gemini call with the saved
-    key (models list — no generation quota spent). Always answers 200
-    with {"ok", "message"} — a rejected key is a test result, not a
-    server error. Under /settings, so the API-token middleware covers
-    it on cloud servers."""
-    ok, message = brain.test_key()
-    return {"ok": ok, "message": message}
+    """Kept for older clients: the Gemini-only test. New clients use
+    POST /settings/test-provider."""
+    ok, message = brain.test_provider("gemini")
+    return {"ok": ok, "message": message, "provider": "gemini"}
 
 
 @app.post("/chat")
