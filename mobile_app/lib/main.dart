@@ -139,6 +139,7 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   int _tab = 0;
   bool _online = false;
+  String _providerLabel = 'Gemini'; // active brain, from /health
   Timer? _healthTimer;
 
   @override
@@ -178,12 +179,14 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _refreshHealth() async {
     try {
-      await widget.api.getHealth();
+      final health = await widget.api.getHealth();
       if (!mounted) return;
-      // Premium header: "Gemini • Online" under the name while the
+      // Premium header: "<Brain> • Online" under the name while the
       // server answers; the green Ready pill shows the same state.
       setState(() {
         _online = true;
+        _providerLabel =
+            (health['provider_label'] as String?) ?? _providerLabel;
       });
     } catch (_) {
       if (!mounted) return;
@@ -223,7 +226,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 children: [
                   const Text('Linda'),
                   Text(
-                    'Gemini • Online',
+                    _online ? '$_providerLabel • Online' : 'Offline',
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w400,
@@ -370,7 +373,7 @@ class _WelcomeTourDialogState extends State<_WelcomeTourDialog> {
     ),
     (
       '4. Settings & backup',
-      'Settings holds the Gemini key, model, dark mode, text size and '
+      'Settings holds the brain provider + key, model, dark mode, text size and '
           'notifications. Backup & restore (in the web app) downloads '
           'one file with all your chats.',
     ),

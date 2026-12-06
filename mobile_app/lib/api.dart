@@ -311,6 +311,14 @@ class HealthDetailed {
 
 class AppSettings {
   AppSettings({
+    required this.provider,
+    required this.providerLabel,
+    required this.model,
+    required this.keySet,
+    required this.keyMasked,
+    required this.providerKeySet,
+    required this.providerKeyMasked,
+    required this.providerModels,
     required this.geminiModel,
     required this.geminiKeySet,
     required this.geminiKeyMasked,
@@ -322,7 +330,46 @@ class AppSettings {
   });
 
   factory AppSettings.fromJson(Map<String, dynamic> j) {
+    final provider = (j['provider'] as String?) ?? 'gemini';
+    // Per-provider fields ("groq_key_set", ...); older servers only
+    // send the gemini_* fields, so fall back to those.
+    final keySet = (j['${provider}_key_set'] as bool?)
+        ?? (j['key_set'] as bool?)
+        ?? (j['gemini_key_set'] as bool?)
+        ?? false;
+    final keyMasked = (j['${provider}_key_masked'] as String?)
+        ?? (j['key_masked'] as String?)
+        ?? (j['gemini_api_key_masked'] as String?)
+        ?? '';
+    final model = (j['model'] as String?)
+        ?? (j['${provider}_model'] as String?)
+        ?? (j['gemini_model'] as String?)
+        ?? '';
+    // Per-provider state, so the Settings screen can switch providers
+    // without another round-trip (older servers send gemini_* only).
+    const ids = ['gemini', 'groq', 'openrouter', 'anthropic', 'openai'];
+    final providerKeySet = <String, bool>{
+      for (final id in ids)
+        id: (j['${id}_key_set'] as bool?) ?? (id == 'gemini' ? keySet : false),
+    };
+    final providerKeyMasked = <String, String>{
+      for (final id in ids)
+        id: (j['${id}_key_masked'] as String?)
+            ?? (id == 'gemini' ? keyMasked : ''),
+    };
+    final providerModels = <String, String>{
+      for (final id in ids)
+        id: (j['${id}_model'] as String?) ?? '',
+    };
     return AppSettings(
+      provider: provider,
+      providerLabel: (j['provider_label'] as String?) ?? provider,
+      model: model,
+      keySet: keySet,
+      keyMasked: keyMasked,
+      providerKeySet: providerKeySet,
+      providerKeyMasked: providerKeyMasked,
+      providerModels: providerModels,
       geminiModel: (j['gemini_model'] as String?) ?? '',
       geminiKeySet: (j['gemini_key_set'] as bool?) ?? false,
       geminiKeyMasked: (j['gemini_api_key_masked'] as String?) ?? '',
@@ -332,6 +379,18 @@ class AppSettings {
     );
   }
 
+  /// Active brain provider id ("gemini" / "groq" / "openrouter" /
+  /// "anthropic" / "openai") + its display label, model and key state.
+  final String provider;
+  final String providerLabel;
+  final String model;
+  final bool keySet;
+  final String keyMasked;
+
+  /// Per-provider key/model state for every provider id above.
+  final Map<String, bool> providerKeySet;
+  final Map<String, String> providerKeyMasked;
+  final Map<String, String> providerModels;
   final String geminiModel;
   final bool geminiKeySet;
   final String geminiKeyMasked;
@@ -565,6 +624,20 @@ class ApiClient {
 
   Future<void> updateSettings(Map<String, dynamic> values) async {
     await _post('/settings', values);
+  }
+
+  /// Settings "Test key": one tiny call with the SAVED key of a
+  /// provider. Returns (ok, message) — a rejected key is a test
+  /// result, not an exception.
+  Future<(bool, String)> testProvider(String provider) async {
+    final data = await _post(
+      '/settings/test-provider',
+      {'provider': provider},
+    ) as Map<String, dynamic>;
+    return (
+      (data['ok'] as bool?) ?? false,
+      (data['message'] as String?) ?? 'Test finished.',
+    );
   }
 
   /// Start a task in a side chat. Returns (taskId, conversationId) —
