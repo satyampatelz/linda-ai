@@ -33,10 +33,17 @@ code (asked in the user's own language) and fills it itself when the code comes
 — the user never has to type anything into the browser. A user-provided
 code is used once for the fill and never stored, logged, or echoed.
 """
+import functools
+import logging
+import queue
+import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 
 from ..config import settings
+
+logger = logging.getLogger("linda.browser")
 
 MAX_TEXT_CHARS = 8000
 
@@ -51,9 +58,96 @@ _OTP_FIELD_SELECTORS = [
 ]
 
 
+def _page_is_closed(page) -> bool:
+    """True when a real Playwright page is closed. A handle WITHOUT
+    is_closed() (a test double / fake page) counts as open — it has no
+    liveness to check, and treating it as dead would relaunch a real
+    browser underneath it. A check that itself raises also counts as
+    dead: the connection is gone."""
+    is_closed = getattr(page, "is_closed", None)
+    if is_closed is None:
+        return False
+    try:
+        return bool(is_closed())
+    except Exception:  # noqa: BLE001 — dead handle
+        return True
+
+
+def _on_browser_thread(fn):
+    """Run a BrowserSession method on the session's dedicated browser
+    thread. Playwright's sync API pins its objects to the thread that
+    created them — a call from any other thread (a uvicorn request
+    thread, an agent task thread) dies with `greenlet.error: Cannot
+    switch to a different thread`, which is exactly how the second
+    browser open used to fail. Calls already on the browser thread run
+    directly, so nested calls (fill_form -> open, user_click ->
+    _after_user_input -> live_shot) stay deadlock-free."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        return self._run(lambda: fn(self, *args, **kwargs))
+    return wrapper
+
+
+def _wrap_result(session, value):
+    """Wrap a Playwright object coming back from a dispatched call so
+    the caller can keep using it from any thread (a Locator from
+    page.locator(...), the pages list from context.pages, ...). Plain
+    values (str, bool, numbers) pass through untouched; lists/tuples
+    are wrapped element-wise."""
+    if isinstance(value, (list, tuple)):
+        wrapped = [_wrap_result(session, v) for v in value]
+        return tuple(wrapped) if isinstance(value, tuple) else wrapped
+    if type(value).__module__.split(".")[0] == "playwright":
+        return _ThreadSafeHandle(session, lambda v=value: v)
+    return value
+
+
+class _ThreadSafeHandle:
+    """Thread-safe view of one Playwright sync-API object (a Page, a
+    Context, a Locator, a Mouse, ...). Every attribute read and method
+    call is marshalled onto the session's browser thread, so code on
+    ANY thread — a uvicorn request thread, an agent task thread, a
+    test — can use the handle it got from `session._page` /
+    `session._context` without hitting Playwright's thread-pinning
+    (`greenlet.error: Cannot switch to a different thread`).
+
+    The target is re-resolved on every access through `get_target`,
+    so a handle keeps pointing at the session's CURRENT page/context
+    across close + relaunch. Dunder attributes are never dispatched
+    (copy/pickle/inspect probes must not touch the browser thread)."""
+
+    def __init__(self, session, get_target):
+        object.__setattr__(self, "_session", session)
+        object.__setattr__(self, "_get_target", get_target)
+
+    def __getattr__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        session = object.__getattribute__(self, "_session")
+        get_target = object.__getattribute__(self, "_get_target")
+        # Resolve once, on the browser thread, to learn whether this
+        # is a method or a plain value.
+        value = session._run(lambda: getattr(get_target(), name))
+        if callable(value):
+            def call(*args, **kwargs):
+                def do():
+                    return getattr(get_target(), name)(*args, **kwargs)
+                return _wrap_result(session, session._run(do))
+            return call
+        return _wrap_result(session, value)
+
+
 class BrowserSession:
     """One reusable Chromium window, on a persistent profile. Launched
     lazily on first use; logins survive server restarts.
+
+    Threading: ALL Playwright calls run on one dedicated browser
+    thread (see _run / _on_browser_thread). The server otherwise calls
+    into this session from many threads — uvicorn request threads for
+    /browser/*, one thread per agent task — and sharing Playwright
+    objects across them is what broke the second open. The queue also
+    serialises concurrent opens, so two simultaneous opens can't race
+    on _ensure_page.
 
     Panel mode (v0.11): the browser runs headless by default and shows
     inside the chat as a live panel. The user can take control of it
@@ -64,12 +158,215 @@ class BrowserSession:
     VIEWPORT_WIDTH = 1280
     VIEWPORT_HEIGHT = 800
 
+    # How often live.png is re-captured while a page is open, so the
+    # panel's 700 ms poll shows a fresh frame even while the agent is
+    # thinking (no browser step) or the user is driving.
+    LIVE_SHOT_INTERVAL_S = 2.0
+
     def __init__(self):
-        self._playwright = None
-        self._context = None
-        self._page = None
+        # The REAL handles live in *_impl and are only ever touched on
+        # the browser thread. `_page` / `_context` below are properties
+        # returning a cached _ThreadSafeHandle, so outside code (the
+        # panel endpoints, tests) can hold and use them from any thread.
+        self._playwright_impl = None
+        self._context_impl = None
+        self._page_impl = None
+        self._page_proxy = None
+        self._page_proxy_impl = None
+        self._context_proxy = None
+        self._context_proxy_impl = None
         # True while the user is driving the browser from the chat panel.
         self._user_controlled = False
+        # Dedicated browser thread (started lazily on first use) + its
+        # work queue. _browser_thread_id is the thread Playwright's
+        # objects belong to; _run() uses it to skip the queue when
+        # already on that thread.
+        self._browser_thread = None
+        self._browser_thread_id = None
+        self._browser_queue = queue.Queue()
+        self._browser_thread_lock = threading.Lock()
+        self._refresher_thread = None
+
+    # -- thread-safe handle properties -------------------------------
+    # `session._page` / `session._context` return the SAME proxy object
+    # while the underlying handle is unchanged (callers may compare
+    # with `is`), and None once the browser is closed. Assigning a
+    # handle (a test double, or None to clear) stores it as the impl.
+    @property
+    def _page(self):
+        impl = self._page_impl
+        if impl is None:
+            self._page_proxy = None
+            self._page_proxy_impl = None
+            return None
+        if self._page_proxy is None or self._page_proxy_impl is not impl:
+            self._page_proxy = _ThreadSafeHandle(
+                self, lambda: self._page_impl)
+            self._page_proxy_impl = impl
+        return self._page_proxy
+
+    @_page.setter
+    def _page(self, value):
+        self._page_impl = value
+        self._page_proxy = None
+        self._page_proxy_impl = None
+
+    @property
+    def _context(self):
+        impl = self._context_impl
+        if impl is None:
+            self._context_proxy = None
+            self._context_proxy_impl = None
+            return None
+        if (self._context_proxy is None
+                or self._context_proxy_impl is not impl):
+            self._context_proxy = _ThreadSafeHandle(
+                self, lambda: self._context_impl)
+            self._context_proxy_impl = impl
+        return self._context_proxy
+
+    @_context.setter
+    def _context(self, value):
+        self._context_impl = value
+        self._context_proxy = None
+        self._context_proxy_impl = None
+
+    # -- dedicated browser thread -------------------------------------
+    def _run(self, fn):
+        """Run fn() on the browser thread and return its result (or
+        raise its exception in the caller)."""
+        if threading.get_ident() == self._browser_thread_id:
+            return fn()
+        self._ensure_browser_thread()
+        fut = Future()
+        self._browser_queue.put((fn, fut))
+        return fut.result()
+
+    def _ensure_browser_thread(self):
+        if (self._browser_thread is not None
+                and self._browser_thread.is_alive()):
+            return
+        with self._browser_thread_lock:
+            if (self._browser_thread is not None
+                    and self._browser_thread.is_alive()):
+                return
+            self._browser_thread = threading.Thread(
+                target=self._browser_thread_main, name="linda-browser",
+                daemon=True)
+            self._browser_thread.start()
+            if (self._refresher_thread is None
+                    or not self._refresher_thread.is_alive()):
+                self._refresher_thread = threading.Thread(
+                    target=self._live_shot_refresher,
+                    name="linda-browser-shot", daemon=True)
+                self._refresher_thread.start()
+
+    def _browser_thread_main(self):
+        self._browser_thread_id = threading.get_ident()
+        while True:
+            fn, fut = self._browser_queue.get()
+            try:
+                fut.set_result(fn())
+            except BaseException as e:  # noqa: BLE001 — must reach caller
+                fut.set_exception(e)
+
+    def _live_shot_refresher(self):
+        """Re-capture live.png every couple of seconds while a page is
+        open. The panel polls /browser/shot, but the file itself used
+        to change only on browser steps — so while the agent thought or
+        waited, the panel sat on a stale frame. The shot goes through
+        the browser queue, so it serialises behind any step in flight
+        instead of fighting it."""
+        while True:
+            time.sleep(self.LIVE_SHOT_INTERVAL_S)
+            try:
+                if self._page_impl is None:
+                    continue
+                self._run(self._refresh_live_shot_if_open)
+            except Exception:  # noqa: BLE001 — decoration only, never die
+                pass
+
+    def _refresh_live_shot_if_open(self):
+        """Screenshot, but only when a live page actually exists. Runs
+        on the browser thread (submitted via _run)."""
+        page = self._page_impl
+        if page is None:
+            return False
+        if _page_is_closed(page):
+            return False
+        if type(page).__module__.split(".")[0] != "playwright":
+            # A test double, not a real browser page: the panel has
+            # nothing live to show for it, and a refresher left behind
+            # by a finished test must never scribble fake bytes into
+            # live.png while other tests run.
+            return False
+        return self.live_shot()
+
+    def _live_shot_path(self) -> Path:
+        return settings.workspace_dir / "screenshots" / "live.png"
+
+    def _reset_handles(self):
+        """Drop the Playwright handles, best-effort, and forget them.
+        Only ever called on the browser thread (from _ensure_page /
+        close), so the calls below can't hit the thread-pinning error.
+        Failures are logged, not swallowed silently — a close that
+        silently failed used to leave Chromium alive, and the next
+        launch then hit the profile lock."""
+        if self._context_impl is not None:
+            try:
+                self._context_impl.close()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Could not close browser context: %s", e)
+        if self._playwright_impl is not None:
+            try:
+                self._playwright_impl.stop()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Could not stop Playwright: %s", e)
+        self._playwright_impl = None
+        self._context_impl = None
+        self._page_impl = None
+
+    def _leftover_chromium_pids(self):
+        """PIDs of Chromium processes still holding this profile dir
+        (Linux /proc scan; empty elsewhere). Used after close() to
+        verify the browser really went away."""
+        try:
+            profile = str(self.profile_dir)
+            found = []
+            for pid in Path("/proc").iterdir():
+                if not pid.name.isdigit():
+                    continue
+                try:
+                    cmdline = (pid / "cmdline").read_bytes()
+                except Exception:  # noqa: BLE001 — process may be gone
+                    continue
+                if profile.encode() in cmdline and b"chrome" in cmdline:
+                    found.append(int(pid.name))
+            return found
+        except Exception:  # noqa: BLE001 — /proc missing (not Linux)
+            return []
+
+    def _wait_for_browser_exit(self, timeout_s: float = 2.0):
+        """Wait briefly for leftover Chromium processes to exit after
+        close(). If one survives, the next launch can hit the profile
+        lock — say so in the log instead of failing silently."""
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            if not self._leftover_chromium_pids():
+                return
+            time.sleep(0.1)
+        logger.warning(
+            "Chromium processes still alive after close (pids %s) — "
+            "the next launch may hit the profile lock.",
+            self._leftover_chromium_pids())
+
+    def _clear_live_shot(self):
+        """Remove the stale panel frame so a closed browser never shows
+        an old page when the panel opens again."""
+        try:
+            self._live_shot_path().unlink(missing_ok=True)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("Could not clear live shot: %s", e)
 
     @property
     def profile_dir(self) -> Path:
@@ -78,27 +375,45 @@ class BrowserSession:
         return settings.data_dir / "browser-profile"
 
     def _ensure_page(self):
-        if self._page is not None:
-            return self._page
+        """Return a live page, launching Chromium if needed. Runs on
+        the browser thread only (callers are @_on_browser_thread).
+
+        A cached page is reused ONLY after a liveness check: a dead
+        page (closed window, crashed Chromium) used to be handed back
+        and the next goto died with 'Target page, context or browser
+        has been closed'. A failed launch gets one short retry — a
+        leftover Chromium can still hold the profile lock for a moment
+        after a crash or close."""
+        if self._page_impl is not None:
+            if not _page_is_closed(self._page_impl):
+                return self._page_impl
+            logger.warning("Browser page was dead — relaunching Chromium.")
+            self._reset_handles()
         from playwright.sync_api import sync_playwright
 
-        try:
-            self.profile_dir.mkdir(parents=True, exist_ok=True)
-            self._playwright = sync_playwright().start()
-            self._context = self._playwright.chromium.launch_persistent_context(
-                user_data_dir=str(self.profile_dir),
-                headless=settings.browser_headless,
-                viewport={"width": self.VIEWPORT_WIDTH,
-                          "height": self.VIEWPORT_HEIGHT},
-            )
-            pages = self._context.pages
-            self._page = pages[0] if pages else self._context.new_page()
-        except Exception as e:
-            raise RuntimeError(
-                "Could not launch Chromium. Did you run 'playwright install chromium'? "
-                f"Details: {e}"
-            )
-        return self._page
+        last_error = None
+        for attempt in (1, 2):
+            try:
+                self.profile_dir.mkdir(parents=True, exist_ok=True)
+                self._playwright_impl = sync_playwright().start()
+                self._context_impl = self._playwright_impl.chromium.launch_persistent_context(
+                    user_data_dir=str(self.profile_dir),
+                    headless=settings.browser_headless,
+                    viewport={"width": self.VIEWPORT_WIDTH,
+                              "height": self.VIEWPORT_HEIGHT},
+                )
+                pages = self._context_impl.pages
+                self._page_impl = pages[0] if pages else self._context_impl.new_page()
+                return self._page_impl
+            except Exception as e:  # noqa: BLE001 — launch can fail many ways
+                last_error = e
+                self._reset_handles()
+                if attempt == 1:
+                    time.sleep(1.0)
+        raise RuntimeError(
+            "Could not launch Chromium. Did you run 'playwright install chromium'? "
+            f"Details: {last_error}"
+        )
 
     # -- actions ------------------------------------------------------
     def _snapshot(self, page) -> str:
@@ -113,20 +428,28 @@ class BrowserSession:
             out += "\n\nLinks (first 30):\n" + "\n".join(links)
         return out
 
+    @_on_browser_thread
     def open(self, url: str) -> str:
         page = self._ensure_page()
         if not url.startswith(("http://", "https://", "file://", "data:")):
             url = "https://" + url
         page.goto(url, timeout=30000)
         page.wait_for_timeout(1200)
+        # Refresh the panel frame right away: a direct open (bookmark
+        # "reopen", /browser/open) used to leave live.png unwritten, so
+        # the panel showed nothing — or an old frame — until the agent
+        # happened to take a browser step.
+        self.live_shot()
         # Include the page snapshot: with only "Opened: <title>" the model
         # has nothing to act on and often finishes right after opening.
         return f"Opened: {page.title()} ({page.url})\n\n{self._snapshot(page)}"
 
+    @_on_browser_thread
     def read(self) -> str:
         page = self._ensure_page()
         return f"Page: {page.title()} ({page.url})\n\n{self._snapshot(page)}"
 
+    @_on_browser_thread
     def click(self, selector: str) -> str:
         page = self._ensure_page()
         # Playwright accepts CSS selectors and "text=..." out of the box.
@@ -137,6 +460,7 @@ class BrowserSession:
             f"\n\n{self._snapshot(page)}"
         )
 
+    @_on_browser_thread
     def type(self, selector: str, text: str) -> str:
         page = self._ensure_page()
         try:
@@ -147,18 +471,21 @@ class BrowserSession:
             page.keyboard.type(text)
         return f"Typed '{text[:60]}' into {selector}"
 
+    @_on_browser_thread
     def press(self, key: str) -> str:
         page = self._ensure_page()
         page.keyboard.press(key)
         page.wait_for_timeout(800)
         return f"Pressed key: {key} — now on page: {page.title()} ({page.url})"
 
+    @_on_browser_thread
     def scroll(self) -> str:
         page = self._ensure_page()
         page.mouse.wheel(0, 800)
         page.wait_for_timeout(600)
         return "Scrolled down."
 
+    @_on_browser_thread
     def screenshot(self, name: str = "shot.png") -> str:
         page = self._ensure_page()
         shots_dir = settings.workspace_dir / "screenshots"
@@ -170,20 +497,24 @@ class BrowserSession:
         page.screenshot(path=str(path))
         return f"Screenshot saved: {path}"
 
+    @_on_browser_thread
     def live_shot(self) -> bool:
         """Capture the current page to screenshots/live.png for the chat's
         live browser view (the small browser window inside the chat).
         Best-effort and silent: returns False instead of raising, because a
-        failed screenshot must never break the task."""
+        failed screenshot must never break the task. A failure is logged
+        at debug — silently returning False used to leave a stale frame
+        on the panel with no trace of why."""
         try:
-            page = self._page
+            page = self._page_impl
             if page is None:
                 return False
             shots_dir = settings.workspace_dir / "screenshots"
             shots_dir.mkdir(parents=True, exist_ok=True)
             page.screenshot(path=str(shots_dir / "live.png"))
             return True
-        except Exception:  # noqa: BLE001 — live view is decoration, not the task
+        except Exception as e:  # noqa: BLE001 — live view is decoration, not the task
+            logger.debug("live_shot failed: %s", e)
             return False
 
     # -- user control (in-chat browser panel, v0.11) -------------------
@@ -193,32 +524,42 @@ class BrowserSession:
     # polls is_user_controlled() before every browser step). Coordinates
     # are in the 1280x800 viewport space — the UI maps its displayed
     # image size onto that.
+    @_on_browser_thread
     def take_control(self) -> dict:
         """Hand the browser to the user (panel "Take control")."""
         self._user_controlled = True
         return self.live_state()
 
+    @_on_browser_thread
     def release_control(self) -> dict:
         """Give the browser back to the agent ("Give back to Linda")."""
         self._user_controlled = False
         return self.live_state()
 
     def is_user_controlled(self) -> bool:
+        # Plain attribute read on purpose: the agent's wait loop polls
+        # this often, and a bool read needs no browser-thread hop.
         return self._user_controlled
 
+    @_on_browser_thread
     def live_state(self) -> dict:
         """Panel state: is a page open, where is it, who is driving.
-        Never raises — the panel polls this every second."""
+        Never raises — the panel polls this every second. A dead page
+        reports open=False (it used to report open=True on a stale
+        handle, so the panel kept polling a shot that would never
+        refresh)."""
         state = {
-            "open": self._page is not None,
+            "open": False,
             "url": "",
             "title": "",
             "user_controlled": self._user_controlled,
         }
-        if self._page is not None:
+        if self._page_impl is not None:
             try:
-                state["url"] = self._page.url or ""
-                state["title"] = self._page.title() or ""
+                if not _page_is_closed(self._page_impl):
+                    state["open"] = True
+                    state["url"] = self._page_impl.url or ""
+                    state["title"] = self._page_impl.title() or ""
             except Exception:  # noqa: BLE001 — page may be mid-navigation
                 pass
         return state
@@ -226,11 +567,13 @@ class BrowserSession:
     def _after_user_input(self):
         """Let the page react, then refresh the panel's live frame."""
         try:
-            self._page.wait_for_timeout(350)
+            if self._page_impl is not None:
+                self._page_impl.wait_for_timeout(350)
         except Exception:  # noqa: BLE001
             pass
         self.live_shot()
 
+    @_on_browser_thread
     def user_click(self, x: float, y: float) -> str:
         """A click from the panel, in 1280x800 viewport coordinates."""
         page = self._ensure_page()
@@ -238,6 +581,7 @@ class BrowserSession:
         self._after_user_input()
         return f"Clicked at ({int(x)}, {int(y)})."
 
+    @_on_browser_thread
     def user_type(self, text: str) -> str:
         """Text typed in the panel's typing row, sent as keystrokes."""
         page = self._ensure_page()
@@ -245,6 +589,7 @@ class BrowserSession:
         self._after_user_input()
         return f"Typed {len(str(text))} characters."
 
+    @_on_browser_thread
     def user_key(self, key: str) -> str:
         """A single key from the panel (Enter, Tab, Escape, …)."""
         page = self._ensure_page()
@@ -252,6 +597,7 @@ class BrowserSession:
         self._after_user_input()
         return f"Pressed key: {key}."
 
+    @_on_browser_thread
     def user_scroll(self, dy: float) -> str:
         """Mouse-wheel scroll from the panel (dy in CSS pixels)."""
         page = self._ensure_page()
@@ -293,6 +639,7 @@ class BrowserSession:
                 continue
         return None
 
+    @_on_browser_thread
     def fill_form(self, url: str, fields: list, submit: bool = True) -> str:
         """Open a page, fill a form, optionally submit it.
 
@@ -381,6 +728,7 @@ class BrowserSession:
             pass
         return None, None
 
+    @_on_browser_thread
     def fill_otp(self, sender: str = "", minutes: int = 10,
                  code: str | None = None) -> str:
         """Fill the OTP on the current page. Two sources:
@@ -438,23 +786,22 @@ class BrowserSession:
         return (f"OTP filled ({len(code)}-digit code, {source}). Now "
                 f"click Verify/Submit, or tell me and I'll click it.")
 
+    @_on_browser_thread
     def close(self) -> str:
+        """Close the browser window. Runs on the browser thread, so the
+        context/playwright teardown happens on the thread that created
+        the objects — a close() from any other thread used to die
+        inside Playwright and get swallowed here, leaving Chromium
+        alive to block the next launch with a profile lock. After
+        closing, verify the browser process really went away and drop
+        the stale panel frame, so the panel never shows an old page
+        for a closed browser."""
         # Closing the persistent context also closes its browser; the
         # profile dir (logins/cookies) stays on disk for next time.
-        if self._context is not None:
-            try:
-                self._context.close()
-            except Exception:
-                pass
-        if self._playwright is not None:
-            try:
-                self._playwright.stop()
-            except Exception:
-                pass
-        self._playwright = None
-        self._context = None
-        self._page = None
+        self._reset_handles()
         self._user_controlled = False
+        self._wait_for_browser_exit()
+        self._clear_live_shot()
         return "Browser closed."
 
 
