@@ -147,6 +147,20 @@ def skip(name, reason):
     raise _Skipped(reason)
 
 
+def _as_stream(stub_chat):
+    """Adapt a plain stub_chat(messages, ...) to the brain.chat_stream
+    signature the agent loop calls: emit the reply via on_text (in two
+    chunks, like a real stream), then return it."""
+    def stub_stream(messages, on_text=None, temperature=0.2, timeout=180):
+        text = stub_chat(messages, temperature=temperature, timeout=timeout)
+        if on_text:
+            half = max(1, len(text) // 2)
+            on_text(text[:half])
+            on_text(text)
+        return text
+    return stub_stream
+
+
 # ---------------------------------------------------------------------------
 def test_memory():
     memory.remember("github_username", "satyampatelz")
@@ -155,6 +169,106 @@ def test_memory():
     assert ("github_username", "satyampatelz") in memory.list_memories()
     memory.log_task("t1", "test task", "ok", "done")
     assert any(t["id"] == "t1" for t in memory.recent_tasks())
+
+
+def test_memory_endpoints():
+    """Settings memory CRUD: POST saves, GET lists (with updated_at),
+    DELETE forgets; bad input is a clean 400, unknown key a 404."""
+    client = _client()
+    resp = client.post("/memory", json={
+        "key": "endpoint-fact", "value": "endpoint-value"})
+    assert resp.status_code == 200, resp.text
+    facts = {f["key"]: f for f in resp.json()["memories"]}
+    assert facts["endpoint-fact"]["value"] == "endpoint-value"
+    assert facts["endpoint-fact"]["updated_at"]
+
+    resp = client.get("/memory")
+    assert resp.status_code == 200, resp.text
+    assert any(f["key"] == "endpoint-fact" for f in resp.json()["memories"])
+
+    # Validation: empty key / empty value / over-long value -> 400.
+    assert client.post("/memory", json={
+        "key": "  ", "value": "x"}).status_code == 400
+    assert client.post("/memory", json={
+        "key": "k", "value": "  "}).status_code == 400
+    assert client.post("/memory", json={
+        "key": "k", "value": "x" * 501}).status_code == 400
+    assert client.post("/memory", json={
+        "key": "k" * 65, "value": "x"}).status_code == 400
+
+    resp = client.delete("/memory/endpoint-fact")
+    assert resp.status_code == 200, resp.text
+    assert not any(f["key"] == "endpoint-fact"
+                   for f in resp.json()["memories"])
+    assert memory.recall("endpoint-fact") is None
+    assert client.delete("/memory/endpoint-fact").status_code == 404
+
+
+def test_agent_memory_context():
+    """Saved facts reach the agent: the system prompt carries the
+    "THINGS THE USER TOLD YOU TO REMEMBER" block; after forgetting,
+    the fact is gone. memory_remember masks one-time codes."""
+    captured = {}
+
+    def stub_chat(messages, temperature=0.2, timeout=180):
+        captured["system"] = messages[0]["content"]
+        return ('{"thought": "done", "action": "finish", '
+                '"answer": "ok"}')
+
+    original = brain.chat_stream
+    brain.chat_stream = _as_stream(stub_chat)
+    try:
+        memory.remember("context-probe", "context-probe-value-123")
+        task_id = agent.task_store.create("memory context probe")
+        agent.run_task(task_id, "memory context probe")
+        assert "THINGS THE USER TOLD YOU TO REMEMBER" in captured["system"]
+        assert "context-probe: context-probe-value-123" in captured["system"]
+
+        # Forget via the tool, then the fact must leave the prompt.
+        assert agent._memory_forget("context-probe") == \
+            "Forgotten: context-probe."
+        assert agent._memory_forget("context-probe") == \
+            "Nothing saved under 'context-probe'."
+        task_id = agent.task_store.create("memory context probe 2")
+        agent.run_task(task_id, "memory context probe 2")
+        assert "context-probe-value-123" not in captured["system"]
+
+        # A one-time code can never land in long-term memory.
+        agent._memory_remember("otp-probe", "my OTP is 482916")
+        saved = memory.recall("otp-probe") or ""
+        assert "482916" not in saved, saved
+        memory.delete_memory("otp-probe")
+    finally:
+        brain.chat_stream = original
+        memory.delete_memory("context-probe")
+
+
+def test_pwa_memory_wiring():
+    """The PWA Settings has the "What Linda remembers about you"
+    section wired to /memory (list, add, delete)."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    assert "What Linda remembers about you" in html
+    assert 'id="memoryList"' in html and 'id="memoryAddBtn"' in html
+    js = (static / "app.js").read_text()
+    assert "loadMemories" in js and "renderMemories" in js
+    assert 'apiFetch("/memory"' in js
+    assert '"/memory/" + encodeURIComponent(key)' in js
+    css = (static / "style.css").read_text()
+    assert ".memory-row" in css and ".memory-add" in css
+
+
+def test_flutter_memory_wiring():
+    """The Flutter Settings has the memory section wired to /memory."""
+    api = (ROOT / "mobile_app" / "lib" / "api.dart").read_text()
+    assert "class MemoryFact" in api
+    assert "getMemories" in api and "addMemory" in api
+    assert "deleteMemory" in api
+    settings = (ROOT / "mobile_app" / "lib" / "screens"
+                / "settings_screen.dart").read_text()
+    assert "What Linda remembers about you" in settings
+    assert "_loadMemories" in settings and "_addMemory" in settings
+    assert "_deleteMemory" in settings
 
 
 def test_approvals_auto():
@@ -234,8 +348,8 @@ def test_agent_loop_with_stub_brain():
         calls["n"] += 1
         return script[min(calls["n"] - 1, len(script) - 1)]
 
-    original = brain.chat
-    brain.chat = stub_chat
+    original = brain.chat_stream
+    brain.chat_stream = _as_stream(stub_chat)
     try:
         task_id = agent.task_store.create("stub task")
         agent.run_task(task_id, "stub task: ek file likho")
@@ -245,7 +359,7 @@ def test_agent_loop_with_stub_brain():
         assert (TMP / "workspace" / "stub" / "hello.txt").read_text() == "hello from stub"
         assert len(task["steps"]) == 2
     finally:
-        brain.chat = original
+        brain.chat_stream = original
 
 
 def test_brain_gemini_unreachable():
@@ -411,7 +525,7 @@ def test_pwa_voice_wiring():
                  "Listening…", "autoSpeakEnabled"):
         assert want in js, f"app.js missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v30" in sw, "service worker cache not bumped to v30"
+    assert "linda-shell-v31" in sw, "service worker cache not bumped to v31"
     # The Flutter app declares the voice packages.
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "speech_to_text:" in pubspec, "pubspec missing speech_to_text"
@@ -664,8 +778,8 @@ def test_task_stop():
         release.wait(timeout=15)
         return '{"thought": "t", "action": "finish", "answer": "done"}'
 
-    original = brain.chat
-    brain.chat = stub_chat
+    original = brain.chat_stream
+    brain.chat_stream = _as_stream(stub_chat)
     try:
         resp = client.post("/chat", json={"message": "stop test task"})
         assert resp.status_code == 200, resp.text
@@ -689,7 +803,7 @@ def test_task_stop():
         # Unknown task id is a clean 404.
         assert client.post("/tasks/nope123/stop").status_code == 404
     finally:
-        brain.chat = original
+        brain.chat_stream = original
         release.set()
 
 
@@ -1191,10 +1305,26 @@ def test_brain_provider_agent_loop():
         def do_POST(self):
             calls["n"] += 1
             length = int(self.headers.get("Content-Length", 0))
-            self.rfile.read(length)
+            request = _json.loads(self.rfile.read(length) or b"{}")
+            text = script[min(calls["n"] - 1, len(script) - 1)]
+            if request.get("stream"):
+                # SSE chunks, like the real provider's streaming API.
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                third = max(1, len(text) // 3)
+                for piece in (text[:third], text[third:2 * third],
+                              text[2 * third:]):
+                    chunk = {"choices": [{"delta": {"content": piece}}]}
+                    self.wfile.write(
+                        f"data: {_json.dumps(chunk)}\n\n".encode())
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
             body = _json.dumps({"choices": [{"message": {
                 "role": "assistant",
-                "content": script[min(calls["n"] - 1, len(script) - 1)],
+                "content": text,
             }}]}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -1224,6 +1354,330 @@ def test_brain_provider_agent_loop():
         (brain.GROQ_API_BASE_URL, settings.provider,
          settings.groq_api_key) = orig
         server.shutdown()
+
+
+def test_brain_stream_openai_compatible():
+    """Streaming (Groq shape): SSE chunks accumulate into the full
+    reply, on_text fires per chunk with growing text, and the request
+    asks for stream:true."""
+    import json as _json
+    from http.server import BaseHTTPRequestHandler
+
+    from backend.app.config import settings
+
+    reply = ('{"thought": "stream test", "action": "finish", '
+             '"answer": "streamed hello"}')
+    seen = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            seen["request"] = _json.loads(self.rfile.read(length) or b"{}")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            quarter = max(1, len(reply) // 4)
+            for i in range(0, len(reply), quarter):
+                chunk = {"choices": [{"delta": {
+                    "content": reply[i:i + quarter]}}]}
+                self.wfile.write(f"data: {_json.dumps(chunk)}\n\n".encode())
+                self.wfile.flush()
+                time.sleep(0.02)
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+        def log_message(self, *a):
+            pass
+
+    server = _start_stub(Handler)
+    orig = (brain.GROQ_API_BASE_URL, settings.provider, settings.groq_api_key)
+    try:
+        brain.GROQ_API_BASE_URL = (
+            f"http://127.0.0.1:{server.server_address[1]}")
+        settings.provider = "groq"
+        settings.groq_api_key = "gsk-stream-test-key"
+        chunks = []
+        out = brain.chat_stream(
+            [{"role": "user", "content": "hi"}],
+            on_text=chunks.append, timeout=15)
+        assert out == reply, out
+        assert seen["request"].get("stream") is True, seen["request"]
+        assert len(chunks) >= 3, chunks
+        assert chunks[-1] == reply
+        assert all(reply.startswith(c) for c in chunks), chunks
+        assert len(chunks[0]) < len(chunks[-1])
+    finally:
+        (brain.GROQ_API_BASE_URL, settings.provider,
+         settings.groq_api_key) = orig
+        server.shutdown()
+
+
+def test_brain_stream_gemini():
+    """Streaming (Gemini shape): :streamGenerateContent?alt=sse chunks
+    accumulate; thought parts are skipped like the plain path."""
+    import json as _json
+    from http.server import BaseHTTPRequestHandler
+
+    from backend.app.config import settings
+
+    reply = ('{"thought": "gemini stream", "action": "finish", '
+             '"answer": "gemini streamed"}')
+    seen = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen["path"] = self.path
+            length = int(self.headers.get("Content-Length", 0))
+            self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            half = max(1, len(reply) // 2)
+            for piece in (reply[:half], reply[half:]):
+                chunk = {"candidates": [{"content": {"parts": [
+                    {"text": "thinking...", "thought": True},
+                    {"text": piece},
+                ]}}]}
+                self.wfile.write(f"data: {_json.dumps(chunk)}\n\n".encode())
+                self.wfile.flush()
+                time.sleep(0.02)
+
+        def log_message(self, *a):
+            pass
+
+    server = _start_stub(Handler)
+    orig = (brain.GEMINI_API_URL, settings.provider, settings.gemini_api_key,
+            settings.gemini_model)
+    try:
+        brain.GEMINI_API_URL = (
+            f"http://127.0.0.1:{server.server_address[1]}/v1beta/models")
+        settings.provider = "gemini"
+        settings.gemini_api_key = "AIzaStreamTestKey1234567890"
+        settings.gemini_model = "gemini-stream-test"
+        chunks = []
+        out = brain.chat_stream(
+            [{"role": "user", "content": "hi"}],
+            on_text=chunks.append, timeout=15)
+        assert out == reply, out
+        assert ":streamGenerateContent" in seen["path"], seen["path"]
+        assert "alt=sse" in seen["path"], seen["path"]
+        assert len(chunks) == 2 and chunks[-1] == reply, chunks
+    finally:
+        (brain.GEMINI_API_URL, settings.provider, settings.gemini_api_key,
+         settings.gemini_model) = orig
+        server.shutdown()
+
+
+def test_brain_stream_anthropic():
+    """Streaming (Claude shape): content_block_delta text_delta events
+    accumulate; other event types are ignored."""
+    import json as _json
+    from http.server import BaseHTTPRequestHandler
+
+    from backend.app.config import settings
+
+    reply = ('{"thought": "claude stream", "action": "finish", '
+             '"answer": "claude streamed"}')
+    seen = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            seen["request"] = _json.loads(self.rfile.read(length) or b"{}")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            events = [
+                {"type": "message_start", "message": {}},
+                {"type": "content_block_start", "index": 0},
+                {"type": "content_block_delta", "index": 0,
+                 "delta": {"type": "text_delta", "text": reply[:20]}},
+                {"type": "content_block_delta", "index": 0,
+                 "delta": {"type": "text_delta", "text": reply[20:]}},
+                {"type": "message_stop"},
+            ]
+            for event in events:
+                self.wfile.write(
+                    f"event: {event['type']}\n"
+                    f"data: {_json.dumps(event)}\n\n".encode())
+                self.wfile.flush()
+                time.sleep(0.02)
+
+        def log_message(self, *a):
+            pass
+
+    server = _start_stub(Handler)
+    orig = (brain.ANTHROPIC_API_URL, settings.provider,
+            settings.anthropic_api_key)
+    try:
+        brain.ANTHROPIC_API_URL = (
+            f"http://127.0.0.1:{server.server_address[1]}/v1/messages")
+        settings.provider = "anthropic"
+        settings.anthropic_api_key = "sk-ant-stream-test-key"
+        chunks = []
+        out = brain.chat_stream(
+            [{"role": "user", "content": "hi"}],
+            on_text=chunks.append, timeout=15)
+        assert out == reply, out
+        assert seen["request"].get("stream") is True, seen["request"]
+        assert len(chunks) == 2 and chunks[-1] == reply, chunks
+    finally:
+        (brain.ANTHROPIC_API_URL, settings.provider,
+         settings.anthropic_api_key) = orig
+        server.shutdown()
+
+
+def test_brain_stream_fallback():
+    """Streaming unavailable (500 before any text) -> chat_stream
+    falls back to the plain chat() call and still returns the reply."""
+    import json as _json
+    from http.server import BaseHTTPRequestHandler
+
+    from backend.app.config import settings
+
+    reply = ('{"thought": "fallback", "action": "finish", '
+             '"answer": "plain call worked"}')
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            request = _json.loads(self.rfile.read(length) or b"{}")
+            if request.get("stream"):
+                body = b"streaming is down"
+                self.send_response(500)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = _json.dumps({"choices": [{"message": {
+                "role": "assistant", "content": reply}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = _start_stub(Handler)
+    orig = (brain.GROQ_API_BASE_URL, settings.provider, settings.groq_api_key)
+    try:
+        brain.GROQ_API_BASE_URL = (
+            f"http://127.0.0.1:{server.server_address[1]}")
+        settings.provider = "groq"
+        settings.groq_api_key = "gsk-fallback-test-key"
+        out = brain.chat_stream(
+            [{"role": "user", "content": "hi"}],
+            on_text=lambda _t: None, timeout=15)
+        assert out == reply, out
+    finally:
+        (brain.GROQ_API_BASE_URL, settings.provider,
+         settings.groq_api_key) = orig
+        server.shutdown()
+
+
+def test_agent_partial_extraction():
+    """_visible_partial pulls the user-visible slice out of partial
+    JSON: answer for finish replies, thought for tool calls, escapes
+    decoded, incomplete escapes held back, nothing before the key."""
+    vp = agent._visible_partial
+    assert vp("") is None
+    assert vp('{"thou') is None
+    # Tool call: the thought streams in.
+    out = vp('{"thought": "file likh raha hoon')
+    assert out == {"kind": "thought", "text": "file likh raha hoon"}, out
+    # Finish: the answer wins once it starts.
+    out = vp('{"thought": "done", "action": "finish", "answer": "Ho gaya')
+    assert out == {"kind": "answer", "text": "Ho gaya"}, out
+    # Escapes are decoded; a split escape at the end is held back.
+    out = vp('{"action": "finish", "answer": "line1\\nline2 \\"q\\" \\')
+    assert out["text"] == 'line1\nline2 "q" ', out
+    out = vp('{"action": "finish", "answer": "A\\u0042C')
+    assert out["text"] == "ABC", out
+    out = vp('{"action": "finish", "answer": "A\\u00')
+    assert out["text"] == "A", out
+    # Fenced JSON still works (the key search is tolerant).
+    out = vp('```json\n{"thought": "plan banaya')
+    assert out == {"kind": "thought", "text": "plan banaya"}, out
+    # An OTP the model echoes mid-stream is masked, like everywhere.
+    out = vp('{"action": "finish", "answer": "Your OTP is 482916')
+    assert "482916" not in out["text"], out
+
+
+def test_agent_streaming_task():
+    """The agent loop streams: partials are published to the task
+    store while the reply arrives (thought for the tool call, answer
+    for finish), the tool still runs, and partial clears on finish."""
+    script = [
+        '{"thought": "file likhta hoon", "action": "files_write", '
+        '"args": {"path": "stream/hello.txt", "content": "streamed"}}',
+        '{"thought": "ho gaya", "action": "finish", '
+        '"answer": "Streaming task complete."}',
+    ]
+    calls = {"n": 0}
+    published = []
+
+    def stub_chat(messages, temperature=0.2, timeout=180):
+        calls["n"] += 1
+        return script[min(calls["n"] - 1, len(script) - 1)]
+
+    original_stream = brain.chat_stream
+    original_set = agent.task_store.set_partial
+
+    def recording_set(task_id, partial):
+        if partial is not None:
+            published.append(partial)
+        return original_set(task_id, partial)
+
+    brain.chat_stream = _as_stream(stub_chat)
+    agent.task_store.set_partial = recording_set
+    try:
+        task_id = agent.task_store.create("streaming task")
+        agent.run_task(task_id, "streaming task: ek file likho")
+        task = agent.task_store.get(task_id)
+        assert task["status"] == "done", task
+        assert task["result"] == "Streaming task complete."
+        assert (TMP / "workspace" / "stream" / "hello.txt").read_text() \
+            == "streamed"
+        assert task["partial"] is None, task
+        kinds = [p["kind"] for p in published]
+        assert "thought" in kinds, published
+        assert "answer" in kinds, published
+        assert any("file likhta" in p["text"] for p in published), published
+        assert any("Streaming task complete." in p["text"]
+                   for p in published), published
+    finally:
+        brain.chat_stream = original_stream
+        agent.task_store.set_partial = original_set
+
+
+def test_pwa_streaming_wiring():
+    """The PWA renders streamed partials: app.js reads task.partial,
+    renders the answer with a cursor, polls faster while streaming,
+    and the service worker cache is bumped."""
+    static = ROOT / "backend" / "static"
+    js = (static / "app.js").read_text()
+    assert "task.partial" in js
+    assert "renderPartial" in js
+    assert "stream-cursor" in js
+    assert "schedulePoll(task.partial ? 350 : 900)" in js
+    css = (static / "style.css").read_text()
+    assert ".stream-cursor" in css
+    sw = (static / "sw.js").read_text()
+    assert "linda-shell-v31" in sw, "service worker cache not bumped to v31"
+
+
+def test_flutter_streaming_wiring():
+    """The Flutter app parses task.partial and shows the streaming
+    answer in the working bubble."""
+    api = (ROOT / "mobile_app" / "lib" / "api.dart").read_text()
+    assert "partialKind" in api and "partialText" in api
+    assert "j['partial']" in api
+    chat = (ROOT / "mobile_app" / "lib" / "screens"
+            / "chat_screen.dart").read_text()
+    assert "msg.partialText" in chat
+    assert "task.partialKind == 'answer'" in chat
 
 
 def test_brain_provider_switch_persists():
@@ -1741,8 +2195,8 @@ def test_agent_loop_stop_flag():
         return ('{"thought": "t", "action": "files_write", '
                 '"args": {"path": "panel-stop/y.txt", "content": "y"}}')
 
-    original = brain.chat
-    brain.chat = stub_chat
+    original = brain.chat_stream
+    brain.chat_stream = _as_stream(stub_chat)
     try:
         task_id = agent.task_store.create("panel stop loop test")
         # A fresh task carries no stop flag.
@@ -1764,7 +2218,7 @@ def test_agent_loop_stop_flag():
         # The flag is consumed — it can't leak into the next task.
         assert not agent.task_store.stop_requested(task_id)
     finally:
-        brain.chat = original
+        brain.chat_stream = original
         release.set()
 
 
@@ -1789,8 +2243,8 @@ def test_stop_feedback_message():
                 '"args": {"path": "stop-feedback/second.txt", '
                 '"content": "second"}}')
 
-    original = brain.chat
-    brain.chat = stub_chat
+    original = brain.chat_stream
+    brain.chat_stream = _as_stream(stub_chat)
     try:
         task_id = agent.task_store.create("stop feedback test")
         thread = threading.Thread(
@@ -1814,7 +2268,7 @@ def test_stop_feedback_message():
         # Must say nothing else was run.
         assert "Nothing else was run" in result, result
     finally:
-        brain.chat = original
+        brain.chat_stream = original
         release.set()
 
 
@@ -1841,8 +2295,8 @@ def test_browser_stop_endpoint():
         release.wait(timeout=15)
         return '{"thought": "t", "action": "finish", "answer": "done"}'
 
-    original = brain.chat
-    brain.chat = stub_chat
+    original = brain.chat_stream
+    brain.chat_stream = _as_stream(stub_chat)
     try:
         resp = client.post("/chat", json={"message": "browser stop test"})
         assert resp.status_code == 200, resp.text
@@ -1863,7 +2317,7 @@ def test_browser_stop_endpoint():
         assert task is not None and task["status"] == "stopped", task
         assert "Task stopped" in (task["result"] or ""), task
     finally:
-        brain.chat = original
+        brain.chat_stream = original
         release.set()
 
 
@@ -1889,7 +2343,7 @@ def test_browser_panel_buttons_wiring():
     for want in (".btn-open", ".btn-stop-task"):
         assert want in css, f"style.css missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v30" in sw, "service worker cache not bumped to v30"
+    assert "linda-shell-v31" in sw, "service worker cache not bumped to v31"
     dart = "".join(
         p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
     )
@@ -2194,6 +2648,66 @@ def test_messaging_autoreply_engine():
         (settings.whatsapp_token,
          settings.whatsapp_phone_number_id) = orig
         store.set_platform_enabled("whatsapp", orig_enabled)
+
+
+def test_messaging_send_ignores_proxy_env():
+    """Real send_text calls (WhatsApp + Instagram) against a local stub
+    Meta server, with a bracketed-IPv6 NO_PROXY entry in the env.
+    httpx with trust_env=True crashes Client construction on that
+    ("Invalid port: ':1]'") — the messaging clients must pass
+    trust_env=False like brain.py does. Regression test: before the
+    fix, every send died before any request was made."""
+    import json as _json
+    from http.server import BaseHTTPRequestHandler
+
+    from backend.app.messaging import instagram, whatsapp
+
+    sent = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            body = _json.loads(self.rfile.read(length) or b"{}")
+            sent.append((self.path, body))
+            if body.get("messaging_product"):
+                payload = {"messages": [{"id": "wamid.stub1"}]}
+            else:
+                payload = {"message_id": "mid.stub1"}
+            data = _json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *a):
+            pass
+
+    server = _start_stub(Handler)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    orig = (whatsapp.GRAPH_BASE, instagram.GRAPH_BASE,
+            os.environ.get("NO_PROXY"), os.environ.get("no_proxy"))
+    try:
+        whatsapp.GRAPH_BASE = base
+        instagram.GRAPH_BASE = base
+        # The exact shape that crashed httpx client construction.
+        os.environ["NO_PROXY"] = "localhost,127.0.0.1,[::1]"
+        os.environ["no_proxy"] = "localhost,127.0.0.1,[::1]"
+        assert whatsapp.send_text("919999999999", "hello",
+                                  "tok", "12345") == "wamid.stub1"
+        assert instagram.send_text("IGUSER1", "hi",
+                                   "tok", "67890") == "mid.stub1"
+        assert len(sent) == 2, sent
+        assert sent[0][1]["text"]["body"] == "hello"
+        assert sent[1][1]["message"]["text"] == "hi"
+    finally:
+        whatsapp.GRAPH_BASE, instagram.GRAPH_BASE = orig[0], orig[1]
+        for name, value in (("NO_PROXY", orig[2]), ("no_proxy", orig[3])):
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        server.shutdown()
 
 
 def test_messaging_webhook_end_to_end():
@@ -2667,6 +3181,10 @@ def test_gmail_otp_extraction():
     assert extract_otp("Your code for 2024 is ready.") is None
     # Long numbers (order ids) are not grabbed by the fallback.
     assert extract_otp("Order 123456789012 confirmed.") is None
+    # "code" inside another word ("decode") is not a keyword — the
+    # digits after it must not be grabbed. (4 digits, so the bare
+    # 6-digit fallback can't mask the regression.)
+    assert extract_otp("Please decode the QR 1234 to continue.") is None
 
 
 def test_gmail_find_otp_window():
@@ -2985,8 +3503,8 @@ def test_otp_code_redaction():
         calls["n"] += 1
         return script[0]
 
-    original = brain.chat
-    brain.chat = stub_chat
+    original = brain.chat_stream
+    brain.chat_stream = _as_stream(stub_chat)
     try:
         task_id2 = task_store.create(redact_otp_text("482916"))
         agent.run_task(task_id2, "482916")
@@ -2997,7 +3515,7 @@ def test_otp_code_redaction():
             assert "482916" not in (row["task"] or ""), row
             assert "482916" not in (row["result"] or ""), row
     finally:
-        brain.chat = original
+        brain.chat_stream = original
 
 
 def test_sms_otp_prompt():
@@ -3520,7 +4038,7 @@ def test_pwa_header_logo():
     assert ".logo {" in css and "object-fit: cover" in css, \
         "style.css .logo is not image-ready"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v30" in sw, "service worker cache not bumped to v30"
+    assert "linda-shell-v31" in sw, "service worker cache not bumped to v31"
     dart = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
     assert "Image.asset(" in dart and "'assets/icon.png'" in dart, \
         "Flutter LindaLogo does not use the app icon asset"
@@ -4164,7 +4682,7 @@ def test_pwa_install_splash():
         assert want in css, f"style.css missing {want}"
     # The service worker cache is bumped to v30 with this batch.
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v30" in sw, "service worker cache not bumped to v30"
+    assert "linda-shell-v31" in sw, "service worker cache not bumped to v31"
 
 
 def test_pwa_health_panel():
@@ -4319,7 +4837,7 @@ def test_service_worker_never_caches_api():
     old handler cached GET /browser/bookmarks at first load, so after
     adding a bookmark and reloading, the list still showed empty."""
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v30" in sw, "service worker cache not bumped to v30"
+    assert "linda-shell-v31" in sw, "service worker cache not bumped to v31"
     for want in ("isShell", "SHELL_FILES.indexOf(url.pathname)",
                  "event.respondWith(fetch(event.request))"):
         assert want in sw, f"sw.js missing {want}"
@@ -4354,7 +4872,7 @@ def test_pwa_backup():
     assert "function backupMsg(text, isError)" in js, \
         "app.js missing the backupMsg helper"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v30" in sw, "service worker cache not bumped to v30"
+    assert "linda-shell-v31" in sw, "service worker cache not bumped to v31"
 
 
 def test_pwa_in_chat_search():
@@ -4520,6 +5038,10 @@ def test_pwa_browser_bookmarks():
 if __name__ == "__main__":
     print(f"Temp dir: {TMP}")
     check("memory", test_memory)
+    check("memory_endpoints", test_memory_endpoints)
+    check("agent_memory_context", test_agent_memory_context)
+    check("pwa_memory_wiring", test_pwa_memory_wiring)
+    check("flutter_memory_wiring", test_flutter_memory_wiring)
     check("approvals_auto", test_approvals_auto)
     check("approvals_ask_approve", test_approvals_ask_approve)
     check("approvals_ask_reject", test_approvals_ask_reject)
@@ -4539,6 +5061,15 @@ if __name__ == "__main__":
           test_brain_openai_compatible_providers)
     check("brain_anthropic", test_brain_anthropic)
     check("brain_provider_agent_loop", test_brain_provider_agent_loop)
+    check("brain_stream_openai_compatible",
+          test_brain_stream_openai_compatible)
+    check("brain_stream_gemini", test_brain_stream_gemini)
+    check("brain_stream_anthropic", test_brain_stream_anthropic)
+    check("brain_stream_fallback", test_brain_stream_fallback)
+    check("agent_partial_extraction", test_agent_partial_extraction)
+    check("agent_streaming_task", test_agent_streaming_task)
+    check("pwa_streaming_wiring", test_pwa_streaming_wiring)
+    check("flutter_streaming_wiring", test_flutter_streaming_wiring)
     check("brain_provider_switch_persists",
           test_brain_provider_switch_persists)
     check("brain_wrong_key_fails_cleanly",
@@ -4573,6 +5104,8 @@ if __name__ == "__main__":
     check("messaging_signature_and_parse",
           test_messaging_signature_and_parse)
     check("messaging_autoreply_engine", test_messaging_autoreply_engine)
+    check("messaging_send_ignores_proxy_env",
+          test_messaging_send_ignores_proxy_env)
     check("messaging_webhook_end_to_end", test_messaging_webhook_end_to_end)
     check("messaging_chat_control", test_messaging_chat_control)
     check("messaging_secure_credentials", test_messaging_secure_credentials)
