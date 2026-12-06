@@ -144,9 +144,12 @@ class LindaTask {
     required this.error,
     required this.createdAt,
     required this.pendingApproval,
+    this.partialKind,
+    this.partialText,
   });
 
   factory LindaTask.fromJson(Map<String, dynamic> j) {
+    final partial = j['partial'] as Map<String, dynamic>?;
     return LindaTask(
       id: (j['id'] as String?) ?? '',
       message: (j['message'] as String?) ?? '',
@@ -162,6 +165,8 @@ class LindaTask {
           : PendingApproval.fromJson(
               j['pending_approval'] as Map<String, dynamic>,
             ),
+      partialKind: partial?['kind'] as String?,
+      partialText: partial?['text'] as String?,
     );
   }
 
@@ -174,8 +179,31 @@ class LindaTask {
   final String createdAt;
   final PendingApproval? pendingApproval;
 
+  /// The user-visible slice of the reply still streaming in:
+  /// kind "answer" (the reply text) or "thought" (the plan line).
+  /// Null when nothing is streaming (or on an older server).
+  final String? partialKind;
+  final String? partialText;
+
   bool get isFinished =>
       status == 'done' || status == 'error' || status == 'stopped';
+}
+
+/// One saved fact from GET /memory ("What Linda remembers about you").
+class MemoryFact {
+  MemoryFact({required this.key, required this.value, required this.updatedAt});
+
+  factory MemoryFact.fromJson(Map<String, dynamic> j) {
+    return MemoryFact(
+      key: (j['key'] as String?) ?? '',
+      value: (j['value'] as String?) ?? '',
+      updatedAt: (j['updated_at'] as String?) ?? '',
+    );
+  }
+
+  final String key;
+  final String value;
+  final String updatedAt;
 }
 
 class ConnectionStatus {
@@ -610,6 +638,32 @@ class ApiClient {
 
   /// WhatsApp / Instagram / Gmail connection state (GET /connections).
   /// status is "connected" | "incomplete" | "not_connected".
+  /// Saved facts (Settings "What Linda remembers about you").
+  Future<List<MemoryFact>> getMemories() async {
+    final data = await _get('/memory') as Map<String, dynamic>;
+    return ((data['memories'] as List?) ?? [])
+        .map((m) => MemoryFact.fromJson(m as Map<String, dynamic>))
+        .toList();
+  }
+
+  /// Save/update one fact; returns the refreshed list.
+  Future<List<MemoryFact>> addMemory(String key, String value) async {
+    final data = await _post('/memory', {'key': key, 'value': value})
+        as Map<String, dynamic>;
+    return ((data['memories'] as List?) ?? [])
+        .map((m) => MemoryFact.fromJson(m as Map<String, dynamic>))
+        .toList();
+  }
+
+  /// Forget one fact; returns the refreshed list.
+  Future<List<MemoryFact>> deleteMemory(String key) async {
+    final data = await _delete('/memory/${Uri.encodeComponent(key)}')
+        as Map<String, dynamic>;
+    return ((data['memories'] as List?) ?? [])
+        .map((m) => MemoryFact.fromJson(m as Map<String, dynamic>))
+        .toList();
+  }
+
   Future<List<ConnectionStatus>> getConnections() async {
     final data = await _get('/connections') as Map<String, dynamic>;
     return ((data['connections'] as List?) ?? [])
