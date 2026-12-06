@@ -160,16 +160,29 @@
       <div class="modal-body">
         <p class="modal-note">Change everything here — no need to edit any file. Applies as soon as you save, no restart needed.</p>
 
+        <div class="modal-section">Brain</div>
         <label class="field">
-          <span class="field-label">Gemini API key</span>
-          <input id="setGeminiKey" type="password" placeholder="No key set yet" autocomplete="off">
-          <span class="field-hint">Linda's brain is Google Gemini (free tier, needs internet). Free key: <b>aistudio.google.com</b> → Get API key (no card needed). Leave blank to keep the current key.</span>
+          <span class="field-label">Brain provider</span>
+          <select id="setProvider">
+            <option value="gemini">Gemini — free (default)</option>
+            <option value="groq">Groq — free</option>
+            <option value="openrouter">OpenRouter — free models</option>
+            <option value="anthropic">Anthropic Claude — paid, needs credits</option>
+            <option value="openai">OpenAI ChatGPT — paid, needs credits</option>
+          </select>
+          <span class="field-hint">Pick whose key you paste below. Gemini, Groq and OpenRouter have free tiers; Claude and ChatGPT need paid credits.</span>
+        </label>
+
+        <label class="field">
+          <span class="field-label" id="providerKeyLabel">Gemini API key</span>
+          <input id="setProviderKey" type="password" placeholder="No key set yet" autocomplete="off">
+          <span class="field-hint" id="providerKeyHint">Free key: <b>aistudio.google.com</b> → Get API key (no card needed). Leave blank to keep the current key.</span>
         </label>
 
         <div class="field">
-          <button id="testGeminiBtn" class="btn btn-test-key" type="button">Test key</button>
-          <span id="testGeminiMsg" class="field-hint test-key-msg hidden"></span>
-          <span class="field-hint">Checks the <b>saved</b> key with one tiny call to Google. Just pasted a new key? Tap Save settings first, then Test key.</span>
+          <button id="testProviderBtn" class="btn btn-test-key" type="button">Test key</button>
+          <span id="testProviderMsg" class="field-hint test-key-msg hidden"></span>
+          <span class="field-hint">Checks the <b>saved</b> key with one tiny call to the provider. Just pasted a new key? Tap Save settings first, then Test key. Pasting a key usually picks the right provider for you.</span>
         </div>
 
         <div class="modal-section">Connections</div>
@@ -179,8 +192,8 @@
         </div>
 
         <label class="field">
-          <span class="field-label">Gemini model name</span>
-          <input id="setGeminiModel" type="text" placeholder="gemini-2.5-flash" autocomplete="off">
+          <span class="field-label" id="providerModelLabel">Gemini model name</span>
+          <input id="setProviderModel" type="text" placeholder="gemini-2.5-flash" autocomplete="off">
         </label>
 
         <label class="field">

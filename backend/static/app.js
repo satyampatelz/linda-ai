@@ -44,10 +44,14 @@
   var settingsClose = document.getElementById("settingsClose");
   var settingsSave = document.getElementById("settingsSave");
   var settingsMsg = document.getElementById("settingsMsg");
-  var setGeminiKey = document.getElementById("setGeminiKey");
-  var testGeminiBtn = document.getElementById("testGeminiBtn");
-  var testGeminiMsg = document.getElementById("testGeminiMsg");
-  var setGeminiModel = document.getElementById("setGeminiModel");
+  var setProvider = document.getElementById("setProvider");
+  var setProviderKey = document.getElementById("setProviderKey");
+  var providerKeyLabel = document.getElementById("providerKeyLabel");
+  var providerKeyHint = document.getElementById("providerKeyHint");
+  var testProviderBtn = document.getElementById("testProviderBtn");
+  var testProviderMsg = document.getElementById("testProviderMsg");
+  var setProviderModel = document.getElementById("setProviderModel");
+  var providerModelLabel = document.getElementById("providerModelLabel");
   var setApproval = document.getElementById("setApproval");
   var setBrowser = document.getElementById("setBrowser");
   var setMaxSteps = document.getElementById("setMaxSteps");
@@ -766,13 +770,14 @@
     return btn;
   }
 
-  // Premium header: green "Ready" pill + "Gemini • Online" under the
+  // Premium header: green "Ready" pill + "<Brain> • Online" under the
   // name while the server answers; grey "Offline" when it does not.
   var brandSub = document.getElementById("brandSub");
+  var brainLabel = "Gemini"; // last provider label from /health
   function setStatus(online) {
     statusPill.textContent = online ? "● Ready" : "● Offline";
     statusPill.className = "pill " + (online ? "pill-on" : "pill-off");
-    if (brandSub) brandSub.textContent = online ? "Gemini • Online" : "Offline";
+    if (brandSub) brandSub.textContent = online ? (brainLabel + " • Online") : "Offline";
   }
 
   // ---- Offline indicator + auto-reconnect ----
@@ -823,6 +828,7 @@
     apiFetch("/health")
       .then(function (r) { return r.json(); })
       .then(function (h) {
+        if (h && h.provider_label) brainLabel = h.provider_label;
         markOnline();
       })
       .catch(function () {
@@ -863,9 +869,67 @@
   });
 
   // ---- Settings ----
+  // One entry per brain provider: label, where the key comes from,
+  // the default model, and the hint under the key field. "Free" /
+  // "Paid" is honest, not a price promise: Gemini, Groq and
+  // OpenRouter have free tiers / free models; Claude and ChatGPT
+  // need paid credits. Keys are never shown in full — only masked.
+  var PROVIDER_META = {
+    gemini: { label: "Gemini", model: "gemini-2.5-flash",
+      hint: "Free key: aistudio.google.com → Get API key (no card needed). Leave blank to keep the current key." },
+    groq: { label: "Groq", model: "llama-3.3-70b-versatile",
+      hint: "Free key: console.groq.com → API Keys (free tier). Leave blank to keep the current key." },
+    openrouter: { label: "OpenRouter", model: "meta-llama/llama-3.3-70b-instruct:free",
+      hint: "Free key: openrouter.ai → Keys. Free models work without credits; paid models need credits. Leave blank to keep the current key." },
+    anthropic: { label: "Anthropic Claude", model: "claude-sonnet-4-5",
+      hint: "Paid: console.anthropic.com → API Keys — Claude needs paid credits. Leave blank to keep the current key." },
+    openai: { label: "OpenAI ChatGPT", model: "gpt-4o-mini",
+      hint: "Paid: platform.openai.com → API Keys — ChatGPT needs paid credits. Leave blank to keep the current key." },
+  };
+  // Key prefixes that identify a provider reliably — used only to
+  // pre-fill the dropdown when a key is pasted. A bare "sk-..." key
+  // is ambiguous (OpenAI and Groq both use it) and never auto-picks.
+  var KEY_PREFIX_HINTS = [
+    ["AIza", "gemini"], ["gsk_", "groq"], ["sk-or-", "openrouter"],
+    ["sk-ant-", "anthropic"], ["sk-proj-", "openai"],
+  ];
+  function detectProviderHint(key) {
+    for (var i = 0; i < KEY_PREFIX_HINTS.length; i++) {
+      if (key.indexOf(KEY_PREFIX_HINTS[i][0]) === 0) return KEY_PREFIX_HINTS[i][1];
+    }
+    return null;
+  }
+  var lastSettings = null; // last GET /settings payload, for provider switching
+
+  function updateProviderFields() {
+    var p = (setProvider && setProvider.value) || "gemini";
+    var meta = PROVIDER_META[p] || PROVIDER_META.gemini;
+    if (providerKeyLabel) providerKeyLabel.textContent = meta.label + " API key";
+    if (providerKeyHint) providerKeyHint.textContent = meta.hint;
+    if (providerModelLabel) providerModelLabel.textContent = meta.label + " model name";
+    if (setProviderModel) setProviderModel.placeholder = meta.model;
+    if (setProviderKey && lastSettings) {
+      var keySet = lastSettings[p + "_key_set"];
+      var masked = lastSettings[p + "_key_masked"];
+      setProviderKey.placeholder = keySet
+        ? ("Key set: " + (masked || "••••••••"))
+        : "No key set yet";
+      var modelVal = lastSettings[p + "_model"];
+      if (setProviderModel) setProviderModel.value = modelVal || meta.model;
+    }
+    if (testProviderMsg) testProviderMsg.classList.add("hidden");
+  }
+
+  // The Settings form loads its values from GET /settings — but that
+  // fetch is async, and it must never clobber an edit the user already
+  // made while it was in flight (open Settings, flip the provider
+  // dropdown fast, Save — and the late fetch would silently put the
+  // OLD provider back, so the save wrote the wrong brain).
+  var settingsDirty = false;
+
   function loadSettings() {
     settingsMsg.classList.add("hidden");
-    setGeminiKey.value = "";
+    setProviderKey.value = "";
     setApiToken.value = getToken();
     setAutoSpeak.checked = autoSpeakEnabled(); // browser-only preference
     if (setFontSize) setFontSize.value = getFontSize();
@@ -873,13 +937,13 @@
     apiFetch("/settings")
       .then(function (r) { return r.json(); })
       .then(function (s) {
-        setGeminiModel.value = s.gemini_model || "";
+        lastSettings = s;
+        if (settingsDirty) return; // user already edited — keep their values
+        if (setProvider) setProvider.value = s.provider || "gemini";
+        updateProviderFields();
         setApproval.value = s.approval_mode || "auto";
         setBrowser.value = s.browser_headless ? "headless" : "visible";
         setMaxSteps.value = s.max_agent_steps || 15;
-        setGeminiKey.placeholder = s.gemini_key_set
-          ? ("Key set: " + (s.gemini_api_key_masked || "••••••••"))
-          : "No key set yet";
       })
       .catch(function () {
         settingsMsg.textContent = "Couldn't load Settings — is the server running?";
@@ -967,16 +1031,19 @@
   function saveSettings() {
     // Server API token lives in this browser only — never sent to /settings.
     setToken(setApiToken.value.trim());
+    var provider = (setProvider && setProvider.value) || "gemini";
     var payload = {
-      gemini_model: setGeminiModel.value.trim(),
+      provider: provider,
       approval_mode: setApproval.value,
       browser_headless: setBrowser.value === "headless",
       max_agent_steps: parseInt(setMaxSteps.value, 10),
     };
+    // The model field always belongs to the selected provider.
+    payload[provider + "_model"] = setProviderModel.value.trim();
     // Only send the key if the user typed a new one — otherwise the
     // stored key stays untouched.
-    var newKey = setGeminiKey.value.trim();
-    if (newKey) payload.gemini_api_key = newKey;
+    var newKey = setProviderKey.value.trim();
+    if (newKey) payload[provider + "_api_key"] = newKey;
 
     settingsSave.disabled = true;
     settingsSave.textContent = "Saving…";
@@ -990,10 +1057,11 @@
         if (!res.ok) throw new Error((res.d && res.d.detail) || "Couldn't save.");
         settingsMsg.textContent = res.d.message || "Settings saved.";
         settingsMsg.className = "form-msg ok";
-        setGeminiKey.value = "";
-        setGeminiKey.placeholder = res.d.settings && res.d.settings.gemini_key_set
-          ? ("Key set: " + (res.d.settings.gemini_api_key_masked || "••••••••"))
-          : "No key set yet";
+        setProviderKey.value = "";
+        if (res.d.settings) {
+          lastSettings = res.d.settings;
+          updateProviderFields();
+        }
         refreshHealth();
         showToast("Settings saved — applied without a restart.");
         setTimeout(function () { closeModal(settingsModal); }, 900);
@@ -1009,36 +1077,60 @@
   }
 
   settingsBtn.addEventListener("click", function () {
+    settingsDirty = false; // fresh open — the fetch may fill the form
     loadSettings();
     loadConnections();
     openModal(settingsModal);
   });
+  // Any edit marks the form dirty, so the in-flight /settings fetch
+  // (see loadSettings) can no longer overwrite what the user typed.
+  if (settingsModal) {
+    settingsModal.addEventListener("input", function () { settingsDirty = true; });
+    settingsModal.addEventListener("change", function () { settingsDirty = true; });
+  }
   settingsClose.addEventListener("click", function () { closeModal(settingsModal); });
   settingsSave.addEventListener("click", saveSettings);
 
-  // "Test key": one tiny Gemini call with the SAVED key (server-side),
-  // so the user knows the key works before starting a task. The result
-  // shows inline under the button — green when Google accepts the key.
-  function testGeminiKey() {
-    testGeminiBtn.disabled = true;
-    testGeminiBtn.textContent = "Testing…";
-    testGeminiMsg.classList.add("hidden");
-    apiFetch("/settings/test-gemini", { method: "POST" })
+  // "Test key": one tiny call with the SAVED key of the selected
+  // provider (server-side), so the user knows the key works before
+  // starting a task. The result shows inline under the button —
+  // green when the provider accepts the key.
+  function testProviderKey() {
+    var provider = (setProvider && setProvider.value) || "gemini";
+    testProviderBtn.disabled = true;
+    testProviderBtn.textContent = "Testing…";
+    testProviderMsg.classList.add("hidden");
+    apiFetch("/settings/test-provider", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: provider }),
+    })
       .then(function (r) { return r.json(); })
       .then(function (d) {
-        testGeminiMsg.textContent = (d && d.message) || "Test finished.";
-        testGeminiMsg.className = "field-hint test-key-msg " + (d && d.ok ? "ok" : "error");
+        testProviderMsg.textContent = (d && d.message) || "Test finished.";
+        testProviderMsg.className = "field-hint test-key-msg " + (d && d.ok ? "ok" : "error");
       })
       .catch(function () {
-        testGeminiMsg.textContent = "Couldn't run the test — is the server running?";
-        testGeminiMsg.className = "field-hint test-key-msg error";
+        testProviderMsg.textContent = "Couldn't run the test — is the server running?";
+        testProviderMsg.className = "field-hint test-key-msg error";
       })
       .finally(function () {
-        testGeminiBtn.disabled = false;
-        testGeminiBtn.textContent = "Test key";
+        testProviderBtn.disabled = false;
+        testProviderBtn.textContent = "Test key";
       });
   }
-  testGeminiBtn.addEventListener("click", testGeminiKey);
+  testProviderBtn.addEventListener("click", testProviderKey);
+  // Switching provider re-labels the key/model fields for that
+  // provider; pasting a key pre-fills the dropdown from its prefix
+  // (a bare "sk-..." key is ambiguous and never auto-picks).
+  if (setProvider) setProvider.addEventListener("change", updateProviderFields);
+  if (setProviderKey) setProviderKey.addEventListener("input", function () {
+    var hint = detectProviderHint(setProviderKey.value.trim());
+    if (hint && setProvider.value !== hint) {
+      setProvider.value = hint;
+      updateProviderFields();
+    }
+  });
 
   // Auto-speak is a browser-only preference (like the API token) — it
   // saves to localStorage immediately, not via the server Save button.
@@ -1143,9 +1235,13 @@
     }
     // Model section: which brain is answering + whether the key is set.
     if (data.provider) {
-      var brainLine = "Active brain: Gemini" +
+      var brainLabel = data.provider_label
+        || (PROVIDER_META[data.provider] || {}).label || data.provider;
+      var brainLine = "Active brain: " + brainLabel +
         (data.model ? " (" + data.model + ")" : "");
-      var keyLine = data.gemini_key_set ? "Gemini key: set" : "Gemini key: not set";
+      var keySet = (data.provider_key_set !== undefined)
+        ? data.provider_key_set : data.gemini_key_set;
+      var keyLine = brainLabel + " key: " + (keySet ? "set" : "not set");
       html += "<div class='health-section'>Model</div>" +
         "<div class='health-row ok'>" +
         "<div class='health-head'><span class='health-icon'>" +
@@ -1209,11 +1305,20 @@
     Promise.all([detailed, conns])
       .then(function (results) {
         renderHealth(results[0], results[1]);
-        // First run: if something is broken, show the panel on its own
-        // so the user sees what to fix instead of a silent failure.
-        if (autoShow && !results[0].all_ok && !healthAutoShown) {
-          healthAutoShown = true;
-          openModal(healthModal);
+        // First run: if the brain key is broken, show the panel on its
+        // own so the user sees what to fix instead of a silent failure.
+        // ONLY the key blocks chatting — other failures (git identity,
+        // Gmail not set up, ...) must never hijack the chat on every
+        // load; those already tint the Status button amber.
+        if (autoShow && !healthAutoShown) {
+          var checks = results[0].checks || [];
+          var keyBad = checks.some(function (c) {
+            return /_key$/.test(c.id) && c.status === "fail";
+          });
+          if (keyBad) {
+            healthAutoShown = true;
+            openModal(healthModal);
+          }
         }
       })
       .catch(function () {
@@ -2462,7 +2567,7 @@
     },
     {
       title: "4. Settings & backup",
-      text: "Settings holds the Gemini key, model, dark mode, text size and notifications. Backup & restore downloads one file with all your chats — restoring adds them back, or replaces everything, but only with your say-so."
+      text: "Settings holds the brain provider + key, model, dark mode, text size and notifications. Backup & restore downloads one file with all your chats — restoring adds them back, or replaces everything, but only with your say-so."
     }
   ];
   var tourStep = 0;
