@@ -10,6 +10,11 @@ Covers, without touching any real service:
   * github tool against a LOCAL temp repo (init/commit, no remote push)
   * the agent planner loop with a stubbed brain (no LLM needed)
   * task stop (running task stops cleanly at the next checkpoint)
+  * complex work: default max steps 30, a task that runs out of steps
+    ends as stopped with a remaining note, resume continues it from
+    the same step numbers (agent level + POST /tasks/{id}/resume),
+    the system prompt teaches verify-before-finish, and the PWA +
+    Flutter resume buttons are wired (stopped tasks only)
   * brain error handling when the Gemini API is unreachable
   * brain retry: one retry on a transient 500, none on a permanent 400
   * multi-provider brain (BYOK): Gemini (default) + Groq / OpenRouter /
@@ -271,6 +276,20 @@ def test_flutter_memory_wiring():
     assert "_deleteMemory" in settings
 
 
+def test_flutter_resume_wiring():
+    """The Flutter Tasks tab can resume a stopped task: ApiClient has
+    resumeTask (POST /tasks/{id}/resume), and the task detail screen
+    shows a Resume button only when the task is stopped."""
+    api = (ROOT / "mobile_app" / "lib" / "api.dart").read_text()
+    assert "resumeTask" in api
+    assert "/tasks/$taskId/resume" in api
+    screen = (ROOT / "mobile_app" / "lib" / "screens"
+              / "tasks_screen.dart").read_text()
+    assert "resumeTask" in screen
+    assert "task.status == 'stopped'" in screen
+    assert "const Text('Resume')" in screen
+
+
 def test_approvals_auto():
     mgr = ApprovalManager(mode="auto")
     assert mgr.request("task1", "github_push", "push to origin") is True
@@ -451,6 +470,19 @@ def test_agent_tool_discipline():
     src = (ROOT / "backend" / "app" / "tools"
            / "github_tool.py").read_text()
     assert "GIT_TERMINAL_PROMPT" in src, "git calls must be non-interactive"
+
+
+def test_agent_verify_prompt():
+    """Complex work: the agent must VERIFY its work before reporting
+    success (read the file back / run it and check the output), and
+    may retry a failed step differently — but never repeat a failing
+    call with the same arguments."""
+    from backend.app.agent import SYSTEM_PROMPT
+    assert "VERIFY it before moving on" in SYSTEM_PROMPT
+    assert "Never report success you have not checked" in SYSTEM_PROMPT
+    assert ("Do not repeat a tool call that already failed with the "
+            "same arguments") in SYSTEM_PROMPT
+    assert "max 2 retries per step" not in SYSTEM_PROMPT
 
 
 def test_agent_plan_preview():
@@ -805,6 +837,114 @@ def test_task_stop():
     finally:
         brain.chat_stream = original
         release.set()
+
+
+def test_max_steps_default_30():
+    """Complex work: the default step budget is 30 (was 15) — a long
+    task gets twice the room before it must stop and resume."""
+    from backend.app.config import Settings, settings
+    assert Settings.max_steps == 30, Settings.max_steps
+    if os.getenv("MAX_AGENT_STEPS") is None:
+        assert settings.max_steps == 30, settings.max_steps
+
+
+def test_task_continue_after_step_limit():
+    """A task that runs out of steps ends as 'stopped' (not done) with
+    a 'remaining' note — and resume picks it up from the same step
+    numbers instead of starting over."""
+    from backend.app.config import settings
+    old_max = settings.max_steps
+    settings.max_steps = 3
+    calls = {"n": 0}
+    seen_messages = []
+
+    def stub_chat(messages, temperature=0.2, timeout=180):
+        calls["n"] += 1
+        seen_messages.append(list(messages))
+        if calls["n"] <= 3:
+            return ('{"thought": "step %d", "action": "files_write", '
+                    '"args": {"path": "continue/x.txt", "content": "x"}}'
+                    % calls["n"])
+        return ('{"thought": "all done now", "action": "finish", '
+                '"answer": "Continued and finished."}')
+
+    original = brain.chat_stream
+    brain.chat_stream = _as_stream(stub_chat)
+    try:
+        task_id = agent.task_store.create("continue test task")
+        agent.run_task(task_id, "continue test task")
+        task = agent.task_store.get(task_id)
+        assert task["status"] == "stopped", task
+        assert task.get("remaining"), task
+        assert "resume" in (task["result"] or "").lower(), task
+        assert len(task["steps"]) == 3, task
+        # Resume: the brain is fed the earlier steps in its messages...
+        agent.resume_task(task_id)
+        task = agent.task_store.get(task_id)
+        assert task["status"] == "done", task
+        assert task["result"] == "Continued and finished.", task
+        assert len(task["steps"]) == 4, task
+        assert [s["n"] for s in task["steps"]] == [1, 2, 3, 4], task
+        # ...and the resumed run really saw the first run's work.
+        resumed_msgs = seen_messages[3]
+        assert any("Observation:" in str(m.get("content", ""))
+                   for m in resumed_msgs), resumed_msgs
+    finally:
+        brain.chat_stream = original
+        settings.max_steps = old_max
+
+
+def test_task_resume_endpoint():
+    """POST /tasks/{id}/resume: a stopped task runs again from where
+    it stopped; unknown id 404s; a running or finished task gets a
+    clean 400 instead of a second run."""
+    from backend.app.config import settings
+    old_max = settings.max_steps
+    settings.max_steps = 2
+    calls = {"n": 0}
+
+    def stub_chat(messages, temperature=0.2, timeout=180):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            return ('{"thought": "t", "action": "files_write", '
+                    '"args": {"path": "resume-ep/x.txt", "content": "x"}}')
+        return '{"thought": "t", "action": "finish", "answer": "resumed done"}'
+
+    original = brain.chat_stream
+    brain.chat_stream = _as_stream(stub_chat)
+    client = _client()
+    try:
+        resp = client.post("/chat", json={"message": "resume endpoint task"})
+        assert resp.status_code == 200, resp.text
+        task_id = resp.json()["task_id"]
+        # Wait until the task stops at the step limit.
+        task = None
+        for _ in range(50):
+            task = client.get(f"/tasks/{task_id}").json()
+            if task["status"] == "stopped":
+                break
+            time.sleep(0.2)
+        assert task is not None and task["status"] == "stopped", task
+        assert task.get("remaining"), task
+        # Resume it — and a second resume while it runs is a 400.
+        resp = client.post(f"/tasks/{task_id}/resume")
+        assert resp.status_code == 200, resp.text
+        assert client.post(f"/tasks/{task_id}/resume").status_code == 400
+        # Wait for the resumed run to finish.
+        task = None
+        for _ in range(50):
+            task = client.get(f"/tasks/{task_id}").json()
+            if task["status"] in ("done", "error"):
+                break
+            time.sleep(0.2)
+        assert task is not None and task["status"] == "done", task
+        assert task["result"] == "resumed done", task
+        # Unknown id 404s; resuming a finished task is a clean 400.
+        assert client.post("/tasks/nope123/resume").status_code == 404
+        assert client.post(f"/tasks/{task_id}/resume").status_code == 400
+    finally:
+        brain.chat_stream = original
+        settings.max_steps = old_max
 
 
 def test_brain_retry():
@@ -2414,6 +2554,23 @@ def test_pwa_retry_button():
         assert want in js, f"app.js missing {want}"
     css = (static / "style.css").read_text()
     assert ".retry-btn" in css, "style.css missing .retry-btn"
+
+
+def test_pwa_resume_wiring():
+    """A stopped agent reply carries a resume button (PWA) that
+    continues the task from where it stopped: addBubble attaches it
+    (hidden) on agent messages; finishTaskUI unhides it only for
+    stopped replies and stores the task id on it; the click posts to
+    /tasks/{id}/resume and re-points polling at the same bubble."""
+    static = ROOT / "backend" / "static"
+    js = (static / "app.js").read_text()
+    for want in ("attachResumeButton", ".resume-btn",
+                 "/resume\", { method: \"POST\" }",
+                 'task.status === "stopped"',
+                 "resumeBtn.dataset.taskId"):
+        assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    assert ".resume-btn" in css, "style.css missing .resume-btn"
 
 
 # --- v0.6: messaging (official Meta APIs, mock payloads only) ---
@@ -5042,6 +5199,7 @@ if __name__ == "__main__":
     check("agent_memory_context", test_agent_memory_context)
     check("pwa_memory_wiring", test_pwa_memory_wiring)
     check("flutter_memory_wiring", test_flutter_memory_wiring)
+    check("flutter_resume_wiring", test_flutter_resume_wiring)
     check("approvals_auto", test_approvals_auto)
     check("approvals_ask_approve", test_approvals_ask_approve)
     check("approvals_ask_reject", test_approvals_ask_reject)
@@ -5049,6 +5207,10 @@ if __name__ == "__main__":
     check("github_local", test_github_local)
     check("agent_loop_stub_brain", test_agent_loop_with_stub_brain)
     check("task_stop", test_task_stop)
+    check("max_steps_default_30", test_max_steps_default_30)
+    check("task_continue_after_step_limit",
+          test_task_continue_after_step_limit)
+    check("task_resume_endpoint", test_task_resume_endpoint)
     check("brain_gemini_unreachable", test_brain_gemini_unreachable)
     check("brain_retry_transient", test_brain_retry)
     check("brain_no_retry_permanent", test_brain_no_retry_on_permanent_error)
@@ -5090,6 +5252,7 @@ if __name__ == "__main__":
     check("pwa_message_timestamps", test_pwa_message_timestamps)
     check("pwa_new_chat_shortcut", test_pwa_new_chat_shortcut)
     check("pwa_retry_button", test_pwa_retry_button)
+    check("pwa_resume_wiring", test_pwa_resume_wiring)
     check("kaggle_no_creds", test_kaggle_no_creds)
     check("browser_headless", test_browser_headless)
     check("health_endpoint", test_health_endpoint)
@@ -5098,6 +5261,7 @@ if __name__ == "__main__":
     check("settings_test_gemini", test_settings_test_gemini)
     check("api_token_auth", test_api_token_auth)
     check("system_prompt_auto_language", test_system_prompt_auto_language)
+    check("agent_verify_prompt", test_agent_verify_prompt)
     check("pwa_voice_wiring", test_pwa_voice_wiring)
     check("messaging_webhook_verification",
           test_messaging_webhook_verification)
