@@ -80,7 +80,7 @@ from pydantic import BaseModel, Field, ValidationInfo, field_validator
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from . import brain, health, memory
-from .agent import redact_otp_text, run_task, task_store
+from .agent import redact_otp_text, resume_task, run_task, task_store
 from .approvals import approvals
 from .config import (MESSAGING_CREDENTIAL_KEYS, PROVIDERS, mask_secret,
                      save_messaging_credentials, save_settings, settings)
@@ -878,6 +878,37 @@ def stop_task(task_id: str):
     task_store.request_stop(task_id)
     return {"ok": True, "message": "Stopping the task — it will stop as "
                                    "soon as the current step finishes."}
+
+
+@app.post("/tasks/{task_id}/resume")
+def resume_task_endpoint(task_id: str):
+    """Resume a stopped task from where it stopped — the agent sees
+    the steps already done and carries on, instead of starting over.
+    Only stopped tasks (user-stopped, or ran out of steps) can be
+    resumed; a running or finished task gets a clean 400, and an
+    unknown id a 404. A second resume while one is running is also
+    a 400 — the task is already marked running before the thread
+    starts, so it can never run twice."""
+    task = task_store.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    if task["status"] != "stopped":
+        raise HTTPException(
+            status_code=400,
+            detail="Only a stopped task can be resumed — this one is "
+                   f"{task['status']}.",
+        )
+    if not task_store.mark_resumed(task_id):
+        raise HTTPException(
+            status_code=400,
+            detail="This task can't be resumed right now — try again.",
+        )
+    thread = threading.Thread(
+        target=resume_task, args=(task_id,), daemon=True
+    )
+    thread.start()
+    return {"ok": True, "task_id": task_id,
+            "message": "Continuing the task from where it stopped."}
 
 
 @app.get("/memory")
