@@ -943,7 +943,7 @@
         updateProviderFields();
         setApproval.value = s.approval_mode || "auto";
         setBrowser.value = s.browser_headless ? "headless" : "visible";
-        setMaxSteps.value = s.max_agent_steps || 15;
+        setMaxSteps.value = s.max_agent_steps || 30;
       })
       .catch(function () {
         settingsMsg.textContent = "Couldn't load Settings — is the server running?";

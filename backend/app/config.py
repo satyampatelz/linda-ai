@@ -193,7 +193,7 @@ class Settings:
     openai_model = "gpt-4o-mini"
     approval_mode = "auto"
     browser_headless = True
-    max_steps = 15
+    max_steps = 30
     host = "127.0.0.1"
     port = 8000
     # Server API token (env API_TOKEN). Empty = no auth (laptop use).
@@ -267,7 +267,7 @@ class Settings:
         self.browser_headless = (
             os.getenv("BROWSER_HEADLESS", "true").strip().lower() == "true"
         )
-        self.max_steps = _int_env("MAX_AGENT_STEPS", 15)
+        self.max_steps = _int_env("MAX_AGENT_STEPS", 30)
         # Server API token — env-only, never in the Settings UI.
         self.api_token = os.getenv("API_TOKEN", "").strip()
         # WhatsApp / Instagram auto-reply (v0.6). Tokens/secrets are
