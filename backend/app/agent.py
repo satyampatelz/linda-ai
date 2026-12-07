@@ -266,6 +266,10 @@ class TaskStore:
                 "steps": [],
                 "result": None,
                 "error": None,
+                # Short note on what is still left, for a task that ran
+                # out of steps — shown in the UI and used when the task
+                # is resumed. None for tasks that finished cleanly.
+                "remaining": None,
                 # The user-visible slice of the reply that is still
                 # streaming in ({"kind": "answer"|"thought", "text"}),
                 # or None. Display only — never persisted; the final
@@ -316,6 +320,41 @@ class TaskStore:
         # save it to the transcript (v0.9: the chat survives reopening).
         if existed:
             _save_agent_message(message, conversation_id)
+
+    def mark_unfinished(self, task_id: str, result: str, remaining: str):
+        """Mark a task stopped because it ran out of steps (not an
+        error): the work so far is kept, and `remaining` says what is
+        still left, so the task can be resumed from here."""
+        existed = False
+        conversation_id = None
+        with self._lock:
+            self._stop_requested.discard(task_id)
+            if task_id in self._tasks:
+                existed = True
+                conversation_id = self._tasks[task_id].get("conversation_id")
+                self._tasks[task_id]["status"] = "stopped"
+                self._tasks[task_id]["result"] = result
+                self._tasks[task_id]["error"] = None
+                self._tasks[task_id]["remaining"] = remaining
+                self._tasks[task_id]["partial"] = None
+        if existed:
+            _save_agent_message(result, conversation_id)
+
+    def mark_resumed(self, task_id: str) -> bool:
+        """Mark a stopped task running again (a resume). Returns False
+        if the task does not exist or is not stopped — only stopped
+        tasks can be resumed, never a running or finished one."""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task or task["status"] != "stopped":
+                return False
+            self._stop_requested.discard(task_id)
+            task["status"] = "running"
+            task["result"] = None
+            task["error"] = None
+            task["remaining"] = None
+            task["partial"] = None
+            return True
 
     def get(self, task_id: str):
         with self._lock:
@@ -494,16 +533,21 @@ def _visible_partial(raw: str):
 # ---------------------------------------------------------------------------
 # The planner loop — runs in a background thread per task.
 # ---------------------------------------------------------------------------
-def run_task(task_id: str, user_message: str):
+def run_task(task_id: str, user_message: str,
+             messages=None, start_step: int = 1):
     """Execute one user instruction. Updates task_store as it goes.
 
     The loop can never hang: every brain call has a timeout, every step is
     bounded by MAX_AGENT_STEPS, a Stop request is honoured at the next
     checkpoint, and any unexpected error finishes the task with a clean
     English message (full details go to the server log only).
+
+    `messages` / `start_step` are for a resume (see resume_task): the
+    brain continues from the rebuilt history instead of starting over.
     """
     try:
-        _run_task_inner(task_id, user_message)
+        _run_task_inner(task_id, user_message,
+                        messages=messages, start_step=start_step)
     except Exception:  # noqa: BLE001 — last-resort safety net
         logger.exception("Unexpected error in task %s", task_id)
         task = task_store.get(task_id)
@@ -516,6 +560,67 @@ def run_task(task_id: str, user_message: str):
             # The task message is logged to the DB — redact any OTP code
             # the user may have typed in it.
             memory.log_task(task_id, redact_otp_text(user_message), "", "error")
+
+
+def _remaining_note(log_message: str, steps: list) -> str:
+    """One short note on what is still left, for a task that ran out
+    of steps — built from the last real step, so a resume knows where
+    to carry on from. `log_message` is already OTP-redacted, so this
+    note is safe to show in the UI."""
+    done = [s for s in steps
+            if s.get("action") not in ("finish", "browser_wait")]
+    if not done:
+        return f"Stopped before any step was done. Task: {log_message}"
+    last = done[-1]
+    return (
+        f"Stopped after {len(done)} step(s). "
+        f"Last step: {last.get('action', 'step')} — "
+        f"{last.get('thought', '')}. Task: {log_message}"
+    )
+
+
+def _rebuild_messages(task: dict) -> list:
+    """Rebuild the brain conversation for a resumed task from its
+    saved steps, so the model sees what was already done and carries
+    on instead of starting over. Steps are already redacted when
+    stored (no one-time codes), so this is safe to feed back in.
+    Wait markers and finish steps are not real work — skip them."""
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT + _memory_context()},
+        {"role": "user", "content": task.get("message", "")},
+    ]
+    for step in task.get("steps", []):
+        action = step.get("action", "")
+        if action in ("finish", "browser_wait"):
+            continue
+        reply = json.dumps({
+            "thought": step.get("thought", ""),
+            "action": action,
+            "args": step.get("args") or {},
+        }, ensure_ascii=False)
+        messages.append({"role": "assistant", "content": reply})
+        messages.append({"role": "user",
+                         "content": f"Observation: {step.get('result', '')}"})
+    remaining = task.get("remaining") or "Continue the original task."
+    messages.append({"role": "user", "content":
+                     "Continue this task from where it stopped. What is "
+                     "done is in the steps above — first write a short "
+                     "numbered list of what is still left, then do that "
+                     f"work. Still left: {remaining}"})
+    return messages
+
+
+def resume_task(task_id: str):
+    """Continue a stopped task from where it stopped — same loop, but
+    the brain first sees the steps already done, so it carries on
+    instead of starting over. The task must already be marked running
+    (TaskStore.mark_resumed); this only runs the loop."""
+    task = task_store.get(task_id)
+    if not task:
+        return
+    run_task(task_id, task.get("message", ""),
+             messages=_rebuild_messages(task),
+             start_step=len(task.get("steps", [])) + 1)
 
 
 def _stop_now(task_id: str, user_message: str) -> bool:
@@ -629,17 +734,22 @@ def _memory_context() -> str:
             "use them, they are true for this user):\n" + "\n".join(lines))
 
 
-def _run_task_inner(task_id: str, user_message: str):
+def _run_task_inner(task_id: str, user_message: str,
+                    messages=None, start_step: int = 1):
     # What gets logged to the DB: the user's message with any OTP code
     # masked (the LLM still gets the original — it needs the digits).
     log_message = redact_otp_text(user_message)
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT + _memory_context()},
-        {"role": "user", "content": user_message},
-    ]
+    if messages is None:
+        # A fresh task: the brain starts from the system prompt and
+        # the user's message. A resumed task passes its rebuilt
+        # history instead (see _rebuild_messages).
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT + _memory_context()},
+            {"role": "user", "content": user_message},
+        ]
     parse_failures = 0
 
-    for step_no in range(1, settings.max_steps + 1):
+    for step_no in range(start_step, start_step + settings.max_steps):
         if _stop_now(task_id, user_message):
             return
         # Stream the reply: as chunks arrive, publish the user-visible
@@ -792,10 +902,14 @@ def _run_task_inner(task_id: str, user_message: str):
         if _stop_now(task_id, user_message):
             return
 
-    # Ran out of steps.
+    # Ran out of steps — keep the progress, note what is left, and let
+    # the user resume from here instead of starting over.
+    steps = (task_store.get(task_id) or {}).get("steps", [])
+    remaining = _remaining_note(log_message, steps)
     answer = (
         f"The task didn't finish in {settings.max_steps} steps. "
-        "The steps so far are shown above — tell me 'continue' and I'll keep going."
+        "The steps so far are shown above — tap Resume and I'll keep "
+        "going from where I stopped."
     )
-    task_store.finish(task_id, result=answer)
+    task_store.mark_unfinished(task_id, answer, remaining)
     memory.log_task(task_id, log_message, answer, "stopped")
