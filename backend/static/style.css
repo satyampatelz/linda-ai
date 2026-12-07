@@ -386,6 +386,21 @@ body::after {
 .retry-btn:active { transform: scale(0.92); }
 .retry-btn svg { display: block; }
 
+/* Resume button on stopped agent replies — same badge family as the
+   retry button; hidden unless the reply is a stopped task. */
+.resume-btn {
+  position: relative; z-index: 1;
+  align-self: flex-end; flex-shrink: 0;
+  width: 28px; height: 28px; margin: 0 0 2px 4px;
+  border: 1px solid rgba(255, 255, 255, 0.9); border-radius: 50%;
+  background: var(--glass-strong); cursor: pointer; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 4px 12px rgba(90, 110, 160, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  transition: transform 0.12s ease;
+}
+.resume-btn:active { transform: scale(0.92); }
+.resume-btn svg { display: block; }
+
 /* ---- Steps panel ---- */
 #stepsCol {
   width: 340px; border-left: 1px solid var(--glass-border);
@@ -981,6 +996,7 @@ html[data-theme="dark"] .icon-btn.warn { color: #fbbf24; border-color: #b45309; 
 html[data-theme="dark"] .speak-btn,
 html[data-theme="dark"] .copy-btn,
 html[data-theme="dark"] .retry-btn,
+html[data-theme="dark"] .resume-btn,
 html[data-theme="dark"] .edit-btn { border-color: rgba(148, 163, 184, 0.35); }
 @media (max-width: 899px) {
   html[data-theme="dark"] #stepsCol { background: rgba(15, 23, 42, 0.95); }

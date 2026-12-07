@@ -326,6 +326,9 @@
     // Agent messages also get a retry button — hidden unless the reply
     // is an error (unhidden at finish/history time for error replies).
     if (role === "agent") attachRetryButton(msg, bubble);
+    // Agent messages also get a resume button — hidden unless the reply
+    // is a stopped task (unhidden at finish time for stopped replies).
+    if (role === "agent") attachResumeButton(msg, bubble);
     // HH:MM under the bubble — the stored time for history messages,
     // render time for fresh ones.
     var timeEl = document.createElement("div");
@@ -765,6 +768,54 @@
       }
       if (!lastUserText) return;
       sendMessage(lastUserText);
+    });
+    msgEl.appendChild(btn);
+    return btn;
+  }
+
+  // ---- Resume button on stopped agent replies ----
+  // Same badge family as the retry button; hidden unless the reply
+  // is a stopped task. Resumes the task from where it stopped
+  // (POST /tasks/{id}/resume) instead of starting over — the same
+  // bubble keeps polling, so the continued work appears right here.
+  var RESUME_SVG = '<svg class="voice-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M7 5 l10 7 -10 7 z" fill="none" stroke="url(#voiceGrad)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+  function attachResumeButton(msgEl, bubbleEl) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "resume-btn hidden";
+    btn.innerHTML = RESUME_SVG;
+    btn.title = "Resume";
+    btn.setAttribute("aria-label", "Resume this task");
+    btn.addEventListener("click", function () {
+      if (currentTaskId) {
+        showToast("Wait for the current task to finish, or stop it first.", true);
+        return;
+      }
+      var taskId = btn.dataset.taskId;
+      if (!taskId) return;
+      // Point the polling at this bubble again and restart it.
+      agentBubble = bubbleEl;
+      agentStepLine = bubbleEl.querySelector(".step-line");
+      currentTaskId = taskId;
+      sendBtn.disabled = true;
+      stopBtn.classList.remove("hidden");
+      browserStopBtn.textContent = "Stop task";
+      syncBrowserStopBtn();
+      apiFetch("/tasks/" + taskId + "/resume", { method: "POST" })
+        .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+        .then(function (res) {
+          if (!res.ok) throw new Error((res.d && res.d.detail) || "Couldn't resume the task.");
+          startPolling();
+        })
+        .catch(function (err) {
+          stopPolling();
+          currentTaskId = null;
+          agentBubble = null;
+          sendBtn.disabled = false;
+          stopBtn.classList.add("hidden");
+          showToast(err.message || "Couldn't resume the task.", true);
+        });
     });
     msgEl.appendChild(btn);
     return btn;
@@ -1719,6 +1770,15 @@
       if (task.status === "error") {
         var retryBtn = agentBubble.parentElement.querySelector(".retry-btn");
         if (retryBtn) retryBtn.classList.remove("hidden");
+      }
+      // A stopped reply gets a resume button (continues the task from
+      // where it stopped, instead of starting over).
+      if (task.status === "stopped") {
+        var resumeBtn = agentBubble.parentElement.querySelector(".resume-btn");
+        if (resumeBtn) {
+          resumeBtn.dataset.taskId = task.id;
+          resumeBtn.classList.remove("hidden");
+        }
       }
       if (task.status === "done" && autoSpeakEnabled()) speakText(text, speakBtn);
       // Finished while the tab was in the background? Tell the user.
