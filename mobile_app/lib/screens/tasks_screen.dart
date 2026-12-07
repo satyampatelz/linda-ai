@@ -177,7 +177,7 @@ class _TasksScreenState extends State<TasksScreen> {
                   onTap: () {
                     Navigator.of(context)
                         .push(
-                          MaterialPageRoute<void>(
+                          MaterialPageRoute<bool>(
                             builder: (_) => _TaskDetailScreen(
                               task: t,
                               api: widget.api,
