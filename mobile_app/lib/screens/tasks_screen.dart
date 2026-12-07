@@ -175,11 +175,18 @@ class _TasksScreenState extends State<TasksScreen> {
                     ),
                   ),
                   onTap: () {
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => _TaskDetailScreen(task: t),
-                      ),
-                    );
+                    Navigator.of(context)
+                        .push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => _TaskDetailScreen(
+                              task: t,
+                              api: widget.api,
+                            ),
+                          ),
+                        )
+                        .then((resumed) {
+                      if (resumed == true) _load();
+                    });
                   },
                 ),
               );
@@ -244,13 +251,44 @@ class _TasksScreenState extends State<TasksScreen> {
   }
 }
 
-class _TaskDetailScreen extends StatelessWidget {
-  const _TaskDetailScreen({required this.task});
+class _TaskDetailScreen extends StatefulWidget {
+  const _TaskDetailScreen({required this.task, required this.api});
 
   final LindaTask task;
+  final ApiClient api;
+
+  @override
+  State<_TaskDetailScreen> createState() => _TaskDetailScreenState();
+}
+
+class _TaskDetailScreenState extends State<_TaskDetailScreen> {
+  bool _resuming = false;
+
+  /// Resume this stopped task from where it stopped, then go back
+  /// to the list (it refreshes and shows the task running again).
+  Future<void> _resume() async {
+    setState(() => _resuming = true);
+    try {
+      await widget.api.resumeTask(widget.task.id);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Resuming from where it stopped…'),
+        ),
+      );
+      Navigator.of(context).pop(true);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _resuming = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.toString())),
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
+    final task = widget.task;
     return Scaffold(
       extendBodyBehindAppBar: true,
       appBar: AppBar(title: const Text('Task detail')),
@@ -312,6 +350,23 @@ class _TaskDetailScreen extends StatelessWidget {
                         Text(
                           task.error!,
                           style: const TextStyle(color: LindaTheme.danger),
+                        ),
+                      ],
+                      // Resume only shows on a stopped task — it picks
+                      // the work up from where it stopped.
+                      if (task.status == 'stopped') ...[
+                        const SizedBox(height: 12),
+                        FilledButton(
+                          onPressed: _resuming ? null : _resume,
+                          child: _resuming
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Text('Resume'),
                         ),
                       ],
                     ],

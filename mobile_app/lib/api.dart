@@ -787,6 +787,14 @@ class ApiClient {
         .toList();
   }
 
+  /// Resume a stopped task from where it stopped (POST
+  /// /tasks/{id}/resume). Throws ApiException when the task can't
+  /// be resumed (not stopped, or unknown id).
+  Future<Map<String, dynamic>> resumeTask(String taskId) async {
+    final data = await _post('/tasks/$taskId/resume');
+    return Map<String, dynamic>.from(data as Map);
+  }
+
   /// Finished tasks from the saved log (GET /tasks/history) — the
   /// durable history for the Tasks tab's "Past tasks" section.
   /// Throws ApiException on an older server without this endpoint.
