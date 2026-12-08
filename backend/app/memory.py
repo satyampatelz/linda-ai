@@ -303,15 +303,60 @@ def _validate_backup(backup):
         raise ValueError("The backup file is damaged — no chats in it.")
     if not isinstance(memories, list) or not isinstance(tasks, list):
         raise ValueError("The backup file is damaged.")
+    def text_ok(value, maximum, required=False):
+        if value is None:
+            return not required
+        return isinstance(value, str) and len(value) <= maximum
+
+    seen_ids = set()
+    total_messages = 0
     for conv in conversations:
         if not isinstance(conv, dict) or not isinstance(
                 conv.get("messages"), list):
             raise ValueError("The backup file is damaged — a chat is incomplete.")
+        conv_id = conv.get("id")
+        if conv_id is not None:
+            if (not isinstance(conv_id, int) or isinstance(conv_id, bool)
+                    or conv_id <= 0 or conv_id in seen_ids):
+                raise ValueError(
+                    "The backup file is damaged — a chat id is invalid.")
+            seen_ids.add(conv_id)
+        if not text_ok(conv.get("title"), 500):
+            raise ValueError("The backup file is damaged — a chat title is invalid.")
+        if conv.get("pinned") not in (None, True, False, 0, 1):
+            raise ValueError("The backup file is damaged — a chat is incomplete.")
+        if not (text_ok(conv.get("created_at"), 64)
+                and text_ok(conv.get("updated_at"), 64)):
+            raise ValueError("The backup file is damaged — a chat date is invalid.")
+        total_messages += len(conv["messages"])
+        if total_messages > 200000:
+            raise ValueError("The backup file is too large to restore safely.")
         for msg in conv["messages"]:
-            if not isinstance(msg, dict) or msg.get("role") not in (
-                    "user", "agent"):
+            if (not isinstance(msg, dict)
+                    or msg.get("role") not in ("user", "agent")
+                    or not text_ok(msg.get("text"), 100000, required=True)
+                    or not text_ok(msg.get("created_at"), 64)):
                 raise ValueError(
                     "The backup file is damaged — a message is incomplete.")
+    for mem in memories:
+        if (not isinstance(mem, dict)
+                or not text_ok(mem.get("key"), 64, required=True)
+                or not mem["key"].strip()
+                or not text_ok(mem.get("value"), 10000, required=True)):
+            raise ValueError(
+                "The backup file is damaged — a saved fact is incomplete.")
+    for task in tasks:
+        if (not isinstance(task, dict)
+                or not text_ok(task.get("id"), 128, required=True)
+                or not task["id"].strip()
+                or not text_ok(task.get("task"), 10000)
+                or not text_ok(task.get("result"), 100000)
+                or task.get("status") not in (
+                    None, "done", "error", "stopped", "running",
+                    "waiting_approval")
+                or not text_ok(task.get("created_at"), 64)):
+            raise ValueError(
+                "The backup file is damaged — a task record is incomplete.")
     return conversations, memories, tasks
 
 

@@ -4976,6 +4976,22 @@ def test_backup_export_restore():
     bad_version = dict(backup, version=99)
     assert client.post("/backup/restore",
                        json={"backup": bad_version}).status_code == 400
+    # Nested field types are validated too — a hand-edited backup must
+    # fail cleanly instead of crashing halfway through the restore.
+    import copy
+    for mutate in (
+            lambda b: b["conversations"][0]["messages"].append(
+                {"role": "user", "text": {"bad": "type"}}),
+            lambda b: b["memories"].append(
+                {"key": "bad-fact", "value": ["not", "text"]}),
+            lambda b: b["tasks"].append(
+                {"id": "bad-task", "status": ["done"]}),
+            lambda b: b["conversations"].append(
+                dict(b["conversations"][0]))):
+        damaged = copy.deepcopy(backup)
+        mutate(damaged)
+        resp = client.post("/backup/restore", json={"backup": damaged})
+        assert resp.status_code == 400, resp.text
     # Replace without the confirm flag is refused.
     resp = client.post("/backup/restore",
                        json={"backup": backup, "mode": "replace"})
