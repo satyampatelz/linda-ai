@@ -4765,6 +4765,9 @@ def test_pwa_accessibility_wiring():
     css = (static / "style.css").read_text()
     assert "button:focus-visible" in css
     assert "@media (prefers-reduced-motion: reduce)" in css
+    assert "content-visibility: auto" in css
+    theme = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
+    assert "blurRadius: 60" not in theme
 
 
 def test_pwa_voice_input():

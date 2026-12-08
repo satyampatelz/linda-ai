@@ -1131,3 +1131,19 @@ a:focus-visible {
   }
   .spinner, .stream-cursor, #micBtn.listening { animation: none !important; }
 }
+
+/* ---- Low-end phone performance ----
+   Backdrop blur and fixed backgrounds are expensive on small GPUs.
+   Keep the same look with a lighter blur, and let long lists skip
+   off-screen rendering work. */
+@media (max-width: 899px), (hover: none) and (pointer: coarse) {
+  body { background-attachment: scroll; }
+  #appbar, #composer, #stepsCol, .modal-card {
+    -webkit-backdrop-filter: blur(8px) saturate(1.2);
+    backdrop-filter: blur(8px) saturate(1.2);
+  }
+}
+.step, .activity-row, .chat-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
+}

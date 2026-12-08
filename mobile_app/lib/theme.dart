@@ -349,8 +349,8 @@ class LindaBackground extends StatelessWidget {
                     color: dark
                         ? const Color(0x2ED4AF37)
                         : const Color(0x47D4AF37),
-                    blurRadius: 60,
-                    spreadRadius: 30,
+                    blurRadius: 36,
+                    spreadRadius: 12,
                   ),
                 ],
               ),
@@ -372,8 +372,8 @@ class LindaBackground extends StatelessWidget {
                     color: dark
                         ? const Color(0x2E10B981)
                         : const Color(0x4210B981),
-                    blurRadius: 60,
-                    spreadRadius: 30,
+                    blurRadius: 36,
+                    spreadRadius: 12,
                   ),
                 ],
               ),
@@ -395,8 +395,8 @@ class LindaBackground extends StatelessWidget {
                     color: dark
                         ? const Color(0x24047857)
                         : const Color(0x2E047857),
-                    blurRadius: 60,
-                    spreadRadius: 30,
+                    blurRadius: 36,
+                    spreadRadius: 12,
                   ),
                 ],
               ),
