@@ -564,7 +564,18 @@ class ApiClient {
 
   dynamic _decode(http.Response resp) {
     final body = resp.body.isEmpty ? '{}' : resp.body;
-    final data = jsonDecode(body);
+    dynamic data;
+    try {
+      data = jsonDecode(body);
+    } on FormatException {
+      if (resp.statusCode >= 400) {
+        throw ApiException(
+          'Server error (${resp.statusCode}).',
+          statusCode: resp.statusCode,
+        );
+      }
+      throw ApiException('The server sent an unreadable reply.');
+    }
     if (resp.statusCode >= 400) {
       final detail = (data is Map && data['detail'] is String)
           ? data['detail'] as String

@@ -23,12 +23,18 @@ class ServerConfig {
   }
 
   static Future<ServerConfig> load() async {
-    final url = await _storage.read(key: _urlKey);
-    final token = await _storage.read(key: _tokenKey);
-    return ServerConfig(
-      baseUrl: (url == null || url.isEmpty) ? defaultBaseUrl : url,
-      apiToken: token ?? '',
-    );
+    try {
+      final url = await _storage.read(key: _urlKey);
+      final token = await _storage.read(key: _tokenKey);
+      return ServerConfig(
+        baseUrl: (url == null || url.isEmpty) ? defaultBaseUrl : url,
+        apiToken: token ?? '',
+      );
+    } catch (_) {
+      // Corrupt/unavailable secure storage must not hang the splash;
+      // fall back to defaults so Settings can repair the connection.
+      return ServerConfig(baseUrl: defaultBaseUrl, apiToken: '');
+    }
   }
 
   Future<void> save() async {

@@ -66,6 +66,7 @@ class _ChatScreenState extends State<ChatScreen> {
   List<TaskStep> _steps = [];
   PendingApproval? _pendingApproval;
   bool _sending = false;
+  bool _pollInFlight = false;
 
   // Side chats: the conversation currently open + all conversations
   // (most recently active first), mirroring the PWA's Chats list.
@@ -78,6 +79,8 @@ class _ChatScreenState extends State<ChatScreen> {
 
   // Composer draft: saved per open chat (debounced) as the user types.
   Timer? _draftTimer;
+  bool _suppressDraftSave = false;
+  int _historyLoadSeq = 0;
 
   // Secure credential box (v0.7): pending token/ID requests, shown as
   // masked input cards in the chat. Dismissed ones stay hidden for
@@ -137,6 +140,7 @@ class _ChatScreenState extends State<ChatScreen> {
   /// Restore one side chat's saved transcript (v0.9) below the welcome
   /// bubble. With no id, the server resolves (or creates) the chat.
   Future<void> _loadChatHistory(int? conversationId) async {
+    final seq = ++_historyLoadSeq;
     (List<ChatHistoryMessage>, int?) result;
     try {
       result = await widget.api.getChatHistory(
@@ -145,7 +149,7 @@ class _ChatScreenState extends State<ChatScreen> {
     } catch (_) {
       return; // server down — try again next time the app opens
     }
-    if (!mounted) return;
+    if (!mounted || seq != _historyLoadSeq) return;
     final (history, resolvedId) = result;
     setState(() {
       if (resolvedId != null) _conversationId = resolvedId;
@@ -168,7 +172,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _scrollToBottom();
     // Restore this chat's unsent draft, if the composer is empty.
     final draft = await DraftPrefs.loadDraft(resolvedId);
-    if (!mounted) return;
+    if (!mounted || seq != _historyLoadSeq) return;
     if (draft != null && _input.text.isEmpty) {
       setState(() => _input.text = draft);
     }
@@ -177,8 +181,13 @@ class _ChatScreenState extends State<ChatScreen> {
   /// Composer draft auto-save: every keystroke restarts a 400ms
   /// timer; when it fires, the draft is saved for the open chat.
   void _onInputChanged() {
+    if (_suppressDraftSave) return;
     _draftTimer?.cancel();
-    _draftTimer = Timer(const Duration(milliseconds: 400), _saveDraftNow);
+    final conversationId = _conversationId;
+    final text = _input.text;
+    _draftTimer = Timer(const Duration(milliseconds: 400), () {
+      unawaited(DraftPrefs.saveDraft(conversationId, text));
+    });
   }
 
   void _saveDraftNow() {
@@ -228,7 +237,9 @@ class _ChatScreenState extends State<ChatScreen> {
     // Keep the old chat's unsent draft, clear the composer for the
     // new chat (its own draft is restored by _loadChatHistory).
     _flushDraft();
+    _suppressDraftSave = true;
     _input.clear();
+    _suppressDraftSave = false;
     if (mounted) setState(() => _editingHistoryIndex = null);
     _conversationId = id;
     _steps = [];
@@ -531,13 +542,34 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _pollOnce() async {
     final taskId = _taskId;
-    if (taskId == null) return;
+    if (taskId == null || _pollInFlight) return;
+    _pollInFlight = true;
     LindaTask task;
     try {
       task = await widget.api.getTask(taskId);
+    } on ApiException catch (e) {
+      _pollInFlight = false;
+      if (!mounted || _taskId != taskId) return;
+      if (e.statusCode == 404 || e.statusCode == 401) {
+        _finishTask(LindaTask(
+          id: taskId,
+          message: '',
+          status: 'error',
+          steps: const [],
+          result: null,
+          createdAt: '',
+          pendingApproval: null,
+          error: e.statusCode == 404
+              ? 'This task is no longer on the server (it may have restarted). Send the message again.'
+              : 'The server rejected the API token. Check it in Settings.',
+        ));
+      }
+      return; // other failures are transient — keep polling
     } catch (_) {
+      _pollInFlight = false;
       return; // transient hiccup — keep polling
     }
+    _pollInFlight = false;
     if (!mounted || _taskId != taskId) return;
     setState(() {
       _steps = task.steps;
@@ -1071,6 +1103,7 @@ class _ChatScreenState extends State<ChatScreen> {
           _ApprovalCard(approval: _pendingApproval!, onDecide: _decideApproval),
         for (final p in _pendingCredentials)
           _SecureCredentialCard(
+            key: ValueKey('credential-${p.platform}'),
             api: widget.api,
             pending: p,
             onSaved: _checkMessagingPending,
@@ -1510,6 +1543,7 @@ class _ApprovalCard extends StatelessWidget {
 /// chat message. Values are never logged or shown back.
 class _SecureCredentialCard extends StatefulWidget {
   const _SecureCredentialCard({
+    super.key,
     required this.api,
     required this.pending,
     required this.onSaved,
@@ -1577,6 +1611,19 @@ class _SecureCredentialCardState extends State<_SecureCredentialCard> {
     super.initState();
     for (final field in _orderedFields) {
       _controllers[field] = TextEditingController();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _SecureCredentialCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.pending.platform != widget.pending.platform ||
+        oldWidget.pending.fields.join(',') != widget.pending.fields.join(',')) {
+      _doneMessage = null;
+      _error = null;
+      for (final field in _orderedFields) {
+        _controllers.putIfAbsent(field, TextEditingController.new);
+      }
     }
   }
 
@@ -1912,6 +1959,8 @@ class _BrowserPanelState extends State<_BrowserPanel> {
   Timer? _stateTimer;
   Timer? _frameTimer;
   bool _stopping = false;
+  bool _statePollInFlight = false;
+  bool _frameFetchInFlight = false;
   final TextEditingController _typeController = TextEditingController();
 
   // Saved browser pages (GET /browser/bookmarks) — loaded once at
@@ -1947,17 +1996,30 @@ class _BrowserPanelState extends State<_BrowserPanel> {
   }
 
   Future<void> _pollState() async {
-    final s = await widget.api.browserState();
-    if (!mounted || s == null) return;
-    setState(() => _state = s);
-    if (s.open && _frame == null) unawaited(_fetchFrame());
+    if (_statePollInFlight) return;
+    _statePollInFlight = true;
+    try {
+      final s = await widget.api.browserState();
+      if (!mounted || s == null) return;
+      setState(() => _state = s);
+      if (s.open && _frame == null) unawaited(_fetchFrame());
+    } finally {
+      _statePollInFlight = false;
+    }
   }
 
   Future<void> _fetchFrame() async {
-    final bytes = await widget.api
-        .fetchShot('/browser/shot?t=${DateTime.now().millisecondsSinceEpoch}');
-    if (!mounted || bytes == null) return;
-    setState(() => _frame = bytes);
+    if (_frameFetchInFlight) return;
+    _frameFetchInFlight = true;
+    try {
+      final bytes = await widget.api.fetchShot(
+        '/browser/shot?t=${DateTime.now().millisecondsSinceEpoch}',
+      );
+      if (!mounted || bytes == null) return;
+      setState(() => _frame = bytes);
+    } finally {
+      _frameFetchInFlight = false;
+    }
   }
 
   void _applyState(BrowserState? s) {

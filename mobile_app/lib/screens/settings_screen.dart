@@ -47,7 +47,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _tokenCtrl = TextEditingController();
   final _keyCtrl = TextEditingController();
   final _modelCtrl = TextEditingController();
-  final _maxStepsCtrl = TextEditingController();
+  final _maxStepsCtrl = TextEditingController(text: '30');
   final _memoryKeyCtrl = TextEditingController();
   final _memoryValueCtrl = TextEditingController();
   // No messaging fields (v0.7): WhatsApp/Instagram auto-reply is
@@ -245,12 +245,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   /// Show one provider's saved key/model state in the fields.
-  void _showProvider(String provider) {
+  void _showProvider(String provider, {bool preserveKey = false}) {
     final s = _settings;
     final meta = _providers[provider] ?? _providers['gemini']!;
     setState(() {
       _provider = provider;
-      _keyCtrl.clear();
+      if (!preserveKey) _keyCtrl.clear();
       _keySet = s?.providerKeySet[provider] ?? false;
       _keyMasked = s?.providerKeyMasked[provider] ?? '';
       final savedModel = s?.providerModels[provider] ?? '';
@@ -269,7 +269,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _keySet = s.keySet;
         _keyMasked = s.keyMasked;
         _modelCtrl.text = s.model;
-        _approval = s.approvalMode;
+        _approval = s.approvalMode == 'ask' ? 'ask' : 'auto';
         _browser = s.browserHeadless ? 'headless' : 'visible';
         _maxStepsCtrl.text = s.maxAgentSteps.toString();
         _loading = false;
@@ -333,10 +333,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     // Server connection lives in secure storage on this phone only.
     final config = ServerConfig(baseUrl: url, apiToken: _tokenCtrl.text.trim());
-    await config.save();
-    widget.api.updateConfig(config);
-    widget.onConfigChanged(config);
-
     // The rest goes to the server (same as the PWA). The key/model
     // fields always belong to the selected provider.
     final payload = <String, dynamic>{
@@ -350,6 +346,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
       payload['${_provider}_api_key'] = _keyCtrl.text.trim();
     }
     try {
+      await config.save();
+      widget.api.updateConfig(config);
+      widget.onConfigChanged(config);
       await widget.api.updateSettings(payload);
       if (!mounted) return;
       setState(() {
@@ -681,7 +680,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             // Pasting a key pre-fills the provider from its prefix
             // (a bare "sk-..." key is ambiguous and never auto-picks).
             final hint = _detectProviderHint(v.trim());
-            if (hint != null && hint != _provider) _showProvider(hint);
+            if (hint != null && hint != _provider) {
+              _showProvider(hint, preserveKey: true);
+            }
           },
           decoration: InputDecoration(
             hintText: _keySet ? 'Key set: $_keyMasked' : 'No key set yet',
