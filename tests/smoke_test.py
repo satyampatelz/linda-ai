@@ -557,7 +557,7 @@ def test_pwa_voice_wiring():
                  "Listening…", "autoSpeakEnabled"):
         assert want in js, f"app.js missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v31" in sw, "service worker cache not bumped to v31"
+    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
     # The Flutter app declares the voice packages.
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "speech_to_text:" in pubspec, "pubspec missing speech_to_text"
@@ -1805,7 +1805,7 @@ def test_pwa_streaming_wiring():
     css = (static / "style.css").read_text()
     assert ".stream-cursor" in css
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v31" in sw, "service worker cache not bumped to v31"
+    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
 
 
 def test_flutter_streaming_wiring():
@@ -2483,7 +2483,7 @@ def test_browser_panel_buttons_wiring():
     for want in (".btn-open", ".btn-stop-task"):
         assert want in css, f"style.css missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v31" in sw, "service worker cache not bumped to v31"
+    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
     dart = "".join(
         p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
     )
@@ -4195,7 +4195,7 @@ def test_pwa_header_logo():
     assert ".logo {" in css and "object-fit: cover" in css, \
         "style.css .logo is not image-ready"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v31" in sw, "service worker cache not bumped to v31"
+    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
     dart = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
     assert "Image.asset(" in dart and "'assets/icon.png'" in dart, \
         "Flutter LindaLogo does not use the app icon asset"
@@ -4219,7 +4219,7 @@ def test_premium_header():
     assert '● Ready' in js and 'brandSub' in js, \
         "app.js does not set the Ready pill / subtitle"
     css = (static / "style.css").read_text()
-    for want in (".brand-sub", ".pill-on { color: #15803d; background: #dcfce7",
+    for want in (".brand-sub", ".pill-on { color: #065f46; background: #d1fae5",
                  "--user-bubble: linear-gradient(135deg, #5b8def",
                  ".msg.user .bubble {\n  background: var(--user-bubble);\n  color: #fff;",
                  "border-radius: 28px", "width: 48px; height: 48px"):
@@ -4839,7 +4839,7 @@ def test_pwa_install_splash():
         assert want in css, f"style.css missing {want}"
     # The service worker cache is bumped to v30 with this batch.
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v31" in sw, "service worker cache not bumped to v31"
+    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
 
 
 def test_pwa_health_panel():
@@ -4994,7 +4994,7 @@ def test_service_worker_never_caches_api():
     old handler cached GET /browser/bookmarks at first load, so after
     adding a bookmark and reloading, the list still showed empty."""
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v31" in sw, "service worker cache not bumped to v31"
+    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
     for want in ("isShell", "SHELL_FILES.indexOf(url.pathname)",
                  "event.respondWith(fetch(event.request))"):
         assert want in sw, f"sw.js missing {want}"
@@ -5029,7 +5029,7 @@ def test_pwa_backup():
     assert "function backupMsg(text, isError)" in js, \
         "app.js missing the backupMsg helper"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v31" in sw, "service worker cache not bumped to v31"
+    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
 
 
 def test_pwa_in_chat_search():

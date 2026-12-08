@@ -1,23 +1,24 @@
 /* Linda — mobile-first chat app UI.
-   "Light Colourful" design, v0.5 polish: a smoother, more sophisticated
-   pastel flow (sky → periwinkle → lavender → lilac-rose → peach →
-   warm cream), soft ambient glows, layered glass bubbles with fine
-   light borders, and a fully custom hand-drawn icon set (no Material
-   Icons, no icon fonts, no emoji). Light theme throughout. */
+   Premium emerald + gold design matched to Linda's real logo: deep
+   emerald, warm ivory and restrained gold edges, with readable glass
+   surfaces and a fully custom hand-drawn icon set (no Material Icons,
+   no icon fonts, no emoji, no generated artwork). */
 :root {
-  --bg-gradient: linear-gradient(160deg, #d6ecfd 0%, #dde6fd 22%, #e9e1fc 42%, #f6e3f2 60%, #fde7d3 80%, #fdf0d8 100%);
-  --text: #1e2a4a;
-  --muted: #5f6f92;
-  --accent: #7c6cf0;
-  --accent-2: #16a34a;
+  --bg-gradient: linear-gradient(160deg, #eef8f1 0%, #e2f2e7 30%, #f7efda 62%, #e8f5ee 82%, #fff8e6 100%);
+  --text: #12352b;
+  --muted: #527064;
+  --accent: #047857;
+  --accent-2: #059669;
+  --gold: #b45309;
+  --gold-soft: #d4af37;
   --danger: #dc2626;
-  --gradient-accent: linear-gradient(135deg, #38bdf8 0%, #a78bfa 52%, #fb923c 100%);
-  --glass: rgba(255, 255, 255, 0.62);
-  --glass-strong: rgba(255, 255, 255, 0.88);
-  --glass-border: rgba(255, 255, 255, 0.8);
-  --shadow-soft: 0 1px 2px rgba(90, 110, 160, 0.08), 0 10px 28px rgba(90, 110, 160, 0.15);
-  --shadow-card: 0 1px 2px rgba(90, 110, 160, 0.07), 0 6px 18px rgba(90, 110, 160, 0.13), inset 0 1px 0 rgba(255, 255, 255, 0.7);
-  --shadow-lift: 0 2px 4px rgba(90, 110, 160, 0.09), 0 16px 40px rgba(90, 110, 160, 0.19), inset 0 1px 0 rgba(255, 255, 255, 0.75);
+  --gradient-accent: linear-gradient(135deg, #065f46 0%, #10b981 58%, #c99a2e 100%);
+  --glass: rgba(255, 253, 245, 0.72);
+  --glass-strong: rgba(255, 253, 245, 0.93);
+  --glass-border: rgba(180, 145, 70, 0.30);
+  --shadow-soft: 0 1px 2px rgba(6, 78, 59, 0.08), 0 10px 28px rgba(6, 78, 59, 0.14);
+  --shadow-card: 0 1px 2px rgba(6, 78, 59, 0.07), 0 6px 18px rgba(6, 78, 59, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.78);
+  --shadow-lift: 0 2px 4px rgba(6, 78, 59, 0.09), 0 16px 40px rgba(6, 78, 59, 0.17), inset 0 1px 0 rgba(255, 255, 255, 0.8);
   --user-bubble: linear-gradient(135deg, #5b8def 0%, #7c6cf0 100%);
   --agent-bubble: rgba(255, 255, 255, 0.92);
   --radius: 20px;
@@ -45,10 +46,10 @@ body::before {
   position: fixed; inset: 0;
   pointer-events: none;
   background:
-    radial-gradient(480px 360px at 92% -6%, rgba(251, 191, 36, 0.30), transparent 70%),
-    radial-gradient(520px 380px at -8% 96%, rgba(56, 189, 248, 0.32), transparent 70%),
-    radial-gradient(420px 320px at 98% 72%, rgba(167, 139, 250, 0.24), transparent 70%),
-    radial-gradient(380px 300px at 18% 8%, rgba(244, 114, 182, 0.16), transparent 70%);
+    radial-gradient(480px 360px at 92% -6%, rgba(212, 175, 55, 0.28), transparent 70%),
+    radial-gradient(520px 380px at -8% 96%, rgba(16, 185, 129, 0.25), transparent 70%),
+    radial-gradient(420px 320px at 98% 72%, rgba(4, 120, 87, 0.16), transparent 70%),
+    radial-gradient(380px 300px at 18% 8%, rgba(255, 248, 220, 0.42), transparent 70%);
 }
 body::after {
   content: "";
@@ -74,11 +75,11 @@ body::after {
   justify-content: space-between;
   gap: 8px;
   padding: 12px 16px;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.78) 0%, rgba(255, 255, 255, 0.58) 100%);
+  background: linear-gradient(180deg, rgba(255, 253, 245, 0.90) 0%, rgba(238, 248, 241, 0.76) 100%);
   -webkit-backdrop-filter: blur(18px) saturate(1.5);
   backdrop-filter: blur(18px) saturate(1.5);
   border-bottom: 1px solid var(--glass-border);
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.6), 0 8px 24px rgba(90, 110, 160, 0.1);
+  box-shadow: 0 1px 0 rgba(212, 175, 55, 0.28), 0 8px 24px rgba(6, 78, 59, 0.12);
   flex-shrink: 0;
 }
 
@@ -88,7 +89,7 @@ body::after {
   width: 42px; height: 42px;
   border-radius: 14px;
   object-fit: cover; display: block;
-  box-shadow: 0 5px 14px rgba(124, 108, 240, 0.4);
+  box-shadow: 0 5px 14px rgba(4, 120, 87, 0.38), 0 0 0 1px rgba(212, 175, 55, 0.45);
   flex-shrink: 0;
 }
 
@@ -105,7 +106,7 @@ body::after {
   box-shadow: var(--shadow-card);
   white-space: nowrap;
 }
-.pill-on { color: #15803d; background: #dcfce7; border-color: #bbf7d0; }
+.pill-on { color: #065f46; background: #d1fae5; border-color: #d4af37; }
 .pill-off { color: #dc2626; }
 
 .icon-btn {
@@ -262,23 +263,23 @@ body::after {
 #composer {
   display: flex; gap: 9px; align-items: flex-end;
   padding: 12px 14px calc(14px + env(safe-area-inset-bottom));
-  background: rgba(255, 255, 255, 0.62);
-  -webkit-backdrop-filter: blur(18px) saturate(1.5);
-  backdrop-filter: blur(18px) saturate(1.5);
+  background: rgba(255, 253, 245, 0.82);
+  -webkit-backdrop-filter: blur(14px) saturate(1.35);
+  backdrop-filter: blur(14px) saturate(1.35);
   border-top: 1px solid var(--glass-border);
-  box-shadow: 0 -8px 24px rgba(90, 110, 160, 0.09);
+  box-shadow: 0 -8px 24px rgba(6, 78, 59, 0.10);
   flex-shrink: 0;
 }
 #input {
   flex: 1; resize: none; max-height: 120px;
-  background: rgba(255, 255, 255, 0.96); color: var(--text);
-  border: 1px solid rgba(255, 255, 255, 0.9); border-radius: 28px;
+  background: rgba(255, 253, 245, 0.97); color: var(--text);
+  border: 1px solid rgba(180, 145, 70, 0.34); border-radius: 28px;
   padding: 13px 18px; font-size: 15px; font-family: inherit; outline: none;
-  box-shadow: 0 1px 2px rgba(90, 110, 160, 0.07), 0 6px 18px rgba(90, 110, 160, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  box-shadow: 0 1px 2px rgba(6, 78, 59, 0.07), 0 6px 18px rgba(6, 78, 59, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.85);
   line-height: 1.45;
 }
-#input::placeholder { color: #94a3c8; }
-#input:focus { border-color: #a78bfa; box-shadow: 0 0 0 3px rgba(167, 139, 250, 0.22), 0 4px 14px rgba(90, 110, 160, 0.1); }
+#input::placeholder { color: #71877c; }
+#input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.20), 0 4px 14px rgba(6, 78, 59, 0.10); }
 
 /* Send button: gradient + layered shadow + inner top highlight. */
 #sendBtn {
@@ -286,23 +287,23 @@ body::after {
   background: var(--gradient-accent); color: #fff;
   cursor: pointer; flex-shrink: 0; padding: 0;
   display: flex; align-items: center; justify-content: center;
-  box-shadow: 0 6px 16px rgba(124, 108, 240, 0.45), 0 2px 4px rgba(124, 108, 240, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.5), inset 0 -2px 4px rgba(124, 108, 240, 0.22);
+  box-shadow: 0 6px 16px rgba(4, 120, 87, 0.42), 0 2px 4px rgba(4, 120, 87, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.5), inset 0 -2px 4px rgba(6, 78, 59, 0.22);
   transition: transform 0.12s ease, box-shadow 0.12s ease;
 }
-#sendBtn:hover { transform: translateY(-1px); box-shadow: 0 8px 20px rgba(124, 108, 240, 0.5), 0 2px 4px rgba(124, 108, 240, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.5), inset 0 -2px 4px rgba(124, 108, 240, 0.22); }
+#sendBtn:hover { transform: translateY(-1px); box-shadow: 0 8px 20px rgba(4, 120, 87, 0.48), 0 2px 4px rgba(4, 120, 87, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.5), inset 0 -2px 4px rgba(6, 78, 59, 0.22); }
 #sendBtn:active { transform: scale(0.93); }
 #sendBtn:disabled { opacity: 0.5; cursor: default; }
 #sendBtn svg { display: block; margin-left: -1px; }
 
-/* Mic button — the hero detail: glass circle with a soft gradient
-   tint, a fine violet glow, and the custom orbit-mic glyph. */
+/* Mic button — warm ivory glass with a fine emerald glow and the
+   custom orbit-mic glyph. */
 #micBtn {
   width: 46px; height: 46px; border: 1px solid var(--glass-border);
   border-radius: 50%;
-  background: linear-gradient(135deg, rgba(255, 255, 255, 0.96) 0%, rgba(233, 226, 253, 0.92) 100%);
+  background: linear-gradient(135deg, rgba(255, 253, 245, 0.97) 0%, rgba(220, 242, 228, 0.94) 100%);
   cursor: pointer; flex-shrink: 0; padding: 0;
   display: flex; align-items: center; justify-content: center;
-  box-shadow: 0 4px 14px rgba(124, 108, 240, 0.28), 0 0 0 3px rgba(167, 139, 250, 0.1), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  box-shadow: 0 4px 14px rgba(4, 120, 87, 0.25), 0 0 0 3px rgba(212, 175, 55, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.8);
   transition: transform 0.12s ease, box-shadow 0.12s ease;
 }
 #micBtn:active { transform: scale(0.93); }
@@ -828,10 +829,10 @@ body::after {
 #attachBtn {
   width: 46px; height: 46px; border: 1px solid var(--glass-border);
   border-radius: 50%;
-  background: linear-gradient(135deg, rgba(255, 255, 255, 0.96) 0%, rgba(233, 226, 253, 0.92) 100%);
+  background: linear-gradient(135deg, rgba(255, 253, 245, 0.97) 0%, rgba(220, 242, 228, 0.94) 100%);
   cursor: pointer; flex-shrink: 0; padding: 0;
   display: flex; align-items: center; justify-content: center;
-  box-shadow: 0 4px 14px rgba(124, 108, 240, 0.28), 0 0 0 3px rgba(167, 139, 250, 0.1), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  box-shadow: 0 4px 14px rgba(4, 120, 87, 0.25), 0 0 0 3px rgba(212, 175, 55, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.8);
   transition: transform 0.12s ease, box-shadow 0.12s ease;
 }
 #attachBtn:active { transform: scale(0.93); }
