@@ -5,7 +5,7 @@
    /settings, ...) — always goes to the network. Caching API GETs
    once served stale answers (e.g. an empty bookmark list cached at
    first load, shown again after a bookmark was added). */
-var CACHE_NAME = "linda-shell-v33";
+var CACHE_NAME = "linda-shell-v34";
 var SHELL_FILES = [
   "/",
   "/index.html",

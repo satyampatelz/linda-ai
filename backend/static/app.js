@@ -123,26 +123,43 @@
   // sent nowhere except this server. On a laptop server (no token set)
   // this does nothing at all — no prompt, no header.
   var TOKEN_KEY = "linda_api_token";
-  var tokenAsked = false;
+  var tokenPromptPromise = null;
   function getToken() { try { return localStorage.getItem(TOKEN_KEY) || ""; } catch (e) { return ""; } }
   function setToken(t) { try { localStorage.setItem(TOKEN_KEY, t || ""); } catch (e) {} }
+  function promptForToken() {
+    if (!tokenPromptPromise) {
+      tokenPromptPromise = Promise.resolve().then(function () {
+        var t = window.prompt("This server needs an API token (set as API_TOKEN in the server's .env). Enter the token:");
+        if (t && t.trim()) {
+          setToken(t.trim());
+          return true;
+        }
+        return false;
+      }).then(function (ok) {
+        tokenPromptPromise = null;
+        return ok;
+      });
+    }
+    return tokenPromptPromise;
+  }
 
-  function apiFetch(url, options) {
+  function apiFetch(url, options, retried) {
     options = options || {};
     var headers = {};
     var k;
     for (k in options.headers) headers[k] = options.headers[k];
-    var token = getToken();
+    var sameOrigin = true;
+    try { sameOrigin = new URL(url, window.location.href).origin === window.location.origin; } catch (e) { sameOrigin = false; }
+    var token = sameOrigin ? getToken() : "";
     if (token) headers["Authorization"] = "Bearer " + token;
-    options.headers = headers;
-    return fetch(url, options).then(function (resp) {
-      if (resp.status === 401 && !tokenAsked) {
-        tokenAsked = true; // one prompt max per page load
-        var t = window.prompt("This server needs an API token (set as API_TOKEN in the server's .env). Enter the token:");
-        if (t && t.trim()) {
-          setToken(t.trim());
-          return apiFetch(url, options); // retry once with the new token
-        }
+    var opts = {};
+    for (k in options) opts[k] = options[k];
+    opts.headers = headers;
+    return fetch(url, opts).then(function (resp) {
+      if (resp.status === 401 && sameOrigin && !retried) {
+        return promptForToken().then(function (ok) {
+          return ok ? apiFetch(url, options, true) : resp;
+        });
       }
       return resp;
     });
@@ -152,6 +169,7 @@
   var sendInFlight = false; // POST /chat started, task id not back yet
   var pollTimer = null;
   var historyLoadSeq = 0; // only the newest history load may render
+  var conversationsLoadSeq = 0;
   var renderedSteps = 0;
   var lastShotUrl = "";
   var liveShotObjectUrl = "";
@@ -177,7 +195,9 @@
     return String(s)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function scrollChat() {
@@ -879,7 +899,7 @@
   // ---- Health / status line ----
   function refreshHealth() {
     apiFetch("/health")
-      .then(function (r) { return r.json(); })
+      .then(function (r) { if (!r.ok) throw new Error("health"); return r.json(); })
       .then(function (h) {
         if (h && h.provider_label) brainLabel = h.provider_label;
         markOnline();
@@ -1453,8 +1473,9 @@
     // Individual checks.
     html += "<div class='health-section'>Checks</div>";
     data.checks.forEach(function (c) {
-      var icon = HEALTH_ICONS[c.status] || HEALTH_ICONS.skip;
-      html += "<div class='health-row " + c.status + "'>" +
+      var statusCls = ["ok", "fail", "skip"].indexOf(c.status) >= 0 ? c.status : "skip";
+      var icon = HEALTH_ICONS[statusCls] || HEALTH_ICONS.skip;
+      html += "<div class='health-row " + statusCls + "'>" +
         "<div class='health-head'><span class='health-icon'>" + icon + "</span>" +
         escapeHtml(c.label) + "</div>";
       if (c.detail) html += "<div class='health-detail'>" + escapeHtml(c.detail) + "</div>";
@@ -1526,6 +1547,9 @@
   var browserControlled = false;
   var browserStateTimer = null;
   var browserFrameTimer = null;
+  var browserFrameInFlight = false;
+  var browserStateInFlight = false;
+  var browserPanelSeq = 0;
   var scrollAccum = 0;
   var scrollTimer = null;
 
@@ -1538,10 +1562,18 @@
   }
 
   function fetchBrowserFrame(url) {
+    if (browserFrameInFlight || document.hidden) return;
+    browserFrameInFlight = true;
+    var seq = browserPanelSeq;
     apiFetch(url)
       .then(function (r) { if (!r.ok) throw new Error("shot"); return r.blob(); })
-      .then(showBrowserFrame)
-      .catch(function () { /* live view is best-effort */ });
+      .then(function (blob) {
+        if (seq === browserPanelSeq && !browserLive.classList.contains("hidden")) {
+          showBrowserFrame(blob);
+        }
+      })
+      .catch(function () { /* live view is best-effort */ })
+      .then(function () { browserFrameInFlight = false; });
   }
 
   function refreshBrowserFrame() {
@@ -1569,6 +1601,7 @@
 
   function applyBrowserState(state) {
     if (!state || !state.open) {
+      browserPanelSeq++;
       browserLive.classList.add("hidden");
       stopBrowserFramePolling();
       browserControlled = false;
@@ -1590,10 +1623,13 @@
   }
 
   function pollBrowserState() {
+    if (browserStateInFlight || document.hidden) return;
+    browserStateInFlight = true;
     apiFetch("/browser/state")
       .then(function (r) { if (!r.ok) throw new Error("state"); return r.json(); })
       .then(applyBrowserState)
-      .catch(function () { /* panel state is best-effort */ });
+      .catch(function () { /* panel state is best-effort */ })
+      .then(function () { browserStateInFlight = false; });
   }
 
   function startBrowserPolling() {
@@ -2303,7 +2339,7 @@
       main.innerHTML =
         '<span class="chat-item-title">' + escapeHtml(c.title || "New chat") + "</span>" +
         '<span class="chat-item-meta">' + escapeHtml(formatChatDate(c.updated_at)) +
-        (c.message_count ? " · " + c.message_count + " messages" : "") + "</span>";
+        (Number(c.message_count) ? " · " + Number(c.message_count) + " messages" : "") + "</span>";
       main.addEventListener("click", function () { openConversation(c.id); });
       var pin = document.createElement("button");
       pin.type = "button";
@@ -2361,9 +2397,11 @@
   }
 
   function loadConversations() {
+    var seq = ++conversationsLoadSeq;
     return apiFetch("/conversations")
-      .then(function (r) { return r.json(); })
+      .then(function (r) { if (!r.ok) throw new Error("conversations"); return r.json(); })
       .then(function (d) {
+        if (seq !== conversationsLoadSeq) return conversations;
         conversations = (d && d.conversations) || [];
         renderChatsList();
         return conversations;
@@ -2376,9 +2414,11 @@
   function searchChats(q) {
     chatSearchQuery = (q || "").trim();
     if (!chatSearchQuery) { loadConversations(); return; }
+    var seq = ++conversationsLoadSeq;
     apiFetch("/conversations/search?q=" + encodeURIComponent(chatSearchQuery))
-      .then(function (r) { return r.json(); })
+      .then(function (r) { if (!r.ok) throw new Error("search"); return r.json(); })
       .then(function (d) {
+        if (seq !== conversationsLoadSeq) return;
         conversations = (d && d.conversations) || [];
         renderChatsList();
       })
@@ -2399,6 +2439,7 @@
       return;
     }
     saveDraftNow(); // keep the old chat's draft under its own id
+    if (draftTimer) { clearTimeout(draftTimer); draftTimer = null; }
     if (editingMsg) { editingMsg = null; editHint.classList.add("hidden"); }
     currentConversationId = id;
     clearChatBubbles();
@@ -2507,17 +2548,20 @@
   }
   function scheduleDraftSave() {
     if (draftTimer) clearTimeout(draftTimer);
-    draftTimer = setTimeout(saveDraftNow, 300);
+    var key = draftKey();
+    var text = inputEl.value;
+    draftTimer = setTimeout(function () {
+      try { localStorage.setItem(key, text); } catch (e) {}
+    }, 300);
   }
   function clearDraft() {
+    if (draftTimer) { clearTimeout(draftTimer); draftTimer = null; }
     try { localStorage.removeItem(draftKey()); } catch (e) {}
   }
   function restoreDraft() {
-    var d = readDraft();
-    if (d) {
-      inputEl.value = d;
-      autosizeComposer();
-    }
+    inputEl.value = readDraft();
+    inputEl.style.removeProperty("height");
+    autosizeComposer();
   }
 
   // Composer grows as you type (up to 120px). The grow logic lives in
@@ -2549,7 +2593,7 @@
 
   // Enter sends, Shift+Enter makes a new line. Textarea grows as you type.
   inputEl.addEventListener("keydown", function (e) {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       form.requestSubmit();
     }
@@ -2558,14 +2602,28 @@
   inputEl.addEventListener("input", scheduleDraftSave);
 
   // ---- Approval buttons (ask mode only) ----
+  var approvalInFlight = false;
   function decide(approve) {
-    if (!currentTaskId) return;
+    if (!currentTaskId || approvalInFlight) return;
+    approvalInFlight = true;
+    var yes = document.getElementById("approveYes");
+    var no = document.getElementById("approveNo");
+    yes.disabled = true;
+    no.disabled = true;
     apiFetch("/tasks/" + currentTaskId + "/approve", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ approve: approve }),
-    }).catch(function () { /* polling will surface any problem */ });
-    approvalCard.classList.add("hidden");
+    }).then(function (r) {
+      if (!r.ok) throw new Error("approval failed");
+      approvalCard.classList.add("hidden");
+    }).catch(function () {
+      showToast("Couldn't record that decision — try again.", true);
+    }).then(function () {
+      approvalInFlight = false;
+      yes.disabled = false;
+      no.disabled = false;
+    });
   }
   document.getElementById("approveYes").addEventListener("click", function () { decide(true); });
   document.getElementById("approveNo").addEventListener("click", function () { decide(false); });
