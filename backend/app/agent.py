@@ -205,9 +205,9 @@ YOUR TOOLS
 # original message (it needs the digits to fill the form), but every
 # persistence boundary below runs through these helpers first.
 # ---------------------------------------------------------------------------
-_OTP_DIGITS_RE = re.compile(r"(?<!\d)\d{4,8}(?!\d)")
+_OTP_DIGITS_RE = re.compile(r"(?<!\d)\d(?:[ -]?\d){3,7}(?![ -]?\d)")
 _BARE_OTP_RE = re.compile(
-    r"^\s*(?:otp|code|verification(?:\s+code)?|ओटीपी)?\s*[:\-]?\s*(\d{4,8})\s*$",
+    r"^\s*(?:otp|code|verification(?:\s+code)?|ओटीपी)?\s*[:\-]?\s*(\d(?:[ -]?\d){3,7})(?:\s+.*)?$",
     re.IGNORECASE,
 )
 _OTP_WORD_RE = re.compile(
@@ -226,27 +226,38 @@ def redact_otp_text(text: str) -> str:
     stripped = text.strip()
     if _BARE_OTP_RE.match(stripped) or _OTP_WORD_RE.search(stripped):
         return _OTP_DIGITS_RE.sub(_CODE_MASK, stripped)
-    return text
+    # A code the model echoes without the keyword ("482916 bhar diya")
+    # is still a code at a persistence boundary.
+    return re.sub(r"^\s*\d(?:[ -]?\d){3,7}(?![ -]?\d)",
+                  _CODE_MASK, text, count=1)
+
+
+def _redact_value(value):
+    if isinstance(value, str):
+        return redact_otp_text(value)
+    if isinstance(value, dict):
+        return {k: (_CODE_MASK if k == "code" else _redact_value(v))
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_value(v) for v in value]
+    return value
 
 
 def _redact_args(action: str, args: dict) -> dict:
-    """Mask one-time codes in tool args before they are stored or
-    logged. Only browser_fill_otp ever carries a code."""
-    if action == "browser_fill_otp" and isinstance(args, dict) \
-            and "code" in args:
-        masked = dict(args)
-        masked["code"] = _CODE_MASK
-        return masked
-    return args
+    """Mask one-time codes anywhere in tool args before storage.
+    browser_type/memory tools can carry a code too, not only
+    browser_fill_otp."""
+    return _redact_value(args or {})
 
 
 def _redact_step(step: dict) -> dict:
-    """Strip one-time codes from a step before it is stored — the UI
-    shows steps live, so a code must never appear there."""
+    """Strip one-time codes from every stored step field — the UI
+    shows steps live, so a code must never appear there. The model's
+    in-memory observation is separate and remains usable."""
     step = dict(step)
+    step["thought"] = redact_otp_text(step.get("thought") or "")
     step["args"] = _redact_args(step.get("action", ""), step.get("args") or {})
-    if step.get("action") == "finish":
-        step["result"] = redact_otp_text(step.get("result") or "")
+    step["result"] = redact_otp_text(step.get("result") or "")
     return step
 
 
@@ -282,6 +293,12 @@ class TaskStore:
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
         return task_id
+
+    def clear(self):
+        """Drop all in-memory tasks (backup replace)."""
+        with self._lock:
+            self._tasks.clear()
+            self._stop_requested.clear()
 
     def request_stop(self, task_id: str) -> bool:
         """Ask a running task to stop at the next checkpoint. Returns False
@@ -319,6 +336,7 @@ class TaskStore:
                 existed = True
                 conversation_id = self._tasks[task_id].get("conversation_id")
                 self._tasks[task_id]["status"] = "stopped"
+                message = redact_otp_text(message)
                 self._tasks[task_id]["result"] = message
                 self._tasks[task_id]["partial"] = None
         # The stop message is what the user sees in the chat bubble —
@@ -339,6 +357,8 @@ class TaskStore:
                 existed = True
                 conversation_id = self._tasks[task_id].get("conversation_id")
                 self._tasks[task_id]["status"] = "stopped"
+                result = redact_otp_text(result)
+                remaining = redact_otp_text(remaining)
                 self._tasks[task_id]["result"] = result
                 self._tasks[task_id]["error"] = None
                 self._tasks[task_id]["remaining"] = remaining
@@ -405,6 +425,8 @@ class TaskStore:
                 existed = True
                 conversation_id = self._tasks[task_id].get("conversation_id")
                 self._tasks[task_id]["status"] = "error" if error else "done"
+                result = redact_otp_text(result) if result else result
+                error = redact_otp_text(error) if error else error
                 self._tasks[task_id]["result"] = result
                 self._tasks[task_id]["error"] = error
                 self._tasks[task_id]["partial"] = None
@@ -424,6 +446,8 @@ def _save_agent_message(text: str, conversation_id=None):
     the model echoed one back (it is told not to, but this is the
     safety net). Failures here must never break the task itself."""
     try:
+        if conversation_id is not None and not memory.get_conversation(conversation_id):
+            return
         memory.log_message(
             "agent", redact_otp_text(text or ""),
             conversation_id=conversation_id)
@@ -578,7 +602,7 @@ def _remaining_note(log_message: str, steps: list) -> str:
     return (
         f"Stopped after {len(done)} step(s). "
         f"Last step: {last.get('action', 'step')} — "
-        f"{last.get('thought', '')}. Task: {log_message}"
+        f"{redact_otp_text(last.get('thought', ''))}. Task: {log_message}"
     )
 
 

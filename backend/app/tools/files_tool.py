@@ -39,7 +39,11 @@ def files_list(path: str = ".") -> str:
         if p.is_dir():
             lines.append(f"[dir]  {p.name}/")
         else:
-            lines.append(f"       {p.name} ({p.stat().st_size} bytes)")
+            try:
+                size = p.stat().st_size
+            except OSError:
+                size = 0
+            lines.append(f"       {p.name} ({size} bytes)")
     return f"Contents of {path}:\n" + "\n".join(lines)
 
 

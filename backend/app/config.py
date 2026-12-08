@@ -6,6 +6,7 @@ the UI offers). .env itself is git-ignored; copy .env.example to .env if
 you prefer editing the file by hand.
 """
 import os
+import threading
 from pathlib import Path
 
 from dotenv import load_dotenv, set_key
@@ -15,6 +16,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 # Where settings live. LINDA_ENV_FILE lets tests point at a temp file.
 ENV_PATH = Path(os.getenv("LINDA_ENV_FILE", str(BASE_DIR / ".env")))
+_ENV_WRITE_LOCK = threading.RLock()
 
 
 def _heal_env_encoding() -> None:
@@ -391,6 +393,11 @@ def save_settings(values: dict) -> None:
     None means "leave this key alone". An empty string for gemini_api_key
     clears the key.
     """
+    with _ENV_WRITE_LOCK:
+        _save_settings_locked(values)
+
+
+def _save_settings_locked(values: dict) -> None:
     _ensure_env_file("# Linda settings — created by the Settings screen.\n")
     for field, env_key in SETTABLE_KEYS.items():
         if field not in values or values[field] is None:
@@ -429,6 +436,11 @@ def save_messaging_credentials(platform: str, values: dict) -> list:
     skipped (existing values stay). Returns the list of fields actually
     saved. Values are NEVER logged — only field names leave this
     function."""
+    with _ENV_WRITE_LOCK:
+        return _save_messaging_credentials_locked(platform, values)
+
+
+def _save_messaging_credentials_locked(platform: str, values: dict) -> list:
     mapping = MESSAGING_CREDENTIAL_KEYS.get(platform, {})
     _ensure_env_file("# Linda settings — created by the secure box.\n")
     saved = []

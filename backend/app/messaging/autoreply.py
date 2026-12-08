@@ -10,6 +10,7 @@ Meta's own rules and loop guards (never a prompt to the user):
   * the brain or the send itself fails (logged, no crash, no retry storm)
 """
 import logging
+import threading
 import time
 
 from .. import brain
@@ -21,6 +22,8 @@ logger = logging.getLogger("linda.messaging.autoreply")
 REPLY_WINDOW_SECONDS = 24 * 3600  # Meta's 24-hour customer-service window
 MAX_REPLIES_PER_HOUR = 30         # loop guard per contact
 MAX_TEXT_LEN = {"whatsapp": 4096, "instagram": 2000}
+_CONTACT_LOCKS = {}
+_CONTACT_LOCKS_GUARD = threading.Lock()
 
 PERSONA_PROMPT = (
     "You are Linda, replying to a friend's WhatsApp/Instagram DM as yourself. "
@@ -103,9 +106,14 @@ def handle_incoming(platform: str, message_id: str, contact_id: str,
     """
     chat_fn = chat_fn or brain.chat
     send_fn = send_fn or send_reply
+    with _CONTACT_LOCKS_GUARD:
+        lock = _CONTACT_LOCKS.setdefault((platform, contact_id), threading.Lock())
     try:
-        return _handle(platform, message_id, contact_id, text, timestamp,
-                       chat_fn, send_fn)
+        # Serialize one contact so the rate-limit check and the
+        # recorded reply cannot race past the hourly cap.
+        with lock:
+            return _handle(platform, message_id, contact_id, text, timestamp,
+                           chat_fn, send_fn)
     except Exception:  # noqa: BLE001 — the webhook must never crash
         logger.exception("Auto-reply failed for %s message %s",
                          platform, message_id)

@@ -8,6 +8,7 @@ Four simple tables, stored in data/satyam.db (git-ignored):
     chat survives closing and reopening the app (v0.9). Capped at the
     newest 200 messages per conversation — old ones are pruned automatically.
 """
+import re
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -20,6 +21,19 @@ DB_PATH = settings.data_dir / "satyam.db"
 # "the same chat", not a year's worth of it.
 MAX_CHAT_MESSAGES = 200
 _INIT_LOCK = threading.RLock()
+_MAX_SQLITE_INT = 2**63 - 1
+_OTP_RE = re.compile(
+    r"(?i)(?:otp|code|verification|ओटीपी)[^0-9]{0,20}"
+    r"(\d(?:[ -]?\d){3,7})(?![ -]?\d)|^\s*(\d(?:[ -]?\d){3,7})"
+    r"(?![ -]?\d)")
+
+
+def _redact_otp_text(text):
+    if not isinstance(text, str) or not text:
+        return text
+    return _OTP_RE.sub(
+        lambda m: m.group(0).replace(m.group(1) or m.group(2), "••••••"),
+        text)
 
 
 def _conn():
@@ -126,6 +140,7 @@ def _now():
 
 def remember(key: str, value: str):
     """Save a fact. Overwrites the same key."""
+    value = _redact_otp_text(value)
     init_db()
     with _conn() as conn:
         conn.execute(
@@ -243,6 +258,9 @@ def add_bookmark(url: str, title: str = ""):
 
 def delete_bookmark(bookmark_id: int) -> bool:
     """Delete one bookmark. False when the id doesn't exist."""
+    if not isinstance(bookmark_id, int) or isinstance(bookmark_id, bool) \
+            or bookmark_id > _MAX_SQLITE_INT:
+        return False
     init_db()
     with _conn() as conn:
         cur = conn.execute(
@@ -316,6 +334,8 @@ def _validate_backup(backup):
         raise ValueError("The backup file is damaged — no chats in it.")
     if not isinstance(memories, list) or not isinstance(tasks, list):
         raise ValueError("The backup file is damaged.")
+    if len(conversations) > 10000 or len(memories) > 10000 or len(tasks) > 50000:
+        raise ValueError("The backup file is too large to restore safely.")
     def text_ok(value, maximum, required=False):
         if value is None:
             return not required
@@ -330,7 +350,7 @@ def _validate_backup(backup):
         conv_id = conv.get("id")
         if conv_id is not None:
             if (not isinstance(conv_id, int) or isinstance(conv_id, bool)
-                    or conv_id <= 0 or conv_id in seen_ids):
+                    or conv_id <= 0 or conv_id > _MAX_SQLITE_INT or conv_id in seen_ids):
                 raise ValueError(
                     "The backup file is damaged — a chat id is invalid.")
             seen_ids.add(conv_id)
@@ -404,6 +424,7 @@ def restore_data(backup, mode: str):
             conn.execute("DELETE FROM conversations")
             conn.execute("DELETE FROM tasks")
             conn.execute("DELETE FROM memories")
+            conn.execute("DELETE FROM bookmarks")
         for conv in conversations:
             title = (conv.get("title") or "New chat").strip()[:80] or "New chat"
             if mode == "merge":
@@ -440,7 +461,7 @@ def restore_data(backup, mode: str):
                 conn.execute(
                     """INSERT INTO messages(role, text, created_at,
                            conversation_id) VALUES(?,?,?,?)""",
-                    (msg["role"], msg.get("text") or "",
+                    (msg["role"], _redact_otp_text(msg.get("text") or ""),
                      msg.get("created_at") or _now(), cid),
                 )
                 counts["messages"] += 1
@@ -451,7 +472,7 @@ def restore_data(backup, mode: str):
                        VALUES(?,?,?)
                        ON CONFLICT(key) DO UPDATE SET value=excluded.value,
                        updated_at=excluded.updated_at""",
-                    (mem["key"], mem.get("value") or "", _now()),
+                    (mem["key"], _redact_otp_text(mem.get("value") or ""), _now()),
                 )
                 counts["memories"] += 1
         for task in tasks:
@@ -459,8 +480,10 @@ def restore_data(backup, mode: str):
                 conn.execute(
                     """INSERT OR REPLACE INTO tasks(id, task, result, status,
                            created_at) VALUES(?,?,?,?,?)""",
-                    (task["id"], task.get("task") or "",
-                     task.get("result") or "", task.get("status") or "done",
+                    (task["id"], _redact_otp_text(task.get("task") or ""),
+                     _redact_otp_text(task.get("result") or ""),
+                     task.get("status") if task.get("status") in
+                     ("done", "error", "stopped") else "stopped",
                      task.get("created_at") or _now()),
                 )
                 counts["tasks"] += 1
@@ -541,6 +564,8 @@ def search_conversations(query: str):
 
 def get_conversation(conversation_id: int):
     """One conversation row as a dict, or None."""
+    if not isinstance(conversation_id, int) or isinstance(conversation_id, bool) or conversation_id > _MAX_SQLITE_INT:
+        return None
     init_db()
     with _conn() as conn:
         row = conn.execute(
@@ -552,6 +577,8 @@ def get_conversation(conversation_id: int):
 
 
 def rename_conversation(conversation_id: int, title: str) -> bool:
+    if not isinstance(conversation_id, int) or isinstance(conversation_id, bool) or conversation_id > _MAX_SQLITE_INT:
+        return False
     init_db()
     with _conn() as conn:
         cur = conn.execute(
@@ -564,6 +591,8 @@ def rename_conversation(conversation_id: int, title: str) -> bool:
 
 def set_conversation_pinned(conversation_id: int, pinned: bool) -> bool:
     """Pin or unpin a conversation. False when the id doesn't exist."""
+    if not isinstance(conversation_id, int) or isinstance(conversation_id, bool) or conversation_id > _MAX_SQLITE_INT:
+        return False
     init_db()
     with _conn() as conn:
         cur = conn.execute(
@@ -580,6 +609,8 @@ def truncate_conversation(conversation_id: int, keep: int):
     (kept, deleted). A conversation with no messages returns (0, 0)
     — the endpoint checks the conversation exists first, so an
     unknown id never reaches here as a success."""
+    if not isinstance(conversation_id, int) or isinstance(conversation_id, bool) or conversation_id > _MAX_SQLITE_INT:
+        return None
     init_db()
     keep = max(0, int(keep))
     with _conn() as conn:
@@ -601,6 +632,8 @@ def truncate_conversation(conversation_id: int, keep: int):
 
 def delete_conversation(conversation_id: int) -> bool:
     """Delete a conversation and all its messages."""
+    if not isinstance(conversation_id, int) or isinstance(conversation_id, bool) or conversation_id > _MAX_SQLITE_INT:
+        return False
     init_db()
     with _conn() as conn:
         conn.execute(
@@ -651,7 +684,10 @@ def log_message(role: str, text: str, conversation_id=None):
     (per conversation), so the table stays small forever. The first user
     message in a chat also becomes its title (unless renamed already)."""
     init_db()
+    if conversation_id is not None and not get_conversation(conversation_id):
+        return None
     cid = resolve_conversation(conversation_id)
+    text = _redact_otp_text(text or "")
     with _conn() as conn:
         conn.execute(
             "INSERT INTO messages(role, text, created_at, conversation_id) "
@@ -685,7 +721,10 @@ def recent_messages(conversation_id=None, limit: int = MAX_CHAT_MESSAGES):
     `limit` messages. With no conversation_id, the most recently active
     conversation is used. Returns {"role", "text", "created_at"} dicts."""
     init_db()
+    if conversation_id is not None and not get_conversation(conversation_id):
+        return None
     cid = resolve_conversation(conversation_id)
+    text = _redact_otp_text(text or "")
     with _conn() as conn:
         rows = conn.execute(
             """SELECT role, text, created_at FROM messages

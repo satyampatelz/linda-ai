@@ -70,6 +70,7 @@ Every error the UI can see is a short English message — full tracebacks
 go to the server log only, never to the user.
 """
 import logging
+import os
 import re
 import secrets
 import threading
@@ -185,10 +186,17 @@ async def _unhandled_error(request: Request, exc: Exception):
 
 
 class ChatRequest(BaseModel):
-    message: str
+    message: str = Field(max_length=20000)
     # Which side chat this message belongs to. Optional for older
     # clients — the server falls back to the most recent chat.
-    conversation_id: int | None = None
+    conversation_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
+
+    @field_validator("conversation_id", mode="before")
+    @classmethod
+    def _check_conversation_id(cls, v):
+        if isinstance(v, bool):
+            raise ValueError("conversation_id is invalid.")
+        return v
 
 
 class RenameConversationRequest(BaseModel):
@@ -390,7 +398,8 @@ class SettingsRequest(BaseModel):
     def _check_key(cls, v, info: ValidationInfo):
         if v is not None:
             v = v.strip()
-            if v and (len(v) < 10 or any(ch.isspace() for ch in v)):
+            if v and (len(v) < 10 or len(v) > 500
+                      or any(ch.isspace() for ch in v)):
                 label = PROVIDERS.get(
                     info.field_name.replace("_api_key", ""),
                     {}).get("label", "The")
@@ -625,15 +634,29 @@ async def upload_chat_file(file: UploadFile = File(None)):
         raise HTTPException(status_code=400,
                             detail="That file isn't readable text — save it as UTF-8 and try again.")
     uploads_dir = settings.workspace_dir / "uploads"
+    if uploads_dir.is_symlink():
+        raise HTTPException(status_code=400,
+                            detail="Upload folder is not safe to write to.")
     uploads_dir.mkdir(parents=True, exist_ok=True)
+    if uploads_dir.resolve() != (settings.workspace_dir.resolve() / "uploads"):
+        raise HTTPException(status_code=400,
+                            detail="Upload folder is not safe to write to.")
     name = _sanitise_upload_name(file.filename)
     stem, suffix = Path(name).stem, Path(name).suffix
     target = uploads_dir / name
     n = 1
-    while target.exists():
-        target = uploads_dir / f"{stem}-{n}{suffix}"
-        n += 1
-    target.write_bytes(data)
+    while True:
+        try:
+            # O_EXCL also refuses dangling symlinks, so an upload can
+            # never follow a planted link outside the workspace.
+            fd = os.open(
+                target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            break
+        except FileExistsError:
+            target = uploads_dir / f"{stem}-{n}{suffix}"
+            n += 1
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
     return {"name": target.name, "size": len(data),
             "path": f"uploads/{target.name}"}
 
@@ -884,6 +907,8 @@ def restore_backup(req: RestoreBackupRequest):
         )
     try:
         counts = memory.restore_data(req.backup, req.mode)
+        if req.mode == "replace":
+            task_store.clear()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     if req.mode == "replace":
@@ -903,7 +928,10 @@ def approve_task(task_id: str, req: ApproveRequest):
         raise HTTPException(
             status_code=404, detail="There is no pending approval for this task."
         )
-    approvals.decide(pending["id"], req.approve)
+    if not approvals.decide(pending["id"], req.approve):
+        raise HTTPException(
+            status_code=409,
+            detail="That approval was already decided or timed out.")
     return {"ok": True, "approved": req.approve}
 
 
@@ -978,6 +1006,8 @@ class MemoryFactRequest(BaseModel):
             raise ValueError("Give the fact a short name (like 'name').")
         if len(v) > 64:
             raise ValueError("That name is too long — 64 characters max.")
+        if "/" in v or "\\" in v:
+            raise ValueError("That name can't contain slashes.")
         return v
 
     @field_validator("value")
@@ -1062,7 +1092,7 @@ def save_messaging_credentials_endpoint(req: MessagingCredentialsRequest):
                     status_code=400,
                     detail="The ID looks wrong — copy-paste the full ID "
                            "from the Meta dashboard.")
-        elif len(value) < 10 or any(ch.isspace() for ch in value):
+        elif len(value) < 10 or len(value) > 2000 or any(ch.isspace() for ch in value):
             raise HTTPException(
                 status_code=400,
                 detail="The token/secret looks wrong — paste the full "
