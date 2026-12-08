@@ -11,6 +11,7 @@ The Gemini key check validates with a tiny models-list call (no generation,
 no quota burned). Its result is cached for 60 seconds so the panel can be
 re-opened without re-hitting Google.
 """
+import hashlib
 import shutil
 import subprocess
 import tempfile
@@ -26,7 +27,7 @@ from .config import settings
 _PROCESS_STARTED_AT = datetime.now(timezone.utc)
 _PROCESS_STARTED_MONOTONIC = time.monotonic()
 
-_PROVIDER_KEY_CACHE = {"at": 0.0, "provider": None, "result": None}
+_PROVIDER_KEY_CACHE = {"at": 0.0, "provider": None, "fingerprint": None, "result": None}
 _PROVIDER_KEY_CACHE_TTL = 60.0
 
 CHECK_TIMEOUT = 5  # seconds per network check — the panel must stay snappy
@@ -65,9 +66,15 @@ def check_provider_key():
             f"{PROVIDERS[provider]['key_hint']}.",
         )
     now = time.monotonic()
+    # Fingerprint (never the raw key) so changing the key/model in
+    # Settings cannot reuse the previous key's cached verdict.
+    fingerprint = hashlib.sha256(
+        f"{settings.active_key()}\0{settings.active_model()}".encode()
+    ).hexdigest()
     cached = _PROVIDER_KEY_CACHE["result"]
     if (cached is not None
             and _PROVIDER_KEY_CACHE["provider"] == provider
+            and _PROVIDER_KEY_CACHE.get("fingerprint") == fingerprint
             and now - _PROVIDER_KEY_CACHE["at"] < _PROVIDER_KEY_CACHE_TTL):
         return cached
     # Reuse the brain's key test: one tiny call, plain-English result.
@@ -86,6 +93,7 @@ def check_provider_key():
         )
     _PROVIDER_KEY_CACHE["at"] = now
     _PROVIDER_KEY_CACHE["provider"] = provider
+    _PROVIDER_KEY_CACHE["fingerprint"] = fingerprint
     _PROVIDER_KEY_CACHE["result"] = result
     return result
 

@@ -5527,6 +5527,52 @@ def test_bugfix_client_reliability_wiring():
         assert want in dart, f"Flutter missing {want}"
 
 
+
+def test_bugfix_tool_boundaries():
+    """Regression: Gmail OTP extraction ignores longer digit runs;
+    Kaggle download paths cannot escape the workspace; provider-key
+    health cache is invalidated when the key changes."""
+    from backend.app.gmail.otp import extract_otp
+    assert extract_otp("Your OTP is 123456789") is None
+    assert extract_otp("123456789 is your OTP") is None
+    assert extract_otp("OTP 2026, code 482916") == "482916"
+
+    from backend.app.tools import kaggle_tool
+    for fn, args in (
+            (kaggle_tool.kaggle_download_competition, ("comp", "../outside")),
+            (kaggle_tool.kaggle_download_dataset, ("owner/data", "../../outside"))):
+        try:
+            fn(*args)
+        except ValueError as e:
+            assert "inside the workspace" in str(e)
+        else:
+            raise AssertionError("Kaggle download escaped workspace")
+
+    from backend.app import health
+    from backend.app.config import settings
+    calls = []
+    original_test = brain.test_provider
+    original_key = settings.gemini_api_key
+    original_cache = dict(health._PROVIDER_KEY_CACHE)
+    def fake_test(provider, timeout=5):
+        calls.append(settings.gemini_api_key)
+        return (settings.gemini_api_key.endswith("good"), "checked")
+    brain.test_provider = fake_test
+    try:
+        health._PROVIDER_KEY_CACHE.update(
+            {"at": 0.0, "provider": None, "fingerprint": None, "result": None})
+        settings.gemini_api_key = "fake-key-bad"
+        assert health.check_provider_key()["status"] == "fail"
+        settings.gemini_api_key = "fake-key-good"
+        assert health.check_provider_key()["status"] == "ok"
+        assert calls == ["fake-key-bad", "fake-key-good"], calls
+    finally:
+        brain.test_provider = original_test
+        settings.gemini_api_key = original_key
+        health._PROVIDER_KEY_CACHE.clear()
+        health._PROVIDER_KEY_CACHE.update(original_cache)
+
+
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     print(f"Temp dir: {TMP}")
@@ -5676,6 +5722,7 @@ if __name__ == "__main__":
     check("bugfix_messaging_reliability", test_bugfix_messaging_reliability)
     check("bugfix_client_reliability_wiring",
           test_bugfix_client_reliability_wiring)
+    check("bugfix_tool_boundaries", test_bugfix_tool_boundaries)
 
     print()
     print(f"PASSED: {len(PASSED)}  FAILED: {len(FAILED)}  SKIPPED: {len(SKIPPED)}")

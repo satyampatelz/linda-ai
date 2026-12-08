@@ -24,9 +24,9 @@ _KEYWORDS = r"(?:otp|one[- ]?time\s+password|verification\s+code|verify\s+code|s
 # The leading \b matters: without it, "code" matches inside "decode"
 # (and "pin" inside "shipping"-style words), grabbing wrong digits.
 _NEAR_AFTER = re.compile(
-    rf"\b{_KEYWORDS}\b[^0-9]{{0,40}}?(\d{{4,8}})", re.IGNORECASE)
+    rf"\b{_KEYWORDS}\b[^0-9]{{0,40}}?(?<!\d)(\d{{4,8}})(?!\d)", re.IGNORECASE)
 _NEAR_BEFORE = re.compile(
-    rf"(\d{{4,8}})[^0-9]{{0,40}}?\b{_KEYWORDS}\b", re.IGNORECASE)
+    rf"(?<!\d)(\d{{4,8}})(?!\d)[^0-9]{{0,40}}?\b{_KEYWORDS}\b", re.IGNORECASE)
 # Fallback: a standalone 6-digit token.
 _STANDALONE_6 = re.compile(r"(?<![0-9])(\d{6})(?![0-9])")
 
@@ -48,9 +48,9 @@ def extract_otp(text: str) -> str | None:
         return None
     flat = re.sub(r"\s+", " ", text)
     for pattern in (_NEAR_AFTER, _NEAR_BEFORE):
-        match = pattern.search(flat)
-        if match and not _is_year(match.group(1)):
-            return match.group(1)
+        for match in pattern.finditer(flat):
+            if not _is_year(match.group(1)):
+                return match.group(1)
     match = _STANDALONE_6.search(flat)
     if match:
         return match.group(1)

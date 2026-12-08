@@ -85,11 +85,20 @@ def kaggle_list_datasets(search: str = "") -> str:
     return "\n".join(lines)
 
 
-def kaggle_download_competition(competition: str, path: str = "kaggle_data") -> str:
-    """Download a competition's data files into workspace/<path>/."""
+def _download_dest(path: str, name: str):
+    """Resolve a download folder and refuse anything outside workspace."""
     from ..config import settings
 
-    dest = settings.workspace_dir / path / competition
+    base = settings.workspace_dir.resolve()
+    dest = (base / str(path) / name).resolve()
+    if dest == base or not dest.is_relative_to(base):
+        raise ValueError("Kaggle downloads must stay inside the workspace.")
+    return dest
+
+
+def kaggle_download_competition(competition: str, path: str = "kaggle_data") -> str:
+    """Download a competition's data files into workspace/<path>/."""
+    dest = _download_dest(path, str(competition).replace("/", "_"))
     dest.mkdir(parents=True, exist_ok=True)
     api = _api()
     api.competition_download_files(competition, path=str(dest), quiet=False)
@@ -99,9 +108,7 @@ def kaggle_download_competition(competition: str, path: str = "kaggle_data") -> 
 
 def kaggle_download_dataset(dataset: str, path: str = "kaggle_data") -> str:
     """Download a dataset into workspace/<path>/<dataset>/ (unzipped)."""
-    from ..config import settings
-
-    dest = settings.workspace_dir / path / dataset.replace("/", "_")
+    dest = _download_dest(path, str(dataset).replace("/", "_"))
     dest.mkdir(parents=True, exist_ok=True)
     api = _api()
     api.dataset_download_files(dataset, path=str(dest), unzip=True, quiet=False)
