@@ -13,6 +13,7 @@ External actions (git push/clone, Kaggle submit) pass through the approval
 gate — in auto mode (default) they run immediately; in ask mode the loop
 pauses for a one-click decision in the UI.
 """
+import copy
 import json
 import logging
 import re
@@ -204,12 +205,14 @@ YOUR TOOLS
 # original message (it needs the digits to fill the form), but every
 # persistence boundary below runs through these helpers first.
 # ---------------------------------------------------------------------------
-_OTP_DIGITS_RE = re.compile(r"\b\d{4,8}\b")
+_OTP_DIGITS_RE = re.compile(r"(?<!\d)\d{4,8}(?!\d)")
 _BARE_OTP_RE = re.compile(
-    r"^\s*(?:otp|code|verification code|ओटीपी)?\s*[:\-]?\s*(\d{4,8})\s*$",
+    r"^\s*(?:otp|code|verification(?:\s+code)?|ओटीपी)?\s*[:\-]?\s*(\d{4,8})\s*$",
     re.IGNORECASE,
 )
-_OTP_WORD_RE = re.compile(r"\b(otp|code|ओटीपी)\b", re.IGNORECASE)
+_OTP_WORD_RE = re.compile(
+    r"(?<![A-Za-z])(?:otp|code|verification|ओटीपी)(?![A-Za-z])",
+    re.IGNORECASE)
 _CODE_MASK = "••••••"
 
 
@@ -311,7 +314,8 @@ class TaskStore:
         conversation_id = None
         with self._lock:
             self._stop_requested.discard(task_id)
-            if task_id in self._tasks:
+            if (task_id in self._tasks and self._tasks[task_id]["status"]
+                    in ("running", "waiting_approval")):
                 existed = True
                 conversation_id = self._tasks[task_id].get("conversation_id")
                 self._tasks[task_id]["status"] = "stopped"
@@ -330,7 +334,8 @@ class TaskStore:
         conversation_id = None
         with self._lock:
             self._stop_requested.discard(task_id)
-            if task_id in self._tasks:
+            if (task_id in self._tasks and self._tasks[task_id]["status"]
+                    in ("running", "waiting_approval")):
                 existed = True
                 conversation_id = self._tasks[task_id].get("conversation_id")
                 self._tasks[task_id]["status"] = "stopped"
@@ -360,7 +365,7 @@ class TaskStore:
     def get(self, task_id: str):
         with self._lock:
             task = self._tasks.get(task_id)
-            return dict(task) if task else None
+            return copy.deepcopy(task) if task else None
 
     def list_recent(self, limit: int = 20):
         with self._lock:
@@ -369,12 +374,12 @@ class TaskStore:
                 key=lambda t: t["created_at"],
                 reverse=True,
             )
-            return [dict(t) for t in tasks[:limit]]
+            return copy.deepcopy(tasks[:limit])
 
     def add_step(self, task_id: str, step: dict):
         with self._lock:
             if task_id in self._tasks:
-                self._tasks[task_id]["steps"].append(_redact_step(step))
+                self._tasks[task_id]["steps"].append(copy.deepcopy(_redact_step(step)))
 
     def set_status(self, task_id: str, status: str):
         with self._lock:
@@ -395,7 +400,8 @@ class TaskStore:
         conversation_id = None
         with self._lock:
             self._stop_requested.discard(task_id)
-            if task_id in self._tasks:
+            if (task_id in self._tasks and self._tasks[task_id]["status"]
+                    in ("running", "waiting_approval")):
                 existed = True
                 conversation_id = self._tasks[task_id].get("conversation_id")
                 self._tasks[task_id]["status"] = "error" if error else "done"
@@ -443,22 +449,18 @@ def extract_json(text: str):
         return parsed if isinstance(parsed, dict) else None
     except json.JSONDecodeError:
         pass
-    # Fall back to the first balanced {...} block.
-    start = s.find("{")
-    if start == -1:
-        return None
-    depth = 0
-    for i in range(start, len(s)):
-        if s[i] == "{":
-            depth += 1
-        elif s[i] == "}":
-            depth -= 1
-            if depth == 0:
-                try:
-                    parsed = json.loads(s[start:i + 1])
-                    return parsed if isinstance(parsed, dict) else None
-                except json.JSONDecodeError:
-                    return None
+    # Fall back to the first JSON object embedded in prose. The real
+    # JSON decoder knows braces inside strings are not structure.
+    decoder = json.JSONDecoder()
+    for start, ch in enumerate(s):
+        if ch != "{":
+            continue
+        try:
+            parsed, _end = decoder.raw_decode(s[start:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
     return None
 
 
@@ -790,7 +792,19 @@ def _run_task_inner(task_id: str, user_message: str,
             return
 
         parsed = extract_json(raw)
-        if not parsed or "action" not in parsed:
+        valid_reply = (
+            isinstance(parsed, dict)
+            and isinstance(parsed.get("action"), str)
+            and bool(parsed["action"])
+            and (parsed.get("thought") is None
+                 or isinstance(parsed.get("thought"), str))
+            and (parsed.get("args") is None
+                 or isinstance(parsed.get("args"), dict))
+            and (parsed.get("action") != "finish"
+                 or parsed.get("answer") is None
+                 or isinstance(parsed.get("answer"), str))
+        )
+        if not valid_reply:
             parse_failures += 1
             if parse_failures >= MAX_PARSE_FAILURES:
                 # Model won't do JSON — treat its raw text as the answer.
@@ -809,12 +823,12 @@ def _run_task_inner(task_id: str, user_message: str,
             continue
         parse_failures = 0
 
-        thought = parsed.get("thought", "")
+        thought = parsed.get("thought") or ""
         action = parsed.get("action", "")
         args = parsed.get("args") or {}
 
         if action == "finish":
-            answer = parsed.get("answer", "Done.")
+            answer = parsed.get("answer") or "Done."
             task_store.add_step(task_id, {
                 "n": step_no, "thought": thought,
                 "action": "finish", "args": {}, "result": answer,

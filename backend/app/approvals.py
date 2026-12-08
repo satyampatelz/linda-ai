@@ -94,13 +94,17 @@ class ApprovalManager:
         return None
 
     def decide(self, approval_id: str, approve: bool) -> bool:
-        """Record the user's decision. Returns False if no such approval."""
+        """Record the user's decision. Returns False if no such approval.
+
+        The first decision wins: a second click (or a Stop racing an
+        Approve) must not reverse a decision already made."""
         with self._lock:
             rec = self._pending.get(approval_id)
-        if not rec:
-            return False
-        rec["decision"] = bool(approve)
-        rec["event"].set()
+            if not rec or rec.get("decision") is not None:
+                return False
+            rec["decision"] = bool(approve)
+            event = rec["event"]
+        event.set()
         return True
 
     def cancel_for_task(self, task_id: str) -> int:
@@ -108,12 +112,15 @@ class ApprovalManager:
         waiting agent loop wakes up immediately instead of waiting out the
         timeout. Returns how many were cancelled."""
         cancelled = 0
+        events = []
         with self._lock:
-            recs = [r for r in self._pending.values() if r["task_id"] == task_id]
-        for rec in recs:
-            rec["decision"] = False
-            rec["event"].set()
-            cancelled += 1
+            for rec in self._pending.values():
+                if rec["task_id"] == task_id and rec.get("decision") is None:
+                    rec["decision"] = False
+                    events.append(rec["event"])
+                    cancelled += 1
+        for event in events:
+            event.set()
         return cancelled
 
 
