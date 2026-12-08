@@ -1110,3 +1110,24 @@ html[data-theme="dark"] .act-done { color: #4ade80; background: #14532d; border-
 html[data-theme="dark"] .act-error { color: #fca5a5; background: #450a0a; border-color: #991b1b; }
 html[data-theme="dark"] .act-stopped { color: #fcd34d; background: #451a03; border-color: #92400e; }
 html[data-theme="dark"] .bookmark-open { color: #a7f3d0; }
+
+/* ---- Keyboard focus + reduced motion ----
+   A visible gold/emerald ring for keyboard users, and no decorative
+   motion for people who ask their device to reduce it. */
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+a:focus-visible {
+  outline: 3px solid rgba(212, 175, 55, 0.85);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
+  .spinner, .stream-cursor, #micBtn.listening { animation: none !important; }
+}

@@ -4762,6 +4762,9 @@ def test_pwa_accessibility_wiring():
                  "lastFocusedBeforeModal.focus()",
                  "closeModal(chatsModal)"):
         assert want in js, f"app.js missing {want}"
+    css = (static / "style.css").read_text()
+    assert "button:focus-visible" in css
+    assert "@media (prefers-reduced-motion: reduce)" in css
 
 
 def test_pwa_voice_input():
