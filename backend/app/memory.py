@@ -722,9 +722,8 @@ def recent_messages(conversation_id=None, limit: int = MAX_CHAT_MESSAGES):
     conversation is used. Returns {"role", "text", "created_at"} dicts."""
     init_db()
     if conversation_id is not None and not get_conversation(conversation_id):
-        return None
+        return []
     cid = resolve_conversation(conversation_id)
-    text = _redact_otp_text(text or "")
     with _conn() as conn:
         rows = conn.execute(
             """SELECT role, text, created_at FROM messages
