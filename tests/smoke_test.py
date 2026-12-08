@@ -4209,8 +4209,8 @@ def test_premium_header():
     pill while the server answers; the user bubble is a rich blue
     gradient with white text; the composer input is 28px round with a
     48px gradient send button; the browser panel is a larger 18px
-    card. Flutter mirrors it: AppBar subtitle + Ready pill, rich-blue
-    user bubble gradient, white user text."""
+    card. Flutter mirrors it: AppBar subtitle + Ready pill, matching
+    light-emerald user/agent bubbles and readable dark user text."""
     static = ROOT / "backend" / "static"
     html = (static / "index.html").read_text()
     for want in ('id="brandSub"', "Gemini • Online", 'id="statusPill"'):
@@ -4231,11 +4231,11 @@ def test_premium_header():
         and "● Ready" in dart_main, \
         "Flutter AppBar missing subtitle / Ready pill"
     theme = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
-    assert "0xFF5B8DEF" in theme and "0xFF7C6CF0" in theme, \
-        "Flutter user bubble gradient is not the rich blue"
+    assert "0xFFBFE8D2" in theme and "0xFFF2FBF5" in theme, \
+        "Flutter bubbles are not the matching emerald pair"
     chat = (ROOT / "mobile_app" / "lib" / "screens" / "chat_screen.dart").read_text()
-    assert "isUser" in chat and "? Colors.white" in chat, \
-        "Flutter user bubble text is not white"
+    assert "isUser" in chat and "LindaTheme.textFor(context)" in chat, \
+        "Flutter user bubble text is not readable theme text"
 
 
 def test_connections_endpoint():

@@ -1252,10 +1252,9 @@ class _MessageBubble extends StatelessWidget {
                       vertical: 10,
                     ),
                     decoration: BoxDecoration(
-                      gradient: isUser ? LindaTheme.userBubbleGradient : null,
-                      color: isUser
-                          ? null
-                          : LindaTheme.agentBubbleFor(context),
+                      gradient: isUser
+                          ? LindaTheme.userBubbleGradient
+                          : LindaTheme.agentBubbleGradient,
                       borderRadius: BorderRadius.only(
                         topLeft: const Radius.circular(18),
                         topRight: const Radius.circular(18),
@@ -1331,7 +1330,7 @@ class _MessageBubble extends StatelessWidget {
                                   fontSize:
                                       LindaTheme.chatFontSize(fontSize),
                                   color: isUser
-                                      ? Colors.white
+                                      ? LindaTheme.textFor(context)
                                       : (msg.isError
                                           ? LindaTheme.danger
                                           : LindaTheme.textFor(context)),
