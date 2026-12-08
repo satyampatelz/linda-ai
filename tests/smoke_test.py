@@ -4744,6 +4744,26 @@ def test_pwa_dark_mode():
             f"dark theme missing override for {want}"
 
 
+def test_pwa_accessibility_wiring():
+    """PWA accessibility: live regions for chat/status/toast, labels on
+    unlabelled inputs, and modal focus moves in on open and back to
+    the opener on close (Chats included in Escape/backdrop handling)."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    for want in ('id="messages" role="log" aria-live="polite"',
+                 'id="toast" class="toast hidden" role="status"',
+                 'aria-label="Message Linda"',
+                 'aria-label="Search chats"',
+                 'aria-label="Fact name"',
+                 'aria-label="Fact value"'):
+        assert want in html, f"index.html missing {want}"
+    js = (static / "app.js").read_text()
+    for want in ("lastFocusedBeforeModal", "first.focus()",
+                 "lastFocusedBeforeModal.focus()",
+                 "closeModal(chatsModal)"):
+        assert want in js, f"app.js missing {want}"
+
+
 def test_pwa_voice_input():
     """Voice input (PWA): mic button + listening hint in index.html,
     Web Speech API in app.js, visible listening state, transcript
@@ -5400,6 +5420,7 @@ if __name__ == "__main__":
     check("chat_upload", test_chat_upload)
     check("health_uptime", test_health_uptime)
     check("pwa_dark_mode", test_pwa_dark_mode)
+    check("pwa_accessibility_wiring", test_pwa_accessibility_wiring)
     check("pwa_voice_input", test_pwa_voice_input)
     check("pwa_pinned_chats", test_pwa_pinned_chats)
     check("pwa_edit_message", test_pwa_edit_message)

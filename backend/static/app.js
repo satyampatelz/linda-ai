@@ -888,16 +888,34 @@
   }
 
   // ---- Modals ----
-  function openModal(modal) { modal.classList.remove("hidden"); }
-  function closeModal(modal) { modal.classList.add("hidden"); }
+  var lastFocusedBeforeModal = null;
+  function openModal(modal) {
+    if (modal.classList.contains("hidden")) {
+      lastFocusedBeforeModal = document.activeElement;
+    }
+    modal.classList.remove("hidden");
+    var first = modal.querySelector(
+      "button:not([disabled]), input:not([disabled]), " +
+      "select:not([disabled]), textarea:not([disabled]), a[href]");
+    if (first) first.focus();
+  }
+  function closeModal(modal) {
+    var wasOpen = !modal.classList.contains("hidden");
+    modal.classList.add("hidden");
+    if (wasOpen && lastFocusedBeforeModal &&
+        document.contains(lastFocusedBeforeModal)) {
+      lastFocusedBeforeModal.focus();
+    }
+  }
   function closeAllModals() {
     closeModal(settingsModal);
     closeModal(healthModal);
+    closeModal(chatsModal);
     closeModal(activityModal);
     if (tourModal && !tourModal.classList.contains("hidden")) closeTour();
     if (findBar && !findBar.classList.contains("hidden")) closeFind();
   }
-  [settingsModal, healthModal, activityModal].forEach(function (modal) {
+  [settingsModal, healthModal, chatsModal, activityModal].forEach(function (modal) {
     modal.addEventListener("click", function (e) {
       if (e.target === modal) closeModal(modal);
     });

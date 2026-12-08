@@ -46,7 +46,7 @@
         </div>
       </div>
       <div class="appbar-actions">
-        <span id="statusPill" class="pill pill-off">● offline</span>
+        <span id="statusPill" class="pill pill-off" role="status" aria-live="polite">● offline</span>
         <button id="findBtn" class="icon-btn icon-only" title="Search in this chat" aria-label="Search in this chat"><svg class="btn-icon" viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.4" fill="none" stroke="url(#voiceGrad)" stroke-width="1.8"/><path d="M15.6 15.6 L20.4 20.4" fill="none" stroke="url(#voiceGrad)" stroke-width="1.8" stroke-linecap="round"/></svg></button>
         <button id="activityBtn" class="icon-btn icon-only" title="Activity — past tasks" aria-label="Activity"><svg class="btn-icon" viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><circle cx="12" cy="12" r="8.6" fill="none" stroke="url(#voiceGrad)" stroke-width="1.8"/><path d="M12 7.2 V12 l3.2 2" fill="none" stroke="url(#voiceGrad)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
         <button id="chatsBtn" class="icon-btn icon-only" title="Chats" aria-label="Chats"><svg class="btn-icon" viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><path d="M5.2 4.2 H18.8 a1.6 1.6 0 0 1 1.6 1.6 V15.4 a1.6 1.6 0 0 1 -1.6 1.6 H10.4 L6.2 20.6 V17 H5.2 a1.6 1.6 0 0 1 -1.6 -1.6 V5.8 a1.6 1.6 0 0 1 1.6 -1.6 Z" fill="none" stroke="url(#voiceGrad)" stroke-width="1.7" stroke-linejoin="round"/><path d="M7.4 8.6 H16.6 M7.4 12 H13.2" fill="none" stroke="url(#voiceGrad)" stroke-width="1.7" stroke-linecap="round"/></svg></button>
@@ -61,7 +61,7 @@
     <main id="main">
       <!-- Chat column -->
       <section id="chatCol">
-        <div id="offlineBanner" class="offline-banner hidden">Offline — reconnecting…</div>
+        <div id="offlineBanner" class="offline-banner hidden" role="status" aria-live="polite">Offline — reconnecting…</div>
         <!-- In-chat search (find in this chat): type, Enter jumps to
              the next match, Shift+Enter goes back, Esc closes. -->
         <div id="findBar" class="find-bar hidden">
@@ -71,7 +71,7 @@
           <button id="findNext" class="icon-btn icon-only" type="button" title="Next match (Enter)" aria-label="Next match"><svg class="btn-icon" viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M6 9.5 L12 15.5 L18 9.5" fill="none" stroke="url(#voiceGrad)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
           <button id="findClose" class="icon-btn icon-only" type="button" title="Close search (Esc)" aria-label="Close search"><svg class="btn-icon" viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M6.8 6.8 L17.2 17.2 M17.2 6.8 L6.8 17.2" fill="none" stroke="url(#voiceGrad)" stroke-width="2.1" stroke-linecap="round"/></svg></button>
         </div>
-        <div id="messages">
+        <div id="messages" role="log" aria-live="polite" aria-relevant="additions">
           <div class="msg agent">
             <div class="bubble bubble-welcome">
               <p>Hey! I'm <b>Linda</b> — your personal AI agent. Just tell me what you need, and I'll get it done.</p>
@@ -95,7 +95,7 @@
         <form id="composer">
           <button id="attachBtn" type="button" title="Attach a file" aria-label="Attach a file"><svg class="voice-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M21.44 11.05 l-9.19 9.19 a6 6 0 0 1 -8.49 -8.49 l9.19 -9.19 a4 4 0 0 1 5.66 5.66 l-9.2 9.19 a2 2 0 0 1 -2.83 -2.83 l8.49 -8.48" fill="none" stroke="url(#voiceGrad)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
           <input id="fileInput" type="file" class="hidden" aria-hidden="true" tabindex="-1">
-          <textarea id="input" rows="1" placeholder="Tell Linda what to do…" autocomplete="off"></textarea>
+          <textarea id="input" rows="1" placeholder="Tell Linda what to do…" autocomplete="off" aria-label="Message Linda"></textarea>
           <button id="micBtn" type="button" title="Speak to type" aria-label="Voice input"><svg class="voice-icon" viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path d="M20.18 6.54 A8.6 7 -18 0 1 3.82 11.86 A8.6 7 -18 0 1 20.18 6.54" fill="none" stroke="url(#voiceGrad)" stroke-width="1.6" stroke-linecap="round"/><path d="M12 13.4 L12 16.2" fill="none" stroke="url(#voiceGrad)" stroke-width="1.7" stroke-linecap="round"/><path d="M8.6 19.4 Q12 17.7 15.4 19.4" fill="none" stroke="url(#voiceGrad)" stroke-width="1.7" stroke-linecap="round"/><rect x="8.6" y="2.4" width="6.8" height="11" rx="3.4" fill="url(#voiceGrad)"/><path d="M10.1 5.6 H13.9 M10.1 8.6 H13.9" fill="none" stroke="#fff" stroke-width="1.05" opacity=".9" stroke-linecap="round"/><circle cx="18.5" cy="4" r="1.5" fill="url(#voiceGrad)"/></svg></button>
           <button id="stopBtn" type="button" class="hidden" title="Stop task" aria-label="Stop task"><svg class="voice-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><rect x="7.2" y="7.2" width="9.6" height="9.6" rx="2.6" fill="#fff"/></svg></button>
           <button id="sendBtn" type="submit" aria-label="Send"><svg class="voice-icon" viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><path d="M3 11.5 L20.6 3.4 c.8-.3 1.6.5 1.2 1.3 L14.4 20.3 c-.3.7-1.3.8 -1.7.1 L10 14.6 5.3 18.5 c-.6.5-1.5 0-1.4-.8 l.8-5.3 c.1-.5-.2-.8-.7-.9 z" fill="#fff"/><path d="M19.6 5.8 L10.6 14.1" fill="none" stroke="#065f46" stroke-width="1.1" opacity=".35" stroke-linecap="round"/></svg></button>
@@ -128,7 +128,7 @@
             <button id="browserBookmarkBtn" class="btn btn-bookmark" type="button">Bookmark</button>
           </div>
           <div id="browserTypeRow" class="browser-type-row hidden">
-            <input id="browserTypeInput" type="text" placeholder="Type into the browser…" autocomplete="off">
+            <input id="browserTypeInput" type="text" placeholder="Type into the browser…" autocomplete="off" aria-label="Type into the browser">
             <button id="browserTypeSend" class="btn btn-type-send" type="button">Send</button>
             <button id="browserKeyEnter" class="btn btn-key" type="button">Enter</button>
           </div>
@@ -197,8 +197,8 @@
           <p class="steps-empty">Loading…</p>
         </div>
         <div class="memory-add">
-          <input id="memoryKey" type="text" placeholder="Name (e.g. name)" autocomplete="off">
-          <input id="memoryValue" type="text" placeholder="Fact (e.g. Satyam)" autocomplete="off">
+          <input id="memoryKey" type="text" placeholder="Name (e.g. name)" autocomplete="off" aria-label="Fact name">
+          <input id="memoryValue" type="text" placeholder="Fact (e.g. Satyam)" autocomplete="off" aria-label="Fact value">
           <button id="memoryAddBtn" class="btn btn-test-key" type="button">Remember</button>
         </div>
         <div id="memoryMsg" class="form-msg hidden"></div>
@@ -330,7 +330,7 @@
       </div>
       <div class="modal-body">
         <button id="newChatBtn2" class="btn btn-yes chats-new">New chat</button> <span class="kbd-hint" title="Keyboard shortcut">Ctrl+K</span>
-        <input id="chatsSearch" class="chats-search" type="search" placeholder="Search chats…" autocomplete="off">
+        <input id="chatsSearch" class="chats-search" type="search" placeholder="Search chats…" autocomplete="off" aria-label="Search chats">
         <div id="chatsList" class="chats-list">
           <p class="steps-empty">Loading chats…</p>
         </div>
@@ -377,7 +377,7 @@
   </div>
 
   <!-- Toast -->
-  <div id="toast" class="toast hidden"></div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <script src="/app.js"></script>
 </body>
