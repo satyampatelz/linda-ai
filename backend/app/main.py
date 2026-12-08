@@ -296,11 +296,26 @@ class BrowserInputRequest(BaseModel):
     are used."""
 
     type: str
-    x: float = 0
-    y: float = 0
+    x: float = Field(default=0, ge=0, le=1280)
+    y: float = Field(default=0, ge=0, le=800)
     text: str = ""
     key: str = ""
-    dy: float = 0
+    dy: float = Field(default=0, ge=-5000, le=5000)
+
+    @field_validator("text")
+    @classmethod
+    def _check_text(cls, v):
+        if len(v or "") > 2000:
+            raise ValueError("Typed text is too long — 2000 characters max.")
+        return v or ""
+
+    @field_validator("key")
+    @classmethod
+    def _check_key(cls, v):
+        v = (v or "").strip()
+        if len(v) > 64:
+            raise ValueError("Key name is too long — 64 characters max.")
+        return v
 
     @field_validator("type")
     @classmethod

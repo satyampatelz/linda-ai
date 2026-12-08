@@ -2328,6 +2328,16 @@ def test_browser_panel_endpoints():
         # Bad action -> 400 with a plain message.
         resp = client.post("/browser/control", json={"action": "steal"})
         assert resp.status_code == 400, resp.text
+
+        # Panel input is bounded to the 1280x800 viewport and sane
+        # text/key/scroll sizes; invalid input never reaches the page.
+        for bad in ({"type": "click", "x": 1281, "y": 20},
+                    {"type": "click", "x": 10, "y": -1},
+                    {"type": "type", "text": "x" * 2001},
+                    {"type": "key", "key": "K" * 65},
+                    {"type": "scroll", "dy": 5001}):
+            resp = client.post("/browser/input", json=bad)
+            assert resp.status_code == 400, (bad, resp.text)
     finally:
         browser_tool.browser_close()
 
