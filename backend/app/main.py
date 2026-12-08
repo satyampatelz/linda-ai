@@ -1048,7 +1048,12 @@ def save_messaging_credentials_endpoint(req: MessagingCredentialsRequest):
                 status_code=400, detail=f"Unknown credential field: {field}.")
         if value is None:
             continue
-        value = str(value).strip()
+        if not isinstance(value, str):
+            raise HTTPException(
+                status_code=400,
+                detail="Credential values must be text — paste the value "
+                       "from the Meta dashboard.")
+        value = value.strip()
         if not value:
             continue
         if field == "target_id":
@@ -1063,8 +1068,8 @@ def save_messaging_credentials_endpoint(req: MessagingCredentialsRequest):
                 detail="The token/secret looks wrong — paste the full "
                        "value (available from the Meta dashboard).")
     req.platform = platform
-    values = {k: str(v).strip() for k, v in (req.values or {}).items()
-              if v is not None and str(v).strip()}
+    values = {k: v.strip() for k, v in (req.values or {}).items()
+              if isinstance(v, str) and v.strip()}
     # Only fields this platform actually has (unknown keys are dropped).
     allowed = MESSAGING_CREDENTIAL_KEYS.get(req.platform, {})
     values = {k: v for k, v in values.items() if k in allowed}

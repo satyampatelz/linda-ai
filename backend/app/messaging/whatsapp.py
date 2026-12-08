@@ -36,25 +36,44 @@ def parse_webhook(payload: dict):
     messages = []
     if not isinstance(payload, dict):
         return messages
-    for entry in payload.get("entry", []) or []:
-        for change in entry.get("changes", []) or []:
-            value = change.get("value", {}) or {}
+    entries = payload.get("entry")
+    if not isinstance(entries, list):
+        return messages
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        changes = entry.get("changes")
+        if not isinstance(changes, list):
+            continue
+        for change in changes:
+            if not isinstance(change, dict):
+                continue
+            value = change.get("value")
+            if not isinstance(value, dict):
+                continue
             if value.get("messaging_product") != "whatsapp":
                 continue
-            for msg in value.get("messages", []) or []:
-                if msg.get("type") != "text":
+            raw_messages = value.get("messages")
+            if not isinstance(raw_messages, list):
+                continue
+            for msg in raw_messages:
+                if not isinstance(msg, dict) or msg.get("type") != "text":
                     continue
-                body = (msg.get("text") or {}).get("body", "")
-                if not body or not str(body).strip():
+                text_obj = msg.get("text")
+                body = text_obj.get("body", "") if isinstance(text_obj, dict) else ""
+                if not isinstance(body, str) or not body.strip():
+                    continue
+                if not isinstance(msg.get("id"), (str, int)) or \
+                        not isinstance(msg.get("from"), (str, int)):
                     continue
                 try:
                     ts = float(msg.get("timestamp", 0) or 0)
                 except (TypeError, ValueError):
                     ts = 0.0
                 messages.append({
-                    "message_id": msg.get("id", ""),
-                    "contact_id": msg.get("from", ""),
-                    "text": str(body),
+                    "message_id": str(msg.get("id", "")),
+                    "contact_id": str(msg.get("from", "")),
+                    "text": body,
                     "timestamp": ts,
                 })
     # Drop anything without an id or sender — dedupe needs both.

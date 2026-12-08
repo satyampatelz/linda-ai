@@ -34,18 +34,33 @@ def parse_webhook(payload: dict):
     messages = []
     if not isinstance(payload, dict):
         return messages
-    for entry in payload.get("entry", []) or []:
-        for event in entry.get("messaging", []) or []:
+    entries = payload.get("entry")
+    if not isinstance(entries, list):
+        return messages
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        events = entry.get("messaging")
+        if not isinstance(events, list):
+            continue
+        for event in events:
+            if not isinstance(event, dict):
+                continue
             msg = event.get("message")
             if not isinstance(msg, dict):
                 continue  # delivery / read / reaction / postback event
             if msg.get("is_echo"):
                 continue  # our own sent message coming back — never reply
             text = msg.get("text", "")
-            if not text or not str(text).strip():
+            if not isinstance(text, str) or not text.strip():
                 continue  # attachment-only message (share, sticker, ...)
-            sender = (event.get("sender") or {}).get("id", "")
+            sender_obj = event.get("sender")
+            sender = sender_obj.get("id", "") if isinstance(sender_obj, dict) else ""
             mid = msg.get("mid", "")
+            if not isinstance(sender, (str, int)) or not isinstance(mid, (str, int)):
+                continue
+            sender = str(sender)
+            mid = str(mid)
             try:
                 # Instagram timestamps are epoch MILLIseconds.
                 ts = float(event.get("timestamp", 0) or 0) / 1000.0
@@ -55,7 +70,7 @@ def parse_webhook(payload: dict):
                 messages.append({
                     "message_id": mid,
                     "contact_id": sender,
-                    "text": str(text),
+                    "text": text,
                     "timestamp": ts,
                 })
     return messages

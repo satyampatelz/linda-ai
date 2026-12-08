@@ -11,28 +11,58 @@ Same database as the rest of Linda (data/satyam.db), four tables:
                    auto-replying when the user says so in chat.
 """
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 
 from ..memory import DB_PATH
 
 HISTORY_LIMIT = 10      # turns of context the brain sees per contact
 HISTORY_KEEP = 50       # turns kept per contact before pruning
+_INIT_LOCK = threading.RLock()
 
 
 def _conn():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 
 def init_db():
+    with _INIT_LOCK:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _init_db_locked()
+
+
+def _init_db_locked():
     with _conn() as conn:
         conn.execute(
             """CREATE TABLE IF NOT EXISTS msg_seen (
-                   message_id TEXT PRIMARY KEY,
+                   message_id TEXT NOT NULL,
                    platform TEXT NOT NULL,
-                   received_at TEXT NOT NULL)"""
+                   received_at TEXT NOT NULL,
+                   PRIMARY KEY (platform, message_id))"""
         )
+        # Older databases keyed dedupe by message_id alone, so the
+        # same id arriving on the other platform was dropped as a
+        # duplicate. Migrate in place, preserving every seen row.
+        pk_cols = [r[1] for r in sorted(
+            (r for r in conn.execute("PRAGMA table_info(msg_seen)") if r[5]),
+            key=lambda r: r[5])]
+        if pk_cols != ["platform", "message_id"]:
+            conn.execute("ALTER TABLE msg_seen RENAME TO msg_seen_legacy")
+            conn.execute(
+                """CREATE TABLE msg_seen (
+                       message_id TEXT NOT NULL,
+                       platform TEXT NOT NULL,
+                       received_at TEXT NOT NULL,
+                       PRIMARY KEY (platform, message_id))""")
+            conn.execute(
+                """INSERT OR IGNORE INTO msg_seen
+                       (message_id, platform, received_at)
+                   SELECT message_id, platform, received_at
+                   FROM msg_seen_legacy""")
+            conn.execute("DROP TABLE msg_seen_legacy")
         conn.execute(
             """CREATE TABLE IF NOT EXISTS msg_history (
                    id INTEGER PRIMARY KEY AUTOINCREMENT,
