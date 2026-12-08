@@ -997,8 +997,10 @@
   // dropdown fast, Save — and the late fetch would silently put the
   // OLD provider back, so the save wrote the wrong brain).
   var settingsDirty = false;
+  var settingsLoadSeq = 0;
 
   function loadSettings() {
+    var seq = ++settingsLoadSeq;
     settingsMsg.classList.add("hidden");
     setProviderKey.value = "";
     setApiToken.value = getToken();
@@ -1006,8 +1008,12 @@
     if (setFontSize) setFontSize.value = getFontSize();
     if (setNotifyFinish) setNotifyFinish.checked = notifyOnFinishEnabled();
     apiFetch("/settings")
-      .then(function (r) { return r.json(); })
+      .then(function (r) {
+        if (!r.ok) throw new Error("settings failed");
+        return r.json();
+      })
       .then(function (s) {
+        if (seq !== settingsLoadSeq) return;
         lastSettings = s;
         if (settingsDirty) return; // user already edited — keep their values
         if (setProvider) setProvider.value = s.provider || "gemini";
@@ -1017,6 +1023,7 @@
         setMaxSteps.value = s.max_agent_steps || 30;
       })
       .catch(function () {
+        if (seq !== settingsLoadSeq) return;
         settingsMsg.textContent = "Couldn't load Settings — is the server running?";
         settingsMsg.className = "form-msg error";
       });

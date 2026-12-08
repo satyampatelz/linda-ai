@@ -20,10 +20,11 @@ class VoiceService {
   final FlutterTts _tts = FlutterTts();
 
   bool _sttReady = false;
-  bool _sttTriedInit = false;
+  Future<bool>? _sttInitFuture;
   bool _ttsReady = false;
   bool _speaking = false;
-  bool _stopRequested = false;
+  int _speechGeneration = 0;
+  bool _disposed = false;
 
   /// Current listener-error handler (set by startListening; the
   /// recognizer reports errors through initialize's callback only).
@@ -63,19 +64,23 @@ class VoiceService {
 
   /// Initialise speech recognition (asks for mic permission on first
   /// use). Returns true when listening is possible on this device.
-  Future<bool> initSpeech() async {
-    if (_sttReady) return true;
-    if (_sttTriedInit) return false;
-    _sttTriedInit = true;
-    try {
-      _sttReady = await _stt.initialize(
-        onError: _handleSttError,
-        onStatus: (_) {},
-      );
-    } catch (_) {
-      _sttReady = false;
-    }
-    return _sttReady;
+  Future<bool> initSpeech() {
+    if (_sttReady) return Future.value(true);
+    // Share one in-flight init, but do not latch a failure forever:
+    // granting mic permission later must work without an app restart.
+    return _sttInitFuture ??= () async {
+      try {
+        _sttReady = await _stt.initialize(
+          onError: _handleSttError,
+          onStatus: (_) {},
+        );
+      } catch (_) {
+        _sttReady = false;
+      } finally {
+        _sttInitFuture = null;
+      }
+      return _sttReady;
+    }();
   }
 
   void _handleSttError(SpeechRecognitionError e) {
@@ -97,6 +102,7 @@ class VoiceService {
     required void Function(String text, bool isFinal) onTranscript,
     required void Function(String message) onError,
   }) async {
+    if (_disposed) return;
     await stopSpeaking(); // don't talk over the user
     _onSttError = onError;
     final available = await initSpeech();
@@ -167,35 +173,44 @@ class VoiceService {
   /// read aloud); long replies are chunked into sentences so Stop
   /// works promptly. [onDone] fires when speaking finishes or stops.
   Future<void> speak(String text, {void Function()? onDone}) async {
+    if (_disposed) {
+      onDone?.call();
+      return;
+    }
     await stopSpeaking();
+    final generation = ++_speechGeneration;
     await _initTts();
+    if (_disposed || generation != _speechGeneration) {
+      onDone?.call();
+      return;
+    }
     final clean = cleanForSpeech(text);
     if (clean.isEmpty) {
       onDone?.call();
       return;
     }
     _speaking = true;
-    _stopRequested = false;
     try {
       for (final chunk in _chunks(clean)) {
-        if (_stopRequested) break;
+        if (generation != _speechGeneration) break;
         await _tts.speak(chunk);
       }
     } catch (_) {
       // A failed utterance just ends the speech; nothing breaks.
     } finally {
-      _speaking = false;
+      if (generation == _speechGeneration) _speaking = false;
       onDone?.call();
     }
   }
 
   Future<void> stopSpeaking() async {
-    _stopRequested = true;
-    if (!_speaking) return;
+    // Invalidate any utterance still initializing, and always tell
+    // the engine to stop — _speaking is false during init.
+    _speechGeneration++;
+    _speaking = false;
     try {
       await _tts.stop();
     } catch (_) {}
-    _speaking = false;
   }
 
   /// Strip markdown/code/URLs so replies sound natural when spoken.
@@ -231,6 +246,9 @@ class VoiceService {
   }
 
   Future<void> dispose() async {
+    _disposed = true;
+    _speechGeneration++;
+    _speaking = false;
     try {
       await _stt.cancel();
     } catch (_) {}

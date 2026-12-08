@@ -91,6 +91,8 @@ class _ChatScreenState extends State<ChatScreen> {
   // Voice: mic input + spoken replies (fully on-device, free).
   final VoiceService _voice = VoiceService();
   bool _listening = false;
+  bool _listenStarting = false;
+  bool _listenStopRequested = false;
   int _speakingIndex = -1;
   String _listenBaseText = '';
   Timer? _listenWatchdog;
@@ -660,12 +662,14 @@ class _ChatScreenState extends State<ChatScreen> {
   /// transcript lands in the composer for editing — never auto-sent.
   Future<void> _toggleMic() async {
     if (_listening) {
+      if (_listenStarting) _listenStopRequested = true;
       await _voice.stopListening();
       return; // the watchdog clears the listening UI
     }
     _listenBaseText = _input.text.trim();
+    _listenStarting = true;
+    _listenStopRequested = false;
     setState(() => _listening = true);
-    _startListenWatchdog();
     await _voice.startListening(
       onTranscript: (text, isFinal) {
         if (!mounted || text.isEmpty) return;
@@ -680,8 +684,19 @@ class _ChatScreenState extends State<ChatScreen> {
         _showError(message);
       },
     );
-    // If listening failed fast (no permission etc.), the watchdog
-    // sees isListening == false and clears the UI on its next tick.
+    _listenStarting = false;
+    if (_listenStopRequested) {
+      _listenStopRequested = false;
+      await _voice.stopListening();
+    }
+    if (!mounted) return;
+    if (!_voice.isListening) {
+      setState(() => _listening = false);
+      return;
+    }
+    // Start the watchdog only once the recognizer is actually live;
+    // starting it during async init cleared the UI while mic was on.
+    _startListenWatchdog();
   }
 
   /// The recognizer stops on its own when the user pauses; poll its

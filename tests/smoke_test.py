@@ -5512,7 +5512,7 @@ def test_bugfix_client_reliability_wiring():
     poll errors, draft/history guards, credential-card keys, secure
     storage fallback, non-JSON API errors, and Settings key/save fixes."""
     js = (ROOT / "backend" / "static" / "app.js").read_text()
-    for want in ("sendInFlight", "historyLoadSeq", "currentTaskId !== taskId",
+    for want in ("sendInFlight", "historyLoadSeq", "settingsLoadSeq", "currentTaskId !== taskId",
                  "res.status === 404", "seq !== historyLoadSeq"):
         assert want in js, f"app.js missing {want}"
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
@@ -5522,7 +5522,8 @@ def test_bugfix_client_reliability_wiring():
     for want in ("_pollInFlight", "_statePollInFlight",
                  "_frameFetchInFlight", "_suppressDraftSave",
                  "_historyLoadSeq", "ValueKey('credential-${p.platform}')",
-                 "preserveKey: true", "refreshToken", "on FormatException",
+                 "preserveKey: true", "refreshToken", "_speechGeneration",
+                 "_listenStarting", "on FormatException",
                  "Corrupt/unavailable secure storage"):
         assert want in dart, f"Flutter missing {want}"
 
