@@ -190,13 +190,25 @@ class ChatRequest(BaseModel):
 class RenameConversationRequest(BaseModel):
     title: str
 
+    @field_validator("title")
+    @classmethod
+    def _check_title(cls, v):
+        v = (v or "").strip()
+        if not v:
+            raise ValueError("Chat title is empty.")
+        if len(v) > 80:
+            raise ValueError("Chat title is too long — 80 characters max.")
+        return v
+
 
 class PinConversationRequest(BaseModel):
     pinned: bool
 
 
 class TruncateConversationRequest(BaseModel):
-    keep: int
+    # A transcript keeps at most 200 messages, so a larger keep count
+    # can only be a client bug.
+    keep: int = Field(ge=0, le=200)
 
 
 class ApproveRequest(BaseModel):
@@ -604,6 +616,9 @@ def conversations():
 def search_conversations(q: str = ""):
     """Side chats whose title or messages match the query
     (case-insensitive). An empty query returns every chat."""
+    if len(q) > 200:
+        raise HTTPException(status_code=400,
+                            detail="Search text is too long — 200 characters max.")
     return {"conversations": memory.search_conversations(q)}
 
 
@@ -647,9 +662,6 @@ def truncate_conversation(conversation_id: int,
     """Drop every message after the first `keep` messages of a chat.
     The PWA "edit your own message" flow truncates here, then resends
     the edited message as new."""
-    if req.keep < 0:
-        raise HTTPException(status_code=400,
-                            detail="keep must be 0 or more.")
     if not memory.get_conversation(conversation_id):
         raise HTTPException(status_code=404, detail="Chat not found.")
     kept, deleted = memory.truncate_conversation(

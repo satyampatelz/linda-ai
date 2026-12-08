@@ -4177,6 +4177,12 @@ def test_conversations_rename():
     assert mine and mine[0]["title"] == "Renamed chat", mine
     assert client.patch("/conversations/999999",
                         json={"title": "x"}).status_code == 404
+    assert client.patch(f"/conversations/{cid}",
+                        json={"title": "   "}).status_code == 400
+    assert client.patch(f"/conversations/{cid}",
+                        json={"title": "x" * 81}).status_code == 400
+    assert client.get("/conversations/search",
+                      params={"q": "x" * 201}).status_code == 400
     client.delete(f"/conversations/{cid}")
 
     # Token gate covers /conversations like /chat.
@@ -4609,6 +4615,8 @@ def test_conversations_truncate():
         # Validation + unknown id.
         assert client.post(f"/conversations/{cid}/truncate",
                            json={"keep": -1}).status_code == 400
+        assert client.post(f"/conversations/{cid}/truncate",
+                           json={"keep": 201}).status_code == 400
         assert client.post("/conversations/999999/truncate",
                            json={"keep": 1}).status_code == 404
     finally:
