@@ -5305,6 +5305,205 @@ def test_pwa_browser_bookmarks():
         assert want in dart, f"chat_screen.dart missing {want}"
 
 
+
+def test_bugfix_data_safety():
+    """Regression: workspace root cannot be deleted; current-chat
+    fallback ignores pin order; DB init creates its folder and is
+    safe under concurrent migration; duplicate backup facts/tasks are
+    rejected and repeated restored titles stay unique; binary stdout
+    from run_python is reported instead of crashing."""
+    from backend.app import memory as mem
+    from backend.app.tools import code_run, files_tool
+
+    try:
+        files_tool.files_delete(".")
+    except ValueError as e:
+        assert "workspace folder itself" in str(e)
+    else:
+        raise AssertionError("files_delete deleted/refused not workspace root")
+    assert (TMP / "workspace").is_dir()
+
+    files_tool.files_write(
+        "binary_stdout.py",
+        "import sys; sys.stdout.buffer.write(b'\\xff\\xfe')\n")
+    try:
+        out = code_run.run_python("binary_stdout.py", timeout="bad")
+        assert "Exit code: 0" in out, out
+    finally:
+        files_tool.files_delete("binary_stdout.py")
+
+    old = mem.create_conversation("pinned old")
+    recent = mem.create_conversation("recent")
+    try:
+        mem.set_conversation_pinned(old, True)
+        mem.log_message("user", "newest activity", conversation_id=recent)
+        assert mem.resolve_conversation(None) == recent
+    finally:
+        mem.delete_conversation(old)
+        mem.delete_conversation(recent)
+
+    original = mem.DB_PATH
+    try:
+        mem.DB_PATH = TMP / "missing-parent" / "fresh.db"
+        mem.init_db()
+        assert mem.DB_PATH.is_file()
+
+        legacy = TMP / "legacy-concurrent.db"
+        legacy.unlink(missing_ok=True)
+        import sqlite3
+        conn = sqlite3.connect(legacy)
+        conn.execute("CREATE TABLE conversations (id INTEGER PRIMARY KEY, "
+                     "title TEXT, created_at TEXT, updated_at TEXT)")
+        conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, "
+                     "role TEXT, text TEXT, created_at TEXT)")
+        conn.commit(); conn.close()
+        mem.DB_PATH = legacy
+        errors = []
+        def init_many():
+            try:
+                mem.init_db()
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+        threads = [threading.Thread(target=init_many) for _ in range(20)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        assert not errors, errors
+
+        mem.DB_PATH = TMP / "backup-duplicates.db"
+        mem.DB_PATH.unlink(missing_ok=True)
+        base = {"app": "linda", "version": 1, "conversations": [],
+                "memories": [], "tasks": []}
+        for bad in (
+                dict(base, memories=[{"key": "k", "value": "1"},
+                                     {"key": "k", "value": "2"}]),
+                dict(base, tasks=[{"id": "same"}, {"id": "same"}])):
+            try:
+                mem.restore_data(bad, "merge")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("duplicate backup records accepted")
+        backup = dict(base, conversations=[
+            {"id": i, "title": "A", "messages": []} for i in (1, 2, 3)])
+        counts = mem.restore_data(backup, "merge")
+        assert counts["conversations"] == 3, counts
+        titles = sorted(c["title"] for c in mem.list_conversations())
+        assert set(titles) == {"A", "A (restored)", "A (restored 2)"}, titles
+    finally:
+        mem.DB_PATH = original
+
+
+def test_bugfix_agent_reliability():
+    """Regression: attached OTP forms are masked; JSON with braces in
+    strings parses; malformed action/args never dispatch a tool;
+    task snapshots are isolated; duplicate terminal calls do not
+    duplicate transcript messages; first approval decision wins."""
+    from backend.app.agent import TaskStore, extract_json, redact_otp_text
+    for text in ("OTP482916", "code482916", "verification 482916",
+                 "verification code482916"):
+        assert "482916" not in redact_otp_text(text), text
+    assert redact_otp_text("order 1234 shipped") == "order 1234 shipped"
+    parsed = extract_json(
+        'Here: {"thought":"use} brace","action":"finish",'
+        '"answer":"ok"} done')
+    assert parsed["answer"] == "ok", parsed
+
+    script = [
+        '{"thought":"bad","action":["finish"],"answer":"no"}',
+        '{"thought":"bad","action":"files_list","args":[]}',
+        '{"thought":"done","action":"finish","answer":"ok"}',
+    ]
+    calls = {"n": 0}
+    def stub_chat(messages, temperature=0.2, timeout=180):
+        calls["n"] += 1
+        return script[min(calls["n"] - 1, len(script) - 1)]
+    original = brain.chat_stream
+    brain.chat_stream = _as_stream(stub_chat)
+    try:
+        tid = agent.task_store.create("malformed model output")
+        agent.run_task(tid, "malformed model output")
+        task = agent.task_store.get(tid)
+        assert task["status"] == "done" and task["result"] == "ok", task
+        assert [s["action"] for s in task["steps"]] == ["finish"], task
+    finally:
+        brain.chat_stream = original
+
+    store = TaskStore()
+    cid = memory.create_conversation("terminal once")
+    try:
+        tid = store.create("once", conversation_id=cid)
+        store.add_step(tid, {"n": 1, "action": "files_list",
+                             "args": {"path": "."}, "result": "x"})
+        snap = store.get(tid)
+        snap["steps"][0]["args"]["path"] = "mutated"
+        snap["steps"].append({"action": "fake"})
+        fresh = store.get(tid)
+        assert len(fresh["steps"]) == 1
+        assert fresh["steps"][0]["args"]["path"] == "."
+        store.finish(tid, result="first")
+        store.finish(tid, result="second")
+        store.stop(tid, "third")
+        texts = [m["text"] for m in memory.recent_messages(cid)]
+        assert texts == ["first"], texts
+    finally:
+        memory.delete_conversation(cid)
+
+    from backend.app.approvals import ApprovalManager
+    manager = ApprovalManager(mode="ask")
+    result = {}
+    thread = threading.Thread(
+        target=lambda: result.setdefault(
+            "allowed", manager.request("t1", "github_push", "push")))
+    thread.start()
+    pending = None
+    for _ in range(100):
+        pending = manager.pending_for_task("t1")
+        if pending:
+            break
+        time.sleep(0.01)
+    assert pending, "approval never became pending"
+    assert manager.decide(pending["id"], True) is True
+    assert manager.decide(pending["id"], False) is False
+    assert manager.cancel_for_task("t1") == 0
+    thread.join(timeout=2)
+    assert result["allowed"] is True, result
+
+
+def test_bugfix_messaging_reliability():
+    """Regression: malformed webhook nesting is skipped, message
+    dedupe is scoped by platform (with legacy migration), and
+    non-string credential values are rejected instead of saved."""
+    from backend.app.messaging import instagram, store as msg_store, whatsapp
+    assert whatsapp.parse_webhook({"entry": ["bad"]}) == []
+    assert whatsapp.parse_webhook({"entry": [{"changes": [
+        {"value": {"messaging_product": "whatsapp",
+                   "messages": ["bad"]}}]}]}) == []
+    assert instagram.parse_webhook({"entry": [{"messaging": ["bad"]}]}) == []
+    assert instagram.parse_webhook({"entry": [{"messaging": [{
+        "sender": "bad", "message": {"mid": "1", "text": "hi"}}]}]}) == []
+
+    original = msg_store.DB_PATH
+    try:
+        legacy = TMP / "msg-seen-legacy.db"
+        legacy.unlink(missing_ok=True)
+        import sqlite3
+        conn = sqlite3.connect(legacy)
+        conn.execute("CREATE TABLE msg_seen (message_id TEXT PRIMARY KEY, "
+                     "platform TEXT NOT NULL, received_at TEXT NOT NULL)")
+        conn.execute("INSERT INTO msg_seen VALUES('same','whatsapp','now')")
+        conn.commit(); conn.close()
+        msg_store.DB_PATH = legacy
+        assert msg_store.mark_message_seen("whatsapp", "same") is False
+        assert msg_store.mark_message_seen("instagram", "same") is True
+        assert msg_store.mark_message_seen("instagram", "same") is False
+    finally:
+        msg_store.DB_PATH = original
+
+    resp = _client().post("/messaging/credentials", json={
+        "platform": "whatsapp", "values": {"token": ["abcdefghij"]}})
+    assert resp.status_code == 400, resp.text
+
+
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     print(f"Temp dir: {TMP}")
@@ -5449,6 +5648,9 @@ if __name__ == "__main__":
     check("pwa_welcome_tour", test_pwa_welcome_tour)
     check("pwa_task_history", test_pwa_task_history)
     check("pwa_browser_bookmarks", test_pwa_browser_bookmarks)
+    check("bugfix_data_safety", test_bugfix_data_safety)
+    check("bugfix_agent_reliability", test_bugfix_agent_reliability)
+    check("bugfix_messaging_reliability", test_bugfix_messaging_reliability)
 
     print()
     print(f"PASSED: {len(PASSED)}  FAILED: {len(FAILED)}  SKIPPED: {len(SKIPPED)}")
