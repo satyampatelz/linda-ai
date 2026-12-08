@@ -557,7 +557,7 @@ def test_pwa_voice_wiring():
                  "Listening…", "autoSpeakEnabled"):
         assert want in js, f"app.js missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v33" in sw, "service worker cache not bumped to v33"
+    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
     # The Flutter app declares the voice packages.
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "speech_to_text:" in pubspec, "pubspec missing speech_to_text"
@@ -1847,7 +1847,7 @@ def test_pwa_streaming_wiring():
     css = (static / "style.css").read_text()
     assert ".stream-cursor" in css
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v33" in sw, "service worker cache not bumped to v33"
+    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
 
 
 def test_flutter_streaming_wiring():
@@ -2535,7 +2535,7 @@ def test_browser_panel_buttons_wiring():
     for want in (".btn-open", ".btn-stop-task"):
         assert want in css, f"style.css missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v33" in sw, "service worker cache not bumped to v33"
+    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
     dart = "".join(
         p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
     )
@@ -4253,7 +4253,7 @@ def test_pwa_header_logo():
     assert ".logo {" in css and "object-fit: cover" in css, \
         "style.css .logo is not image-ready"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v33" in sw, "service worker cache not bumped to v33"
+    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
     dart = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
     assert "Image.asset(" in dart and "'assets/icon.png'" in dart, \
         "Flutter LindaLogo does not use the app icon asset"
@@ -4937,7 +4937,7 @@ def test_pwa_install_splash():
         assert want in css, f"style.css missing {want}"
     # The service worker cache is bumped to v30 with this batch.
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v33" in sw, "service worker cache not bumped to v33"
+    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
 
 
 def test_pwa_health_panel():
@@ -5108,7 +5108,7 @@ def test_service_worker_never_caches_api():
     old handler cached GET /browser/bookmarks at first load, so after
     adding a bookmark and reloading, the list still showed empty."""
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v33" in sw, "service worker cache not bumped to v33"
+    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
     for want in ("isShell", "SHELL_FILES.indexOf(url.pathname)",
                  "event.respondWith(fetch(event.request))"):
         assert want in sw, f"sw.js missing {want}"
@@ -5143,7 +5143,7 @@ def test_pwa_backup():
     assert "function backupMsg(text, isError)" in js, \
         "app.js missing the backupMsg helper"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v33" in sw, "service worker cache not bumped to v33"
+    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
 
 
 def test_pwa_in_chat_search():
@@ -5575,6 +5575,96 @@ def test_bugfix_tool_boundaries():
         health._PROVIDER_KEY_CACHE.update(original_cache)
 
 
+
+def test_bugfix_second_pass_boundaries():
+    """Regression: OTPs do not persist through steps/results/memory/
+    backup; uploads cannot follow symlinks; oversized ids and slash
+    memory keys fail cleanly; restored running tasks become stopped;
+    concurrent settings saves do not lose fields."""
+    from backend.app.agent import TaskStore
+    store = TaskStore()
+    tid = store.create("otp boundary")
+    store.add_step(tid, {
+        "n": 1, "thought": "OTP 482916", "action": "find_otp",
+        "args": {"code": "482916"}, "result": "OTP found: 482-916"})
+    assert "482916" not in str(store.get(tid))
+    assert "482-916" not in str(store.get(tid))
+    store.finish(tid, result="482916 bhar diya")
+    assert "482916" not in store.get(tid)["result"]
+
+    client = _client()
+    resp = client.post("/memory", json={
+        "key": "otp-boundary", "value": "otp 482916"})
+    assert resp.status_code == 200, resp.text
+    assert "482916" not in resp.text
+    client.delete("/memory/otp-boundary")
+    assert client.post("/memory", json={
+        "key": "a/b", "value": "x"}).status_code == 400
+    huge = 10**30
+    assert client.patch(f"/conversations/{huge}",
+                        json={"title": "x"}).status_code == 404
+    assert client.delete(f"/browser/bookmarks/{huge}").status_code == 404
+    assert client.post("/chat", json={
+        "message": "hi", "conversation_id": huge}).status_code == 400
+
+    from backend.app.config import settings
+    uploads = settings.workspace_dir / "uploads"
+    uploads.mkdir(parents=True, exist_ok=True)
+    link = uploads / "link-boundary.txt"
+    outside = TMP / "outside-upload.txt"
+    for path in (link, uploads / "link-boundary-1.txt", outside):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+    link.symlink_to(outside)
+    try:
+        resp = client.post("/chat/upload", files={
+            "file": ("link-boundary.txt", b"safe", "text/plain")})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["name"] == "link-boundary-1.txt", resp.text
+        assert not outside.exists()
+    finally:
+        for path in (link, uploads / "link-boundary-1.txt", outside):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+
+    backup = {"app": "linda", "version": 1, "conversations": [],
+              "memories": [], "tasks": [{
+                  "id": "restored-running-boundary", "task": "otp 482916",
+                  "result": "482916", "status": "running"}]}
+    resp = client.post("/backup/restore", json={"backup": backup})
+    assert resp.status_code == 200, resp.text
+    rows = [t for t in client.get("/tasks/history").json()["tasks"]
+            if t["id"] == "restored-running-boundary"]
+    assert rows and rows[0]["status"] == "stopped", rows
+    assert "482916" not in str(rows)
+
+    from backend.app.config import save_settings
+    def save_many(values):
+        for _ in range(20):
+            save_settings(values)
+    threads = [
+        threading.Thread(target=save_many,
+                         args=({"approval_mode": "auto"},)),
+        threading.Thread(target=save_many,
+                         args=({"max_agent_steps": 22},)),
+    ]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    assert settings.approval_mode == "auto", settings.approval_mode
+    assert settings.max_steps == 22, settings.max_steps
+    save_settings({"approval_mode": "auto", "max_agent_steps": 30})
+
+    js = (ROOT / "backend" / "static" / "app.js").read_text()
+    for want in ("tokenPromptPromise", "conversationsLoadSeq",
+                 "browserFrameInFlight", "approvalInFlight",
+                 "e.isComposing"):
+        assert want in js, f"app.js missing {want}"
+
+
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     print(f"Temp dir: {TMP}")
@@ -5725,6 +5815,8 @@ if __name__ == "__main__":
     check("bugfix_client_reliability_wiring",
           test_bugfix_client_reliability_wiring)
     check("bugfix_tool_boundaries", test_bugfix_tool_boundaries)
+    check("bugfix_second_pass_boundaries",
+          test_bugfix_second_pass_boundaries)
 
     print()
     print(f"PASSED: {len(PASSED)}  FAILED: {len(FAILED)}  SKIPPED: {len(SKIPPED)}")
