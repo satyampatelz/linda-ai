@@ -557,7 +557,7 @@ def test_pwa_voice_wiring():
                  "Listening…", "autoSpeakEnabled"):
         assert want in js, f"app.js missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
+    assert "linda-shell-v33" in sw, "service worker cache not bumped to v33"
     # The Flutter app declares the voice packages.
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "speech_to_text:" in pubspec, "pubspec missing speech_to_text"
@@ -1847,7 +1847,7 @@ def test_pwa_streaming_wiring():
     css = (static / "style.css").read_text()
     assert ".stream-cursor" in css
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
+    assert "linda-shell-v33" in sw, "service worker cache not bumped to v33"
 
 
 def test_flutter_streaming_wiring():
@@ -2535,7 +2535,7 @@ def test_browser_panel_buttons_wiring():
     for want in (".btn-open", ".btn-stop-task"):
         assert want in css, f"style.css missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
+    assert "linda-shell-v33" in sw, "service worker cache not bumped to v33"
     dart = "".join(
         p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
     )
@@ -4253,7 +4253,7 @@ def test_pwa_header_logo():
     assert ".logo {" in css and "object-fit: cover" in css, \
         "style.css .logo is not image-ready"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
+    assert "linda-shell-v33" in sw, "service worker cache not bumped to v33"
     dart = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
     assert "Image.asset(" in dart and "'assets/icon.png'" in dart, \
         "Flutter LindaLogo does not use the app icon asset"
@@ -4937,7 +4937,7 @@ def test_pwa_install_splash():
         assert want in css, f"style.css missing {want}"
     # The service worker cache is bumped to v30 with this batch.
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
+    assert "linda-shell-v33" in sw, "service worker cache not bumped to v33"
 
 
 def test_pwa_health_panel():
@@ -5108,7 +5108,7 @@ def test_service_worker_never_caches_api():
     old handler cached GET /browser/bookmarks at first load, so after
     adding a bookmark and reloading, the list still showed empty."""
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
+    assert "linda-shell-v33" in sw, "service worker cache not bumped to v33"
     for want in ("isShell", "SHELL_FILES.indexOf(url.pathname)",
                  "event.respondWith(fetch(event.request))"):
         assert want in sw, f"sw.js missing {want}"
@@ -5143,7 +5143,7 @@ def test_pwa_backup():
     assert "function backupMsg(text, isError)" in js, \
         "app.js missing the backupMsg helper"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
+    assert "linda-shell-v33" in sw, "service worker cache not bumped to v33"
 
 
 def test_pwa_in_chat_search():
@@ -5504,6 +5504,29 @@ def test_bugfix_messaging_reliability():
     assert resp.status_code == 400, resp.text
 
 
+
+def test_bugfix_client_reliability_wiring():
+    """Client race guards: PWA send-in-flight + stale poll/history
+    protection and terminal poll errors; service worker ignores query
+    strings for shell files; Flutter single-flight polling, terminal
+    poll errors, draft/history guards, credential-card keys, secure
+    storage fallback, non-JSON API errors, and Settings key/save fixes."""
+    js = (ROOT / "backend" / "static" / "app.js").read_text()
+    for want in ("sendInFlight", "historyLoadSeq", "currentTaskId !== taskId",
+                 "res.status === 404", "seq !== historyLoadSeq"):
+        assert want in js, f"app.js missing {want}"
+    sw = (ROOT / "backend" / "static" / "sw.js").read_text()
+    assert "ignoreSearch: true" in sw
+    dart = "".join(
+        p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart"))
+    for want in ("_pollInFlight", "_statePollInFlight",
+                 "_frameFetchInFlight", "_suppressDraftSave",
+                 "_historyLoadSeq", "ValueKey('credential-${p.platform}')",
+                 "preserveKey: true", "on FormatException",
+                 "Corrupt/unavailable secure storage"):
+        assert want in dart, f"Flutter missing {want}"
+
+
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     print(f"Temp dir: {TMP}")
@@ -5651,6 +5674,8 @@ if __name__ == "__main__":
     check("bugfix_data_safety", test_bugfix_data_safety)
     check("bugfix_agent_reliability", test_bugfix_agent_reliability)
     check("bugfix_messaging_reliability", test_bugfix_messaging_reliability)
+    check("bugfix_client_reliability_wiring",
+          test_bugfix_client_reliability_wiring)
 
     print()
     print(f"PASSED: {len(PASSED)}  FAILED: {len(FAILED)}  SKIPPED: {len(SKIPPED)}")
