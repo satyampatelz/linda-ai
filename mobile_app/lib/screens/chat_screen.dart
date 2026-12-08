@@ -1253,8 +1253,8 @@ class _MessageBubble extends StatelessWidget {
                     ),
                     decoration: BoxDecoration(
                       gradient: isUser
-                          ? LindaTheme.userBubbleGradient
-                          : LindaTheme.agentBubbleGradient,
+                          ? LindaTheme.userBubbleGradientFor(context)
+                          : LindaTheme.agentBubbleGradientFor(context),
                       borderRadius: BorderRadius.only(
                         topLeft: const Radius.circular(18),
                         topRight: const Radius.circular(18),

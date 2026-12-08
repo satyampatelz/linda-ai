@@ -59,28 +59,39 @@ class LindaTheme {
   static const Color glass = Color(0xB8FFFDF5);
   static const Color glassStrong = Color(0xEDFFFDF5);
 
-  // ---- Dark mode palette (same pastel idea, deep navy night) ----
-  static const Color darkText = Color(0xFFE8ECF7);
-  static const Color darkMuted = Color(0xFF9AA7C9);
-  static const Color darkAgentBubble = Color(0xCC232C4E);
-  static const Color darkGlass = Color(0xA31E2748);
-  static const Color darkGlassStrong = Color(0xDB232C4E);
-  static const Color darkSheet = Color(0xF21E2748);
-  static const Color darkInputFill = Color(0xFF1B2340);
-  static const Color darkBorder = Color(0xFF35406B);
-  static const Color darkCard = Color(0xDB232C4E);
+  // ---- Dark mode palette (deep emerald-black + gold) ----
+  static const Color darkText = Color(0xFFECFDF5);
+  static const Color darkMuted = Color(0xFFA7C4B5);
+  static const Color darkAccent = Color(0xFF34D399);
+  static const Color darkAgentBubble = Color(0xF50A2E22);
+  static const Color darkGlass = Color(0xB806231A);
+  static const Color darkGlassStrong = Color(0xE606231A);
+  static const Color darkSheet = Color(0xF503130E);
+  static const Color darkInputFill = Color(0xFF0A2E22);
+  static const Color darkBorder = Color(0xFF8A6D1F);
+  static const Color darkCard = Color(0xE60A2E22);
 
-  /// Page background in dark mode: deep navy -> indigo -> plum -> dusk.
+  static const LinearGradient darkUserBubbleGradient = LinearGradient(
+    begin: Alignment.topLeft,
+    end: Alignment.bottomRight,
+    colors: [Color(0xFF166534), Color(0xFF14532D)],
+  );
+
+  static const LinearGradient darkAgentBubbleGradient = LinearGradient(
+    begin: Alignment.topLeft,
+    end: Alignment.bottomRight,
+    colors: [Color(0xFF0A2E22), Color(0xFF06231A)],
+  );
+
+  /// Page background in dark mode: emerald-black -> deep emerald -> gold-black.
   static const LinearGradient darkBgGradient = LinearGradient(
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
     colors: [
-      Color(0xFF0B1226),
-      Color(0xFF141B3D),
-      Color(0xFF1E2148),
-      Color(0xFF2A2140),
-      Color(0xFF3A2B33),
-      Color(0xFF2B2118),
+      Color(0xFF03130E),
+      Color(0xFF06231A),
+      Color(0xFF0A2E22),
+      Color(0xFF171407),
     ],
   );
 
@@ -103,6 +114,12 @@ class LindaTheme {
 
   static Color agentBubbleFor(BuildContext context) =>
       isDark(context) ? darkAgentBubble : agentBubble;
+
+  static LinearGradient userBubbleGradientFor(BuildContext context) =>
+      isDark(context) ? darkUserBubbleGradient : userBubbleGradient;
+
+  static LinearGradient agentBubbleGradientFor(BuildContext context) =>
+      isDark(context) ? darkAgentBubbleGradient : agentBubbleGradient;
 
   static Color sheetFor(BuildContext context) =>
       isDark(context) ? darkSheet : const Color(0xF5FFFDF5);
@@ -217,8 +234,8 @@ class LindaTheme {
       brightness: Brightness.dark,
       scaffoldBackgroundColor: Colors.transparent,
       colorScheme: const ColorScheme.dark(
-        primary: accent,
-        secondary: Color(0xFFA78BFA),
+        primary: darkAccent,
+        secondary: goldSoft,
         surface: darkCard,
         error: danger,
         onPrimary: Colors.white,
@@ -263,7 +280,7 @@ class LindaTheme {
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(12),
-          borderSide: const BorderSide(color: accent, width: 1.5),
+          borderSide: const BorderSide(color: darkAccent, width: 1.5),
         ),
         contentPadding: const EdgeInsets.symmetric(
           horizontal: 12,
@@ -272,7 +289,7 @@ class LindaTheme {
       ),
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
-          backgroundColor: accent,
+          backgroundColor: darkAccent,
           foregroundColor: Colors.white,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(12),
@@ -294,7 +311,7 @@ class LindaTheme {
         backgroundColor: Colors.transparent,
       ),
       snackBarTheme: const SnackBarThemeData(
-        backgroundColor: Color(0xFF2A3358),
+        backgroundColor: Color(0xFF0A2E22),
         contentTextStyle: TextStyle(color: darkText),
       ),
     );
@@ -325,12 +342,12 @@ class LindaBackground extends StatelessWidget {
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: dark
-                    ? const Color(0x2EFBBF24)
+                    ? const Color(0x2ED4AF37)
                     : const Color(0x47D4AF37),
                 boxShadow: [
                   BoxShadow(
                     color: dark
-                        ? const Color(0x2EFBBF24)
+                        ? const Color(0x2ED4AF37)
                         : const Color(0x47D4AF37),
                     blurRadius: 60,
                     spreadRadius: 30,
@@ -348,12 +365,12 @@ class LindaBackground extends StatelessWidget {
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: dark
-                    ? const Color(0x3338BDF8)
+                    ? const Color(0x2E10B981)
                     : const Color(0x4210B981),
                 boxShadow: [
                   BoxShadow(
                     color: dark
-                        ? const Color(0x3338BDF8)
+                        ? const Color(0x2E10B981)
                         : const Color(0x4210B981),
                     blurRadius: 60,
                     spreadRadius: 30,
@@ -371,12 +388,12 @@ class LindaBackground extends StatelessWidget {
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: dark
-                    ? const Color(0x28A78BFA)
+                    ? const Color(0x24047857)
                     : const Color(0x2E047857),
                 boxShadow: [
                   BoxShadow(
                     color: dark
-                        ? const Color(0x28A78BFA)
+                        ? const Color(0x24047857)
                         : const Color(0x2E047857),
                     blurRadius: 60,
                     spreadRadius: 30,
