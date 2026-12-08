@@ -149,7 +149,9 @@
   }
 
   var currentTaskId = null;
+  var sendInFlight = false; // POST /chat started, task id not back yet
   var pollTimer = null;
+  var historyLoadSeq = 0; // only the newest history load may render
   var renderedSteps = 0;
   var lastShotUrl = "";
   var liveShotObjectUrl = "";
@@ -1843,9 +1845,28 @@
 
   function pollTask() {
     if (!currentTaskId) return;
-    apiFetch("/tasks/" + currentTaskId)
-      .then(function (r) { return r.json(); })
-      .then(function (task) {
+    var taskId = currentTaskId;
+    apiFetch("/tasks/" + taskId)
+      .then(function (r) {
+        return r.json().then(function (d) {
+          return { ok: r.ok, status: r.status, d: d };
+        });
+      })
+      .then(function (res) {
+        if (currentTaskId !== taskId) return; // stale poll
+        if (!res.ok) {
+          if (res.status === 404 || res.status === 401) {
+            finishTaskUI({
+              id: taskId, status: "error", steps: [],
+              error: res.status === 404
+                ? "This task is no longer on the server (it may have restarted). Send the message again."
+                : "The server rejected the API token. Reload and enter the correct token.",
+            });
+            return;
+          }
+          throw new Error("poll failed");
+        }
+        var task = res.d;
         renderSteps(task.steps);
         renderPartial(task);
 
@@ -1866,6 +1887,7 @@
         }
       })
       .catch(function () {
+        if (currentTaskId !== taskId) return;
         // Transient network hiccup — keep polling, and show the
         // offline banner (the retry loop re-checks /health).
         markOffline();
@@ -1912,7 +1934,8 @@
   // ---- Send a message ----
   function sendMessage(text) {
     text = (text || "").trim();
-    if (!text || currentTaskId) return;
+    if (!text || currentTaskId || sendInFlight) return;
+    sendInFlight = true;
     lastUserText = text; // the retry button re-sends this
     stopSpeaking(); // a new message silences the previous reply
 
@@ -1945,12 +1968,14 @@
         }
         if (res.d.conversation_id) currentConversationId = res.d.conversation_id;
         currentTaskId = res.d.task_id;
+        sendInFlight = false;
         syncBrowserStopBtn();
         startPolling();
       })
       .catch(function (err) {
         stopPolling();
         currentTaskId = null;
+        sendInFlight = false;
         syncBrowserStopBtn();
         markOffline(); // the /chat call itself failed to reach the server
         if (agentBubble) {
@@ -2167,11 +2192,16 @@
   }
 
   function loadChatHistory(conversationId) {
+    var seq = ++historyLoadSeq;
     var url = "/chat/history" +
       (conversationId ? "?conversation_id=" + conversationId : "");
     return apiFetch(url)
-      .then(function (r) { return r.json(); })
+      .then(function (r) {
+        if (!r.ok) throw new Error("history failed");
+        return r.json();
+      })
       .then(function (d) {
+        if (seq !== historyLoadSeq) return; // a newer chat load won
         if (d && d.conversation_id) currentConversationId = d.conversation_id;
         renderHistoryMessages((d && d.messages) || []);
         restoreDraft(); // the open chat's unsent draft comes back

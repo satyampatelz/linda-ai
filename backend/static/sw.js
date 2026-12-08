@@ -5,7 +5,7 @@
    /settings, ...) — always goes to the network. Caching API GETs
    once served stale answers (e.g. an empty bookmark list cached at
    first load, shown again after a bookmark was added). */
-var CACHE_NAME = "linda-shell-v32";
+var CACHE_NAME = "linda-shell-v33";
 var SHELL_FILES = [
   "/",
   "/index.html",
@@ -53,7 +53,7 @@ self.addEventListener("fetch", function (event) {
 
   // App shell: cache first, fall back to network.
   event.respondWith(
-    caches.match(event.request).then(function (cached) {
+    caches.match(event.request, { ignoreSearch: true }).then(function (cached) {
       if (cached) return cached;
       return fetch(event.request);
     })
