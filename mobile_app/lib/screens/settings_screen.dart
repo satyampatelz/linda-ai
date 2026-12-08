@@ -414,15 +414,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final String pillLabel;
     switch (c.status) {
       case 'connected':
-        pillBg = const Color(0xFFDCFCE7);
+        pillBg = LindaTheme.isDark(context) ? const Color(0xFF14532D) : const Color(0xFFD1FAE5);
         pillFg = LindaTheme.green;
         pillLabel = 'Connected';
       case 'incomplete':
-        pillBg = const Color(0xFFFEF3C7);
+        pillBg = LindaTheme.isDark(context) ? const Color(0xFF451A03) : const Color(0xFFFEF3C7);
         pillFg = LindaTheme.amber;
         pillLabel = 'Setup incomplete';
       default:
-        pillBg = const Color(0xFFF1F5F9);
+        pillBg = LindaTheme.isDark(context) ? const Color(0xFF0A2E22) : const Color(0xFFEEF8F1);
         pillFg = LindaTheme.mutedFor(context);
         pillLabel = 'Not connected';
     }
@@ -435,12 +435,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
         border: Border.all(color: LindaTheme.borderFor(context)),
         boxShadow: const [
           BoxShadow(
-            color: Color(0x145A6EA0),
+            color: Color(0x14064E3B),
             blurRadius: 2,
             offset: Offset(0, 1),
           ),
           BoxShadow(
-            color: Color(0x1F5A6EA0),
+            color: Color(0x1F064E3B),
             blurRadius: 14,
             offset: Offset(0, 4),
           ),
@@ -895,8 +895,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
             margin: const EdgeInsets.only(bottom: 12),
             decoration: BoxDecoration(
               color: _messageIsError
-                  ? const Color(0xFFFEE2E2)
-                  : const Color(0xFFDCFCE7),
+                  ? (LindaTheme.isDark(context)
+                      ? const Color(0xFF450A0A)
+                      : const Color(0xFFFEE2E2))
+                  : (LindaTheme.isDark(context)
+                      ? const Color(0xFF14532D)
+                      : const Color(0xFFD1FAE5)),
               borderRadius: BorderRadius.circular(10),
               border: Border.all(
                 color: _messageIsError

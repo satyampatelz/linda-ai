@@ -856,8 +856,8 @@ class _ChatScreenState extends State<ChatScreen> {
                                     margin: const EdgeInsets.only(bottom: 8),
                                     color: active
                                         ? (LindaTheme.isDark(context)
-                                            ? const Color(0xFF2A3358)
-                                            : const Color(0xFFEEF2FF))
+                                            ? const Color(0xFF0A2E22)
+                                            : const Color(0xFFDFF3E6))
                                         : null,
                                     child: ListTile(
                                       title: Row(
@@ -1267,12 +1267,12 @@ class _MessageBubble extends StatelessWidget {
                       ),
                       boxShadow: const [
                         BoxShadow(
-                          color: Color(0x145A6EA0),
+                          color: Color(0x14064E3B),
                           blurRadius: 2,
                           offset: Offset(0, 1),
                         ),
                         BoxShadow(
-                          color: Color(0x265A6EA0),
+                          color: Color(0x26064E3B),
                           blurRadius: 20,
                           offset: Offset(0, 6),
                         ),
@@ -1375,7 +1375,7 @@ class _MessageBubble extends StatelessWidget {
                           ),
                           boxShadow: const [
                             BoxShadow(
-                              color: Color(0x335A6EA0),
+                              color: Color(0x33064E3B),
                               blurRadius: 12,
                               offset: Offset(0, 4),
                             ),
@@ -1416,7 +1416,7 @@ class _MessageBubble extends StatelessWidget {
                           ),
                           boxShadow: const [
                             BoxShadow(
-                              color: Color(0x335A6EA0),
+                              color: Color(0x33064E3B),
                               blurRadius: 12,
                               offset: Offset(0, 4),
                             ),
@@ -1644,10 +1644,10 @@ class _SecureCredentialCardState extends State<_SecureCredentialCard> {
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: LindaTheme.isDark(context)
-              ? [Color(0xFF1B2340), Color(0xFF2A2140), Color(0xFF3A2F10)]
-              : [Color(0xFFEEF2FF), Color(0xFFFDF4FF), Color(0xFFFFF7ED)],
+              ? [Color(0xFF0A2E22), Color(0xFF173D2C), Color(0xFF2A2410)]
+              : [Color(0xFFECFDF5), Color(0xFFFFF8E6), Color(0xFFFEF3C7)],
         ),
-        border: Border.all(color: const Color(0xFFC7D2FE)),
+        border: Border.all(color: LindaTheme.borderFor(context)),
         borderRadius: BorderRadius.circular(18),
       ),
       child: Column(
@@ -1790,7 +1790,7 @@ class _Composer extends StatelessWidget {
               onSubmitted: (_) => onSend(),
               decoration: InputDecoration(
                 hintText: 'Tell Linda what to do…',
-                hintStyle: const TextStyle(color: Color(0xFF94A3C8)),
+                hintStyle: TextStyle(color: LindaTheme.mutedFor(context)),
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(28),
                 ),
@@ -1817,8 +1817,8 @@ class _Composer extends StatelessWidget {
                       begin: Alignment.topLeft,
                       end: Alignment.bottomRight,
                       colors: LindaTheme.isDark(context)
-                          ? [Color(0xF51E2748), Color(0xEB2A3358)]
-                          : [Color(0xF5FFFFFF), Color(0xEBE9E2FD)],
+                          ? [Color(0xF50A2E22), Color(0xEB06231A)]
+                          : [Color(0xF5FFFDF5), Color(0xEBDCF2E4)],
                     ),
               shape: BoxShape.circle,
               border: Border.all(
@@ -2082,7 +2082,7 @@ class _BrowserPanelState extends State<_BrowserPanel> {
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => Dialog.fullscreen(
-        backgroundColor: const Color(0xD10F1223),
+        backgroundColor: const Color(0xD103130E),
         child: GestureDetector(
           onTap: () => Navigator.of(dialogContext).pop(),
           child: Center(
@@ -2140,7 +2140,7 @@ class _BrowserPanelState extends State<_BrowserPanel> {
           BoxShadow(
             color: controlled
                 ? LindaTheme.accent.withValues(alpha: 0.35)
-                : const Color(0x235A6EA0),
+                : const Color(0x23064E3B),
             blurRadius: controlled ? 16 : 8,
             offset: const Offset(0, 3),
           ),
@@ -2190,8 +2190,8 @@ class _BrowserPanelState extends State<_BrowserPanel> {
             padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
             decoration: BoxDecoration(
               color: LindaTheme.isDark(context)
-                  ? const Color(0x8C1B2340)
-                  : const Color(0x8CFFFFFF),
+                  ? const Color(0x8C03130E)
+                  : const Color(0x8CFFFDF5),
               border: Border(
                 top: BorderSide(
                   color: LindaTheme.borderFor(context),
@@ -2425,13 +2425,13 @@ class _StepCard extends StatelessWidget {
                 padding: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
                   color: LindaTheme.isDark(context)
-                      ? const Color(0xFF1B2340)
-                      : const Color(0xFFF1F5FF),
+                      ? const Color(0xFF06231A)
+                      : const Color(0xFFEEF8F1),
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(
                     color: LindaTheme.isDark(context)
                         ? LindaTheme.darkBorder
-                        : const Color(0xFFE0E7FF),
+                        : const Color(0xFFCFE3D4),
                   ),
                 ),
                 child: Text(step.result, style: const TextStyle(fontSize: 12)),

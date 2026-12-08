@@ -136,17 +136,17 @@ class _StatusScreenState extends State<StatusScreen> {
     final String pillLabel;
     switch (c.status) {
       case 'connected':
-        pillBg = const Color(0xFFDCFCE7);
+        pillBg = LindaTheme.isDark(context) ? const Color(0xFF14532D) : const Color(0xFFD1FAE5);
         pillFg = LindaTheme.green;
         pillLabel = 'Connected';
       case 'incomplete':
-        pillBg = const Color(0xFFFEF3C7);
+        pillBg = LindaTheme.isDark(context) ? const Color(0xFF451A03) : const Color(0xFFFEF3C7);
         pillFg = LindaTheme.amber;
         pillLabel = 'Setup incomplete';
       default:
         pillBg = LindaTheme.isDark(context)
-            ? const Color(0xFF2A3358)
-            : const Color(0xFFF1F5F9);
+            ? const Color(0xFF0A2E22)
+            : const Color(0xFFEEF8F1);
         pillFg = LindaTheme.mutedFor(context);
         pillLabel = 'Not connected';
     }

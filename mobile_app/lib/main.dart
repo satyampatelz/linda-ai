@@ -240,12 +240,14 @@ class _HomeScreenState extends State<HomeScreen> {
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
               decoration: BoxDecoration(
                 color: _online
-                    ? const Color(0xFFDCFCE7)
+                    ? (dark
+                        ? const Color(0xFF14532D)
+                        : const Color(0xFFD1FAE5))
                     : LindaTheme.glassStrongFor(context),
                 borderRadius: BorderRadius.circular(999),
                 border: Border.all(
                   color: _online
-                      ? const Color(0xFFBBF7D0)
+                      ? LindaTheme.goldSoft
                       : LindaTheme.borderFor(context),
                 ),
               ),
@@ -296,8 +298,8 @@ class _HomeScreenState extends State<HomeScreen> {
         onTap: (i) => setState(() => _tab = i),
         type: BottomNavigationBarType.fixed,
         backgroundColor: dark
-            ? const Color(0xE61E2748)
-            : Colors.white.withValues(alpha: 0.85),
+            ? const Color(0xE603130E)
+            : const Color(0xF2FFFDF5),
         selectedItemColor: LindaTheme.accent,
         unselectedItemColor: LindaTheme.mutedFor(context),
         // Custom hand-drawn tab icons (v0.5): the selected tab shows
