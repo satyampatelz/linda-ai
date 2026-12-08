@@ -145,6 +145,12 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
+def _bounded_int_env(name: str, default: int, minimum: int,
+                     maximum: int) -> int:
+    """Read an int env var and clamp it to the supported range."""
+    return max(minimum, min(maximum, _int_env(name, default)))
+
+
 def mask_secret(value: str) -> str:
     """Mask a secret for display: 'AIza••••••••3f9a'. Empty stays empty."""
     if not value:
@@ -267,7 +273,7 @@ class Settings:
         self.browser_headless = (
             os.getenv("BROWSER_HEADLESS", "true").strip().lower() == "true"
         )
-        self.max_steps = _int_env("MAX_AGENT_STEPS", 30)
+        self.max_steps = _bounded_int_env("MAX_AGENT_STEPS", 30, 1, 50)
         # Server API token — env-only, never in the Settings UI.
         self.api_token = os.getenv("API_TOKEN", "").strip()
         # WhatsApp / Instagram auto-reply (v0.6). Tokens/secrets are

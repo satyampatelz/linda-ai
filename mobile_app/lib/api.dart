@@ -403,7 +403,7 @@ class AppSettings {
       geminiKeyMasked: (j['gemini_api_key_masked'] as String?) ?? '',
       approvalMode: (j['approval_mode'] as String?) ?? 'auto',
       browserHeadless: (j['browser_headless'] as bool?) ?? false,
-      maxAgentSteps: (j['max_agent_steps'] as num?)?.toInt() ?? 15,
+      maxAgentSteps: (j['max_agent_steps'] as num?)?.toInt() ?? 30,
     );
   }
 

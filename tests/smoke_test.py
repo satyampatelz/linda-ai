@@ -842,10 +842,25 @@ def test_task_stop():
 def test_max_steps_default_30():
     """Complex work: the default step budget is 30 (was 15) — a long
     task gets twice the room before it must stop and resume."""
-    from backend.app.config import Settings, settings
+    from backend.app.config import Settings, _bounded_int_env, settings
     assert Settings.max_steps == 30, Settings.max_steps
     if os.getenv("MAX_AGENT_STEPS") is None:
         assert settings.max_steps == 30, settings.max_steps
+    # A hand-edited .env cannot push the agent outside the UI's 1-50 range.
+    old = os.environ.get("MAX_AGENT_STEPS")
+    try:
+        for raw, want in (("0", 1), ("99", 50), ("junk", 30)):
+            os.environ["MAX_AGENT_STEPS"] = raw
+            assert _bounded_int_env("MAX_AGENT_STEPS", 30, 1, 50) == want
+    finally:
+        if old is None:
+            os.environ.pop("MAX_AGENT_STEPS", None)
+        else:
+            os.environ["MAX_AGENT_STEPS"] = old
+    html = (ROOT / "backend" / "static" / "index.html").read_text()
+    assert 'id="setMaxSteps" type="number" min="1" max="50" step="1" value="30"' in html
+    dart = (ROOT / "mobile_app" / "lib" / "api.dart").read_text()
+    assert "maxAgentSteps:" in dart and "?? 30" in dart
 
 
 def test_task_continue_after_step_limit():
