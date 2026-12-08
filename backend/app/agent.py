@@ -619,8 +619,11 @@ def resume_task(task_id: str):
     instead of starting over. The task must already be marked running
     (TaskStore.mark_resumed); this only runs the loop."""
     task = task_store.get(task_id)
-    if not task:
+    if not task or task.get("status") in ("done", "error"):
         return
+    if task.get("status") == "stopped" and not task_store.mark_resumed(task_id):
+        return
+    task = task_store.get(task_id)
     run_task(task_id, task.get("message", ""),
              messages=_rebuild_messages(task),
              start_step=len(task.get("steps", [])) + 1)
