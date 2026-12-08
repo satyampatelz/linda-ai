@@ -19,7 +19,9 @@ API:
   POST /chat        {"message"} start a task, returns {"task_id"}
   GET  /conversations           side chats, most recently active first
   GET  /conversations/search    side chats matching ?q= (title/messages)
+  POST /conversations           start a new side chat
   PATCH /conversations/{id}     rename a side chat {"title"}
+  DELETE /conversations/{id}    delete a side chat and its messages
   POST /conversations/{id}/pin  pin/unpin a side chat {"pinned": bool}
   POST /conversations/{id}/truncate  drop messages after the first N
                                      {"keep": N} (edit-own-message flow)
@@ -31,12 +33,14 @@ API:
   GET  /tasks/history           finished tasks from the saved log
   GET  /backup/export           one JSON file: all chats + facts + tasks
   POST /backup/restore          import a backup (merge, or replace with confirm)
+  GET  /browser/shot            latest live-browser screenshot (PNG)
   GET  /browser/bookmarks       saved browser pages
   POST /browser/bookmarks       save the current page as a bookmark
   DELETE /browser/bookmarks/{id}  remove a bookmark
   POST /browser/open            open a URL in the agent browser
   POST /tasks/{id}/approve {"approve": true|false}   (ask mode only)
   POST /tasks/{id}/stop         ask a running task to stop
+  POST /tasks/{id}/resume       continue a stopped task from its saved steps
   GET  /browser/state           browser panel state (open/url/title/control)
   POST /browser/control         {"action": "take"|"release"} panel Take control
   POST /browser/input           forward a panel click/type/key/scroll (control mode only)
