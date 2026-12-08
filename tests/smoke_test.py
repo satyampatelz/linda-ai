@@ -4668,8 +4668,9 @@ def test_pwa_dark_mode():
         assert want in js, f"app.js missing {want}"
     css = (static / "style.css").read_text()
     assert '[data-theme="dark"]' in css, "style.css missing dark theme"
-    for want in ("--bg-gradient", "--agent-bubble", "#appbar", "#composer",
-                 ".modal-card", ".chat-item"):
+    for want in ("--bg-gradient", "--user-bubble", "--agent-bubble",
+                 "#03130e", "#appbar", "#composer", ".modal-card",
+                 ".chat-item"):
         assert want in css.split('[data-theme="dark"]', 1)[1], \
             f"dark theme missing override for {want}"
 
