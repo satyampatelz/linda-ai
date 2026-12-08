@@ -607,6 +607,19 @@ async def upload_chat_file(file: UploadFile = File(None)):
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=400,
                             detail="That file is too big — the limit is 2 MB.")
+    if not data:
+        raise HTTPException(status_code=400,
+                            detail="That file is empty — attach a file with text in it.")
+    # The extension alone is not proof: a renamed binary must not land
+    # in the workspace as a "text" upload the agent then tries to read.
+    if b"\x00" in data:
+        raise HTTPException(status_code=400,
+                            detail="That file looks binary — text and code files only.")
+    try:
+        data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=400,
+                            detail="That file isn't readable text — save it as UTF-8 and try again.")
     uploads_dir = settings.workspace_dir / "uploads"
     uploads_dir.mkdir(parents=True, exist_ok=True)
     name = _sanitise_upload_name(file.filename)

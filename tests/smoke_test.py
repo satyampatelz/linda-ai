@@ -4682,6 +4682,15 @@ def test_chat_upload():
             "file": ("big.txt", big, "text/plain")})
         assert resp.status_code == 400, resp.text
 
+        # A renamed binary / invalid UTF-8 / empty file is not a text upload.
+        for name, payload in (("binary.txt", b"hello\x00world"),
+                              ("broken.txt", b"\xff\xfehello"),
+                              ("empty.txt", b"")):
+            resp = client.post("/chat/upload", files={
+                "file": (name, payload, "text/plain")})
+            assert resp.status_code == 400, (name, resp.text)
+            assert not (uploads / name).exists(), name
+
         # No file sent -> 400.
         resp = client.post("/chat/upload", files={})
         assert resp.status_code == 400, resp.text
