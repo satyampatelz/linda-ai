@@ -863,6 +863,33 @@ def test_max_steps_default_30():
     assert "maxAgentSteps:" in dart and "?? 30" in dart
 
 
+def test_config_env_normalisation():
+    """Hand-edited .env values fail safe: approval typos become auto,
+    common boolean spellings work, and the port stays in range."""
+    from backend.app.config import (_approval_mode_env, _bool_env,
+                                    _bounded_int_env)
+    names = ("APPROVAL_MODE", "BROWSER_HEADLESS", "PORT")
+    old = {name: os.environ.get(name) for name in names}
+    try:
+        os.environ["APPROVAL_MODE"] = " ASK "
+        assert _approval_mode_env() == "ask"
+        os.environ["APPROVAL_MODE"] = "sometimes"
+        assert _approval_mode_env() == "auto"
+        for raw, want in (("yes", True), ("ON", True), ("0", False),
+                          ("off", False), ("maybe", True)):
+            os.environ["BROWSER_HEADLESS"] = raw
+            assert _bool_env("BROWSER_HEADLESS", True) is want
+        for raw, want in (("0", 1), ("70000", 65535), ("junk", 8000)):
+            os.environ["PORT"] = raw
+            assert _bounded_int_env("PORT", 8000, 1, 65535) == want
+    finally:
+        for name, value in old.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def test_task_continue_after_step_limit():
     """A task that runs out of steps ends as 'stopped' (not done) with
     a 'remaining' note — and resume picks it up from the same step
@@ -5226,6 +5253,7 @@ if __name__ == "__main__":
     check("agent_loop_stub_brain", test_agent_loop_with_stub_brain)
     check("task_stop", test_task_stop)
     check("max_steps_default_30", test_max_steps_default_30)
+    check("config_env_normalisation", test_config_env_normalisation)
     check("task_continue_after_step_limit",
           test_task_continue_after_step_limit)
     check("task_resume_endpoint", test_task_resume_endpoint)

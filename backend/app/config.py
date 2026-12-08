@@ -151,6 +151,25 @@ def _bounded_int_env(name: str, default: int, minimum: int,
     return max(minimum, min(maximum, _int_env(name, default)))
 
 
+def _bool_env(name: str, default: bool) -> bool:
+    """Read a boolean env var; unknown spellings keep the default."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _approval_mode_env() -> str:
+    """Approval mode from .env, falling back to auto on a typo."""
+    value = os.getenv("APPROVAL_MODE", "auto").strip().lower()
+    return value if value in ("auto", "ask") else "auto"
+
+
 def mask_secret(value: str) -> str:
     """Mask a secret for display: 'AIza••••••••3f9a'. Empty stays empty."""
     if not value:
@@ -231,7 +250,7 @@ class Settings:
             os.getenv("DATA_DIR", str(_default_data_dir()))
         ).resolve()
         self.host = os.getenv("HOST", "127.0.0.1")
-        self.port = _int_env("PORT", 8000)
+        self.port = _bounded_int_env("PORT", 8000, 1, 65535)
 
     def refresh(self):
         """Re-read .env and update all settings live. No restart needed.
@@ -265,14 +284,12 @@ class Settings:
         # "ask": external actions (git push/clone, Kaggle submit) pause and
         # wait for a one-click Approve/Reject in the UI. Nothing else is
         # ever blocked.
-        self.approval_mode = os.getenv("APPROVAL_MODE", "auto").strip().lower()
+        self.approval_mode = _approval_mode_env()
         # Headless (panel mode) by default: the browser lives inside the
         # chat as a live panel with a "Take control" button, so no
         # separate window pops up. Settings can switch it back to a
         # visible on-screen window.
-        self.browser_headless = (
-            os.getenv("BROWSER_HEADLESS", "true").strip().lower() == "true"
-        )
+        self.browser_headless = _bool_env("BROWSER_HEADLESS", True)
         self.max_steps = _bounded_int_env("MAX_AGENT_STEPS", 30, 1, 50)
         # Server API token — env-only, never in the Settings UI.
         self.api_token = os.getenv("API_TOKEN", "").strip()
