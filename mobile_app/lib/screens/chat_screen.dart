@@ -64,6 +64,7 @@ class _ChatScreenState extends State<ChatScreen> {
   String? _taskId;
   Timer? _pollTimer;
   List<TaskStep> _steps = [];
+  final ValueNotifier<List<TaskStep>> _stepsNotifier = ValueNotifier([]);
   PendingApproval? _pendingApproval;
   bool _sending = false;
   bool _pollInFlight = false;
@@ -72,6 +73,8 @@ class _ChatScreenState extends State<ChatScreen> {
   // (most recently active first), mirroring the PWA's Chats list.
   int? _conversationId;
   List<Conversation> _conversations = [];
+  final ValueNotifier<List<Conversation>> _conversationsNotifier =
+      ValueNotifier([]);
 
   // Editing an earlier message: the history index being replaced
   // (null when composing a fresh message).
@@ -133,7 +136,10 @@ class _ChatScreenState extends State<ChatScreen> {
   Future<void> _loadConversations() async {
     try {
       final convs = await widget.api.getConversations();
-      if (mounted) setState(() => _conversations = convs);
+      if (mounted) {
+        setState(() => _conversations = convs);
+        _conversationsNotifier.value = convs;
+      }
     } catch (_) {
       // server down — keep the list we have
     }
@@ -245,6 +251,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (mounted) setState(() => _editingHistoryIndex = null);
     _conversationId = id;
     _steps = [];
+    _stepsNotifier.value = [];
     _pendingApproval = null;
     await _loadChatHistory(id);
   }
@@ -364,7 +371,9 @@ class _ChatScreenState extends State<ChatScreen> {
   void dispose() {
     _pollTimer?.cancel();
     _listenWatchdog?.cancel();
-    _draftTimer?.cancel();
+    _flushDraft();
+    _stepsNotifier.dispose();
+    _conversationsNotifier.dispose();
     unawaited(_voice.dispose());
     _input.dispose();
     _findCtrl.dispose();
@@ -506,6 +515,7 @@ class _ChatScreenState extends State<ChatScreen> {
         _ChatMsg(role: 'agent', text: 'Working…', isWorking: true),
       );
       _steps = [];
+      _stepsNotifier.value = [];
       _pendingApproval = null;
       _sending = true;
     });
@@ -575,6 +585,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (!mounted || _taskId != taskId) return;
     setState(() {
       _steps = task.steps;
+      _stepsNotifier.value = task.steps;
       _pendingApproval = task.pendingApproval;
       final bubble = _messages.lastWhere(
         (m) => m.role == 'agent' && m.isWorking,
@@ -781,7 +792,9 @@ class _ChatScreenState extends State<ChatScreen> {
                     ),
                   ),
                   Expanded(
-                    child: _steps.isEmpty
+                    child: ValueListenableBuilder<List<TaskStep>>(
+                      valueListenable: _stepsNotifier,
+                      builder: (context, steps, _) => steps.isEmpty
                         ? Center(
                             child: Padding(
                               padding: EdgeInsets.all(24),
@@ -798,12 +811,13 @@ class _ChatScreenState extends State<ChatScreen> {
                               horizontal: 12,
                               vertical: 4,
                             ),
-                            itemCount: _steps.length,
+                            itemCount: steps.length,
                             itemBuilder: (context, i) {
-                              final s = _steps[i];
+                              final s = steps[i];
                               return _StepCard(step: s, api: widget.api);
                             },
                           ),
+                    ),
                   ),
                 ],
               ),
@@ -876,7 +890,10 @@ class _ChatScreenState extends State<ChatScreen> {
                         ),
                       ),
                       Expanded(
-                        child: _conversations.isEmpty
+                        child: ValueListenableBuilder<List<Conversation>>(
+                          valueListenable: _conversationsNotifier,
+                          builder: (context, conversations, _) =>
+                              conversations.isEmpty
                             ? Center(
                                 child: Padding(
                                   padding: EdgeInsets.all(24),
@@ -895,9 +912,9 @@ class _ChatScreenState extends State<ChatScreen> {
                                   horizontal: 12,
                                   vertical: 4,
                                 ),
-                                itemCount: _conversations.length,
+                                itemCount: conversations.length,
                                 itemBuilder: (context, i) {
-                                  final c = _conversations[i];
+                                  final c = conversations[i];
                                   final active = c.id == _conversationId;
                                   return Card(
                                     margin: const EdgeInsets.only(bottom: 8),
@@ -958,7 +975,9 @@ class _ChatScreenState extends State<ChatScreen> {
                                                 : 'Pin chat',
                                             onPressed: () async {
                                               await _togglePin(c);
-                                              setSheetState(() {});
+                                              if (sheetContext.mounted) {
+                                                setSheetState(() {});
+                                              }
                                             },
                                           ),
                                           IconButton(
@@ -969,7 +988,9 @@ class _ChatScreenState extends State<ChatScreen> {
                                             tooltip: 'Delete chat',
                                             onPressed: () async {
                                               await _deleteConversation(c);
-                                              setSheetState(() {});
+                                              if (sheetContext.mounted) {
+                                                setSheetState(() {});
+                                              }
                                             },
                                           ),
                                         ],
@@ -982,6 +1003,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                   );
                                 },
                               ),
+                        ),
                       ),
                     ],
                   ),
