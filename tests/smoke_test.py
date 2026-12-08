@@ -4220,8 +4220,10 @@ def test_premium_header():
         "app.js does not set the Ready pill / subtitle"
     css = (static / "style.css").read_text()
     for want in (".brand-sub", ".pill-on { color: #065f46; background: #d1fae5",
-                 "--user-bubble: linear-gradient(135deg, #5b8def",
-                 ".msg.user .bubble {\n  background: var(--user-bubble);\n  color: #fff;",
+                 "--user-bubble: linear-gradient(135deg, #bfe8d2",
+                 "--agent-bubble: linear-gradient(135deg, #f2fbf5",
+                 ".msg.user .bubble {\n  background: var(--user-bubble);\n  color: var(--text);",
+                 ".bubble b, .bubble strong { color: inherit; }",
                  "border-radius: 28px", "width: 48px; height: 48px"):
         assert want in css, f"style.css missing premium {want!r}"
     dart_main = (ROOT / "mobile_app" / "lib" / "main.dart").read_text()
