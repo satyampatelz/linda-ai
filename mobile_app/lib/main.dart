@@ -138,6 +138,7 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   int _tab = 0;
+  final List<int> _tabVisits = [0, 0, 0, 0];
   bool _online = false;
   String _providerLabel = 'Gemini'; // active brain, from /health
   Timer? _healthTimer;
@@ -273,7 +274,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 onAuthError: _onAuthError,
                 fontSize: widget.fontSize,
               ),
-              TasksScreen(api: widget.api),
+              TasksScreen(api: widget.api, refreshToken: _tabVisits[1]),
               SettingsScreen(
                 api: widget.api,
                 config: widget.config,
@@ -288,14 +289,17 @@ class _HomeScreenState extends State<HomeScreen> {
                 },
                 onOpenChat: () => setState(() => _tab = 0),
               ),
-              StatusScreen(api: widget.api),
+              StatusScreen(api: widget.api, refreshToken: _tabVisits[3]),
             ],
           ),
         ),
       ),
       bottomNavigationBar: BottomNavigationBar(
         currentIndex: _tab,
-        onTap: (i) => setState(() => _tab = i),
+        onTap: (i) => setState(() {
+          _tab = i;
+          _tabVisits[i]++;
+        }),
         type: BottomNavigationBarType.fixed,
         backgroundColor: dark
             ? const Color(0xE603130E)

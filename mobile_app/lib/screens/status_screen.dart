@@ -9,9 +9,10 @@ import '../theme.dart';
 /// as the PWA Status panel; nothing is invented — a row is left out
 /// when the server doesn't send that value yet.
 class StatusScreen extends StatefulWidget {
-  const StatusScreen({required this.api, super.key});
+  const StatusScreen({required this.api, this.refreshToken = 0, super.key});
 
   final ApiClient api;
+  final int refreshToken;
 
   @override
   State<StatusScreen> createState() => _StatusScreenState();
@@ -29,6 +30,12 @@ class _StatusScreenState extends State<StatusScreen> {
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant StatusScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.refreshToken != widget.refreshToken) _load();
   }
 
   Future<void> _load() async {

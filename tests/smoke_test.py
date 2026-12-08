@@ -5522,7 +5522,7 @@ def test_bugfix_client_reliability_wiring():
     for want in ("_pollInFlight", "_statePollInFlight",
                  "_frameFetchInFlight", "_suppressDraftSave",
                  "_historyLoadSeq", "ValueKey('credential-${p.platform}')",
-                 "preserveKey: true", "on FormatException",
+                 "preserveKey: true", "refreshToken", "on FormatException",
                  "Corrupt/unavailable secure storage"):
         assert want in dart, f"Flutter missing {want}"
 

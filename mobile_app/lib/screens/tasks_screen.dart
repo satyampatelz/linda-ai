@@ -6,9 +6,10 @@ import '../theme.dart';
 /// Tasks tab — recent tasks from GET /tasks, tap for detail
 /// (steps + result). Pull down to refresh.
 class TasksScreen extends StatefulWidget {
-  const TasksScreen({required this.api, super.key});
+  const TasksScreen({required this.api, this.refreshToken = 0, super.key});
 
   final ApiClient api;
+  final int refreshToken;
 
   @override
   State<TasksScreen> createState() => _TasksScreenState();
@@ -24,6 +25,12 @@ class _TasksScreenState extends State<TasksScreen> {
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant TasksScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.refreshToken != widget.refreshToken) _load();
   }
 
   Future<void> _load() async {
@@ -113,14 +120,21 @@ class _TasksScreenState extends State<TasksScreen> {
       );
     }
     if (_tasks.isEmpty && _history.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: EdgeInsets.all(24),
-          child: Text(
-            'No tasks yet.\nAsk for something in Chat — it will show up here.',
-            textAlign: TextAlign.center,
-            style: TextStyle(color: LindaTheme.mutedFor(context)),
-          ),
+      return RefreshIndicator(
+        onRefresh: _load,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          children: [
+            SizedBox(height: MediaQuery.of(context).size.height * 0.35),
+            Padding(
+              padding: const EdgeInsets.all(24),
+              child: Text(
+                'No tasks yet.\nAsk for something in Chat — it will show up here.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: LindaTheme.mutedFor(context)),
+              ),
+            ),
+          ],
         ),
       );
     }
