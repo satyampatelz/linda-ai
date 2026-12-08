@@ -11,6 +11,7 @@
 ## What it can do
 
 - **Chat + plan** — describe a task, Linda plans the steps, runs them, and shows a full step log
+- **Longer work, resumable** — up to 30 steps by default (configurable 1–50); if a task stops or runs out of steps, **Resume** continues from the saved steps instead of starting over, and Linda verifies her work before reporting it done
 - **Your choice of brain (BYOK)** — bring your own API key: **Gemini, Groq or OpenRouter (free tiers)** or **Claude / ChatGPT (paid, your own credits)**. Pick the provider in Settings, paste your key, done — keys are stored only on your own machine and never shared
 - **Streaming replies** — the reply appears as it is generated, like a real chat app, not after a long wait
 - **Long-term memory** — tell Linda facts about yourself (*"mera naam Satyam hai, yaad rakh lo"*) and she remembers them in every chat. View, add or delete them anytime in Settings → **"What Linda remembers about you"**
@@ -22,13 +23,13 @@
 - **Voice** — talk to it and hear replies (mic + speaker, free; in the web app, voice input uses Chrome's speech service, so it needs Chrome + internet)
 - **WhatsApp / Instagram auto-reply** — answers DMs on its own, in your style, via official Meta APIs. Control it from chat: *"start replying to my WhatsApp messages"*
 - **Gmail + OTP** — reads Gmail (read-only), fills email OTPs automatically, fills forms
-- **Chat comforts** — dark mode, font size, pinned chats, edit your message, search inside a chat, task history, backup/restore, and a notification when a long task finishes
+- **Chat comforts** — premium emerald-and-gold design matched to Linda's logo, dark mode, font size, pinned chats, edit your message, search inside a chat, task history, backup/restore, and a notification when a long task finishes
 - **Desktop icon + chat history** — one click opens your chat; history survives restarts
 - **Android app** — real Flutter app, same agent on laptop and phone
 
-![Linda chat — live steps on the right](design/linda-chat.png)
+![Linda chat — live steps on the right (earlier interface screenshot)](design/linda-chat.png)
 
-![Settings — "What Linda remembers about you"](design/linda-settings.png)
+![Settings — "What Linda remembers about you" (earlier interface screenshot)](design/linda-settings.png)
 
 ## Quick start (Windows 11)
 
@@ -80,7 +81,7 @@ MIT — see [LICENSE](LICENSE).
 
 ## Version
 
-The current code also includes, since v0.11.0: 5-provider BYOK brain (Gemini/Groq/OpenRouter free, Claude/ChatGPT paid), streaming replies, long-term memory ("What Linda remembers about you"), dark mode, backup/restore, pinned chats, message edit, file upload, browser bookmarks, task notifications, font size, welcome tour, and in-chat search.
+The current code also includes, since v0.11.0: 5-provider BYOK brain (Gemini/Groq/OpenRouter free, Claude/ChatGPT paid), streaming replies, long-term memory ("What Linda remembers about you"), dark mode, backup/restore, pinned chats, message edit, file upload, browser bookmarks, task notifications, font size, welcome tour, in-chat search, a 30-step default with Resume for stopped tasks, verify-before-finish agent behaviour, and the premium emerald-and-gold PWA + Flutter design.
 
 **v0.11.0** (28 Nov 2026) — In-chat browser panel with Take control: the browser lives inside the chat (no separate window), and you can drive it yourself for CAPTCHAs/logins while Linda waits.
 **v0.10.3** (25 Nov 2026) — Agent discipline fix: the agent no longer runs files it hasn't written, never invents repo URLs, stops after two failed approaches instead of burning all 15 steps, and mirrors the user's language (Hinglish in, Hinglish out). Git never prompts for credentials anymore.
