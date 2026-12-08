@@ -74,6 +74,8 @@ def files_mkdir(path: str) -> str:
 def files_delete(path: str) -> str:
     """Delete a file or folder (with contents) from the workspace."""
     target = _resolve(path)
+    if target == settings.workspace_dir.resolve():
+        raise ValueError("Refusing to delete the workspace folder itself.")
     if not target.exists():
         return f"Doesn't exist: {path}"
     if target.is_dir():

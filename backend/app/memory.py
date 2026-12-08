@@ -9,6 +9,7 @@ Four simple tables, stored in data/satyam.db (git-ignored):
     newest 200 messages per conversation — old ones are pruned automatically.
 """
 import sqlite3
+import threading
 from datetime import datetime, timezone
 
 from .config import settings
@@ -18,15 +19,27 @@ DB_PATH = settings.data_dir / "satyam.db"
 # The chat transcript never grows past this — the desktop icon reopens
 # "the same chat", not a year's worth of it.
 MAX_CHAT_MESSAGES = 200
+_INIT_LOCK = threading.RLock()
 
 
 def _conn():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 
 def init_db():
+    # Every public helper calls this, often from several threads at
+    # once (API + agent + messaging). Serialize the schema/migration
+    # work so concurrent first calls cannot race an ALTER TABLE, and
+    # create the data folder if a fresh install has not made it yet.
+    with _INIT_LOCK:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _init_db_locked()
+
+
+def _init_db_locked():
     with _conn() as conn:
         conn.execute(
             """CREATE TABLE IF NOT EXISTS memories (
@@ -338,14 +351,26 @@ def _validate_backup(backup):
                     or not text_ok(msg.get("created_at"), 64)):
                 raise ValueError(
                     "The backup file is damaged — a message is incomplete.")
+    seen_memory_keys = set()
     for mem in memories:
+        if isinstance(mem, dict) and isinstance(mem.get("key"), str):
+            if mem["key"] in seen_memory_keys:
+                raise ValueError(
+                    "The backup file is damaged — a saved fact is duplicated.")
+            seen_memory_keys.add(mem["key"])
         if (not isinstance(mem, dict)
                 or not text_ok(mem.get("key"), 64, required=True)
                 or not mem["key"].strip()
                 or not text_ok(mem.get("value"), 10000, required=True)):
             raise ValueError(
                 "The backup file is damaged — a saved fact is incomplete.")
+    seen_task_ids = set()
     for task in tasks:
+        if isinstance(task, dict) and isinstance(task.get("id"), str):
+            if task["id"] in seen_task_ids:
+                raise ValueError(
+                    "The backup file is damaged — a task record is duplicated.")
+            seen_task_ids.add(task["id"])
         if (not isinstance(task, dict)
                 or not text_ok(task.get("id"), 128, required=True)
                 or not task["id"].strip()
@@ -382,13 +407,16 @@ def restore_data(backup, mode: str):
         for conv in conversations:
             title = (conv.get("title") or "New chat").strip()[:80] or "New chat"
             if mode == "merge":
-                clash = conn.execute(
-                    "SELECT COUNT(*) FROM conversations WHERE title = ?",
-                    (title,),
-                ).fetchone()[0]
-                if clash:
-                    title = (title[:68] + " (restored)") if len(title) > 68 \
-                        else title + " (restored)"
+                base_title = title
+                suffix = ""
+                number = 1
+                while conn.execute(
+                        "SELECT COUNT(*) FROM conversations WHERE title = ?",
+                        (title,)).fetchone()[0]:
+                    suffix = " (restored)" if number == 1 else \
+                        f" (restored {number})"
+                    title = base_title[:80 - len(suffix)] + suffix
+                    number += 1
                 cur = conn.execute(
                     """INSERT INTO conversations(title, pinned, created_at,
                            updated_at) VALUES(?,?,?,?)""",
@@ -601,9 +629,14 @@ def resolve_conversation(conversation_id=None) -> int:
             cid = None
         if cid is not None and get_conversation(cid):
             return cid
-    convs = list_conversations()
-    if convs:
-        return convs[0]["id"]
+    # list_conversations() is pinned-first for display; the fallback
+    # current chat must be the most recently active one, pinned or not.
+    with _conn() as conn:
+        row = conn.execute(
+            "SELECT id FROM conversations "
+            "ORDER BY updated_at DESC, id DESC LIMIT 1").fetchone()
+    if row:
+        return row["id"]
     return create_conversation()
 
 

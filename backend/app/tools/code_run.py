@@ -25,11 +25,17 @@ def run_python(path: str, timeout: int = DEFAULT_TIMEOUT) -> str:
     if target.suffix != ".py":
         raise ValueError("Only .py files can be run.")
 
+    try:
+        timeout = int(timeout)
+    except (TypeError, ValueError):
+        timeout = DEFAULT_TIMEOUT
+    timeout = max(1, min(timeout, DEFAULT_TIMEOUT))
     result = subprocess.run(
         [sys.executable, str(target)],
         cwd=str(base),
         capture_output=True,
         text=True,
+        errors="replace",
         timeout=timeout,
     )
     out = result.stdout.strip()
