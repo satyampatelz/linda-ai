@@ -8,6 +8,7 @@ No API key is ever asked for or stored by this code.
 Covers: list competitions/datasets, download files, submit to a competition.
 """
 import os
+import re
 from pathlib import Path
 
 
@@ -54,6 +55,24 @@ def _api():
     return api
 
 
+_SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _dest(path: str, leaf: str) -> Path:
+    """Download destination, always inside the workspace — a path or
+    competition/dataset name with "../" must not escape it."""
+    from ..config import settings
+
+    if not _SLUG.match(leaf or "") or ".." in leaf:
+        raise ValueError(f"That name doesn't look valid: {leaf!r}")
+    base = settings.workspace_dir
+    dest = (base / str(path or "kaggle_data") / leaf).resolve()
+    if not dest.is_relative_to(base):
+        raise ValueError("Downloads must stay inside the workspace.")
+    dest.mkdir(parents=True, exist_ok=True)
+    return dest
+
+
 def _fmt_competitions(items):
     if not items:
         return "No competitions found."
@@ -85,21 +104,9 @@ def kaggle_list_datasets(search: str = "") -> str:
     return "\n".join(lines)
 
 
-def _download_dest(path: str, name: str):
-    """Resolve a download folder and refuse anything outside workspace."""
-    from ..config import settings
-
-    base = settings.workspace_dir.resolve()
-    dest = (base / str(path) / name).resolve()
-    if dest == base or not dest.is_relative_to(base):
-        raise ValueError("Kaggle downloads must stay inside the workspace.")
-    return dest
-
-
 def kaggle_download_competition(competition: str, path: str = "kaggle_data") -> str:
     """Download a competition's data files into workspace/<path>/."""
-    dest = _download_dest(path, str(competition).replace("/", "_"))
-    dest.mkdir(parents=True, exist_ok=True)
+    dest = _dest(path, str(competition or "").strip())
     api = _api()
     api.competition_download_files(competition, path=str(dest), quiet=False)
     files = [p.name for p in dest.iterdir()]
@@ -108,8 +115,8 @@ def kaggle_download_competition(competition: str, path: str = "kaggle_data") -> 
 
 def kaggle_download_dataset(dataset: str, path: str = "kaggle_data") -> str:
     """Download a dataset into workspace/<path>/<dataset>/ (unzipped)."""
-    dest = _download_dest(path, str(dataset).replace("/", "_"))
-    dest.mkdir(parents=True, exist_ok=True)
+    dataset = str(dataset or "").strip()
+    dest = _dest(path, dataset.replace("/", "_"))
     api = _api()
     api.dataset_download_files(dataset, path=str(dest), unzip=True, quiet=False)
     files = [p.name for p in dest.iterdir()]
@@ -120,7 +127,9 @@ def kaggle_submit(competition: str, file: str, message: str) -> str:
     """Submit a CSV file to a competition. `file` is a workspace-relative path."""
     from ..config import settings
 
-    target = (settings.workspace_dir / file).resolve()
+    if not _SLUG.match(str(competition or "").strip()):
+        raise ValueError("That competition name doesn't look valid.")
+    target = (settings.workspace_dir / str(file or "")).resolve()
     if not target.is_relative_to(settings.workspace_dir):
         raise ValueError("The submission file must be inside the workspace.")
     if not target.exists():

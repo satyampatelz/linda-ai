@@ -6,10 +6,19 @@ sandbox may run, and every run has a timeout.
 """
 import subprocess
 import sys
+import tempfile
 
 from ..config import settings
 
 DEFAULT_TIMEOUT = 120
+_MAX_OUTPUT_BYTES = 65536
+
+
+def _tail(fh) -> str:
+    fh.seek(0, 2)
+    size = fh.tell()
+    fh.seek(max(0, size - _MAX_OUTPUT_BYTES))
+    return fh.read().decode("utf-8", errors="replace").strip()
 
 
 def run_python(path: str, timeout: int = DEFAULT_TIMEOUT) -> str:
@@ -26,19 +35,32 @@ def run_python(path: str, timeout: int = DEFAULT_TIMEOUT) -> str:
         raise ValueError(f"'{path}' is a folder, not a Python file.")
     if target.suffix != ".py":
         raise ValueError("Only .py files can be run.")
-    if timeout <= 0:
-        raise ValueError("Timeout must be a positive number of seconds.")
+    try:
+        timeout = int(timeout)
+    except (TypeError, ValueError):
+        raise ValueError("Timeout must be a number of seconds.")
+    timeout = max(1, min(600, timeout))
 
-    result = subprocess.run(
-        [sys.executable, str(target)],
-        cwd=str(base),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
-    out = result.stdout.strip()
-    err = result.stderr.strip()
-    report = f"Exit code: {result.returncode}\n"
+    # Capture to temp files, not memory: a script printing gigabytes
+    # must not OOM the server. Only the tail is read back.
+    with tempfile.TemporaryFile() as out_f, \
+            tempfile.TemporaryFile() as err_f:
+        try:
+            result = subprocess.run(
+                [sys.executable, str(target)],
+                cwd=str(base),
+                stdout=out_f,
+                stderr=err_f,
+                timeout=timeout,
+            )
+            returncode = result.returncode
+        except subprocess.TimeoutExpired:
+            raise TimeoutError(
+                f"The script did not finish in {timeout} seconds "
+                "and was stopped.")
+        out = _tail(out_f)
+        err = _tail(err_f)
+    report = f"Exit code: {returncode}\n"
     if out:
         report += f"--- stdout ---\n{out[-4000:]}\n"
     if err:

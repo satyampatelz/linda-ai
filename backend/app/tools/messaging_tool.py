@@ -60,7 +60,7 @@ _CREDENTIAL_ATTRS = {
 
 
 def _normalize(platform: str) -> str:
-    return _ALIASES.get((platform or "").strip().lower(), "")
+    return _ALIASES.get(str(platform or "").strip().lower(), "")
 
 
 def _missing_keys(platform: str) -> list:
@@ -94,7 +94,19 @@ def set_messaging(platform: str, enabled: bool) -> str:
             "now on' or 'turn off WhatsApp'."
         )
     name = _DISPLAY[platform]
-    enabled = bool(enabled)
+    # The model sometimes sends "false"/"off" as a string — bool("false")
+    # is True, which would turn auto-reply ON when asked to stop it.
+    if isinstance(enabled, str):
+        word = enabled.strip().lower()
+        if word in ("true", "yes", "on", "1"):
+            enabled = True
+        elif word in ("false", "no", "off", "0", ""):
+            enabled = False
+        else:
+            return ("Couldn't understand on/off — say 'watch my "
+                    f"{name} messages' or 'turn off {name}'.")
+    else:
+        enabled = bool(enabled)
 
     if enabled:
         missing = _missing_keys(platform)

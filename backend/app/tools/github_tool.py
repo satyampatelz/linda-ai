@@ -9,6 +9,7 @@ Typical flow the agent follows:
   github_remote_add(path, url) -> github_push(path)
 """
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -18,6 +19,33 @@ def _git_env():
     terminal to answer it, so a prompt would hang or fail confusingly
     ("/dev/tty: No such device or address"). Fail fast instead."""
     return {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+
+
+_SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+
+
+def _check_ref(value, what):
+    """Remote/branch names must never look like git options — a value
+    starting with "-" would be parsed as a flag (argument injection)."""
+    value = str(value or "").strip()
+    if not _SAFE_REF.match(value) or ".." in value:
+        raise ValueError(f"That {what} name doesn't look valid: {value!r}")
+    return value
+
+
+def _check_url(url):
+    url = str(url or "").strip()
+    if (not url or url.startswith("-") or len(url) > 2048
+            or any(ch.isspace() or ord(ch) < 32 for ch in url)):
+        raise ValueError("That repo URL doesn't look valid.")
+    return url
+
+
+def _check_path(path):
+    path = str(path or "").strip()
+    if not path:
+        raise ValueError("A folder path is needed.")
+    return path
 
 
 def _run_git(repo_path, args, timeout=180):
@@ -30,7 +58,7 @@ def _run_git(repo_path, args, timeout=180):
         timeout=timeout,
         env=_git_env(),
     )
-    out = (result.stdout + result.stderr).strip()
+    out = (result.stdout + result.stderr).strip()[-4000:]
     if result.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed:\n{out}")
     return out or "(no output)"
@@ -38,7 +66,7 @@ def _run_git(repo_path, args, timeout=180):
 
 def github_init(path: str) -> str:
     """Create a folder (if needed) and init a git repo in it (branch: main)."""
-    repo = Path(path)
+    repo = Path(_check_path(path))
     repo.mkdir(parents=True, exist_ok=True)
     out = _run_git(repo, ["init", "-b", "main"])
     return f"{out}\nRepo created: {repo}"
@@ -46,16 +74,20 @@ def github_init(path: str) -> str:
 
 def github_status(path: str) -> str:
     """Short git status of a repo."""
-    return _run_git(path, ["status", "--short", "--branch"])
+    return _run_git(_check_path(path), ["status", "--short", "--branch"])
 
 
 def github_remote_add(path: str, url: str, name: str = "origin") -> str:
     """Add a remote (or update it if the name already exists)."""
+    path = _check_path(path)
+    name = _check_ref(name, "remote")
+    url = _check_url(url)
     result = subprocess.run(
         ["git", "remote", "add", name, url],
         cwd=str(path),
         capture_output=True,
         text=True,
+        timeout=60,
         env=_git_env(),
     )
     if result.returncode != 0:
@@ -67,14 +99,18 @@ def github_remote_add(path: str, url: str, name: str = "origin") -> str:
 
 def github_add_commit(path: str, message: str) -> str:
     """Stage everything and commit. If nothing changed, says so (not an error)."""
+    path = _check_path(path)
+    message = str(message or "").strip()[:500] or "Update"
     _run_git(path, ["add", "-A"])
     result = subprocess.run(
         ["git", "commit", "-m", message],
         cwd=str(path),
         capture_output=True,
         text=True,
+        timeout=180,
+        env=_git_env(),
     )
-    out = (result.stdout + result.stderr).strip()
+    out = (result.stdout + result.stderr).strip()[-4000:]
     if result.returncode != 0:
         if "nothing to commit" in out:
             return "Nothing to commit — everything is already committed."
@@ -88,22 +124,25 @@ def github_push(path: str, remote: str = "origin", branch: str = "main") -> str:
     First push to a new empty GitHub repo: create the empty repo on github.com
     first, then github_remote_add(path, <repo url>), then github_push(path).
     """
-    return _run_git(path, ["push", "-u", remote, branch], timeout=300)
+    return _run_git(_check_path(path),
+                    ["push", "-u", "--", _check_ref(remote, "remote"),
+                     _check_ref(branch, "branch")], timeout=300)
 
 
 def github_clone(url: str, path: str) -> str:
     """Clone a repo to a local folder."""
-    dest = Path(path)
+    url = _check_url(url)
+    dest = Path(_check_path(path))
     dest.parent.mkdir(parents=True, exist_ok=True)
     result = subprocess.run(
-        ["git", "clone", url, str(dest)],
+        ["git", "clone", "--", url, str(dest)],
         cwd=str(dest.parent),
         capture_output=True,
         text=True,
         timeout=300,
         env=_git_env(),
     )
-    out = (result.stdout + result.stderr).strip()
+    out = (result.stdout + result.stderr).strip()[-4000:]
     if result.returncode != 0:
         raise RuntimeError(f"git clone failed:\n{out}")
     return f"Cloned: {url} -> {dest}\n{out}"

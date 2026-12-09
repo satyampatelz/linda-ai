@@ -44,6 +44,7 @@ def read_gmail(query: str = "", max_results: int = 5) -> str:
     """Search/read recent emails. `query` uses Gmail search syntax
     ('from:internshala', 'internship', 'newer_than:2d'); empty means the
     newest inbox mail. Returns sender/subject/body for each match."""
+    query = str(query or "").strip()[:500]
     try:
         service = gmail_client.get_service()
     except gmail_client.GmailNotConfigured as e:

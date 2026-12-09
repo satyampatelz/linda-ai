@@ -40,12 +40,56 @@ import threading
 import time
 from concurrent.futures import Future
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from ..config import settings
 
 logger = logging.getLogger("linda.browser")
 
 MAX_TEXT_CHARS = 8000
+
+
+def _validate_url(url: str) -> str:
+    """Normalise a URL for the agent browser.
+
+    http(s), data: and local file: pages (file:/data: are how local
+    test/demo pages load). javascript:, chrome:, view-source: etc.
+    are refused, and credential files (.env, token.json, SSH keys)
+    are never opened. Bare domains get https://."""
+    url = str(url or "").strip()
+    if not url:
+        raise ValueError('browser_open needs a URL: args {"url": "https://..."}')
+    if len(url) > 100000:
+        raise ValueError("That URL is too long.")
+    lowered = url.lower()
+    if lowered.startswith("data:"):
+        return url
+    if lowered.startswith("file://"):
+        path = urlsplit(url).path.lower()
+        name = path.rsplit("/", 1)[-1]
+        if (name in (".env", "token.json", "client_secret.json",
+                     "kaggle.json", "id_rsa", "id_ed25519")
+                or "/.ssh/" in path or "/.kaggle/" in path
+                or "browser-profile" in path):
+            raise ValueError("Credential files can't be opened.")
+        return url
+    if lowered.startswith(("http://", "https://")):
+        parts = urlsplit(url)
+        if not parts.netloc:
+            raise ValueError("That URL doesn't look complete.")
+        if parts.username or parts.password:
+            raise ValueError(
+                "URLs with an embedded username/password aren't opened.")
+        return url
+    # Anything else with a scheme (file:, javascript:, ftp:, ...) or a
+    # host:port-looking prefix is refused; a bare domain gets https://.
+    head = url.split("/", 1)[0]
+    if ":" in head and not head.rsplit(":", 1)[1].isdigit():
+        raise ValueError(
+            "Only http(s) pages can be opened in the browser.")
+    if any(ch.isspace() for ch in url):
+        raise ValueError("The URL can't contain spaces.")
+    return "https://" + url
 
 # Locators (in order) for finding an OTP field on a page.
 _OTP_FIELD_SELECTORS = [
@@ -186,6 +230,8 @@ class BrowserSession:
         self._browser_queue = queue.Queue()
         self._browser_thread_lock = threading.Lock()
         self._refresher_thread = None
+        self._last_state = {"open": False, "url": "", "title": "",
+                            "user_controlled": False}
 
     # -- thread-safe handle properties -------------------------------
     # `session._page` / `session._context` return the SAME proxy object
@@ -281,6 +327,10 @@ class BrowserSession:
             time.sleep(self.LIVE_SHOT_INTERVAL_S)
             try:
                 if self._page_impl is None:
+                    continue
+                # Never queue screenshots behind a long browser step —
+                # the backlog would replay stale frames for minutes.
+                if self._browser_queue.qsize():
                     continue
                 self._run(self._refresh_live_shot_if_open)
             except Exception:  # noqa: BLE001 — decoration only, never die
@@ -417,8 +467,17 @@ class BrowserSession:
 
     # -- actions ------------------------------------------------------
     def _snapshot(self, page) -> str:
-        """Page text + first links — what the model needs to act next."""
-        text = page.inner_text("body")
+        """Page text + first links — what the model needs to act next.
+        Text is sliced in the page: inner_text("body") on a huge page
+        would pull megabytes into memory just to keep 8000 chars."""
+        try:
+            text = page.evaluate(
+                "() => (document.body ? document.body.innerText : '')"
+                f".slice(0, {MAX_TEXT_CHARS * 2})")
+        except Exception:  # noqa: BLE001 — fall back to the plain read
+            text = page.inner_text("body", timeout=5000)
+        if not isinstance(text, str):
+            text = str(text or "")
         links = page.eval_on_selector_all(
             "a[href]",
             "els => els.slice(0, 30).map(a => (a.innerText.trim() || a.href).slice(0, 80) + ' -> ' + a.href)",
@@ -430,9 +489,8 @@ class BrowserSession:
 
     @_on_browser_thread
     def open(self, url: str) -> str:
+        url = _validate_url(url)
         page = self._ensure_page()
-        if not url.startswith(("http://", "https://", "file://", "data:")):
-            url = "https://" + url
         page.goto(url, timeout=30000)
         page.wait_for_timeout(1200)
         # Refresh the panel frame right away: a direct open (bookmark
@@ -490,7 +548,9 @@ class BrowserSession:
         page = self._ensure_page()
         shots_dir = settings.workspace_dir / "screenshots"
         shots_dir.mkdir(parents=True, exist_ok=True)
-        safe = Path(name).name or "shot.png"
+        safe = "".join(
+            ch if ch.isalnum() or ch in "._-" else "_"
+            for ch in Path(str(name or "shot.png")).name) or "shot.png"
         if not safe.endswith(".png"):
             safe += ".png"
         path = shots_dir / safe
@@ -562,6 +622,7 @@ class BrowserSession:
                     state["title"] = self._page_impl.title() or ""
             except Exception:  # noqa: BLE001 — page may be mid-navigation
                 pass
+        self._last_state = dict(state)
         return state
 
     def _after_user_input(self):
@@ -653,7 +714,7 @@ class BrowserSession:
         self.open(url)
         filled, skipped = [], []
         last_loc = None
-        for field in fields or []:
+        for field in (fields or [])[:50]:
             if not isinstance(field, dict) or "value" not in field:
                 skipped.append("(invalid field — no value)")
                 continue
@@ -822,18 +883,30 @@ def live_shot_url() -> str:
 
 # -- Panel control (used by the /browser/state|control|input endpoints) ---
 def live_state() -> dict:
-    """Current panel state (open/url/title/user_controlled)."""
+    """Current panel state (open/url/title/user_controlled).
+
+    The panel polls this every second; while a long browser step is
+    queued/running, answer from the last known state instead of
+    piling poll requests onto the browser queue."""
+    if browser._browser_queue.qsize():
+        state = dict(browser._last_state)
+        state["user_controlled"] = browser.is_user_controlled()
+        return state
     return browser.live_state()
 
 
 def take_control() -> dict:
-    """Hand the browser to the user from the chat panel."""
-    return browser.take_control()
+    """Hand the browser to the user from the chat panel. The flag
+    flips immediately (the agent's wait loop sees it at once) even
+    while a browser step is still finishing."""
+    browser._user_controlled = True
+    return live_state()
 
 
 def release_control() -> dict:
     """Give the browser back to the agent."""
-    return browser.release_control()
+    browser._user_controlled = False
+    return live_state()
 
 
 def is_user_controlled() -> bool:
@@ -845,13 +918,16 @@ def user_input(kind: str, x: float = 0, y: float = 0, text: str = "",
     """Forward one panel interaction into the page. The endpoint only
     calls this while the user has control."""
     if kind == "click":
-        return browser.user_click(x, y)
+        return browser.user_click(
+            max(0.0, min(1280.0, float(x or 0))),
+            max(0.0, min(800.0, float(y or 0))))
     if kind == "type":
-        return browser.user_type(text)
+        return browser.user_type(str(text or "")[:10000])
     if kind == "key":
-        return browser.user_key(key)
+        return browser.user_key(str(key or "")[:100])
     if kind == "scroll":
-        return browser.user_scroll(dy)
+        return browser.user_scroll(
+            max(-10000.0, min(10000.0, float(dy or 0))))
     raise ValueError(f"Unknown browser input type: {kind!r}")
 
 
@@ -895,7 +971,7 @@ def browser_click(selector: str = "", element: str = "", target: str = "",
         sel = f"text={text}"
     if not sel:
         raise ValueError('browser_click needs args {"selector": "text=Login"}')
-    return browser.click(sel)
+    return browser.click(str(sel)[:500])
 
 
 def browser_type(selector: str = "", text: str = "", value: str = "",
@@ -904,7 +980,7 @@ def browser_type(selector: str = "", text: str = "", value: str = "",
     sel = selector or element
     if not sel:
         raise ValueError('browser_type needs args {"selector": "...", "text": "..."}')
-    return browser.type(sel, text or value)
+    return browser.type(str(sel)[:500], str(text or value or "")[:10000])
 
 
 def browser_press(key: str = "", keys: str = "", **_extra) -> str:
@@ -912,7 +988,7 @@ def browser_press(key: str = "", keys: str = "", **_extra) -> str:
     k = key or keys
     if not k:
         raise ValueError('browser_press needs args {"key": "Enter"}')
-    return browser.press(k)
+    return browser.press(str(k)[:100])
 
 
 def browser_scroll(**_extra) -> str:
@@ -929,7 +1005,10 @@ def browser_fill_form(url: str = "", fields: list | None = None,
                       submit: bool = True, link: str = "", **_extra) -> str:
     """Open a page, fill a form, optionally submit it. fields: a list of
     {"label"|"name"|"placeholder", "value", "type"?} dicts."""
-    return browser.fill_form(url or link, fields or [], submit=submit)
+    if isinstance(submit, str):
+        submit = submit.strip().lower() not in ("false", "no", "off", "0", "")
+    return browser.fill_form(url or link, fields or [],
+                             submit=bool(submit))
 
 
 def browser_fill_otp(sender: str = "", minutes: int = 10,

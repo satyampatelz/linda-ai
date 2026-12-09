@@ -10,10 +10,14 @@ from pathlib import Path
 from ..config import settings
 
 MAX_READ_CHARS = 12000
+MAX_WRITE_CHARS = 2 * 1024 * 1024
+MAX_LIST_ENTRIES = 500
 
 
 def _resolve(rel_path: str) -> Path:
     """Resolve a workspace-relative path, refusing escapes."""
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        raise ValueError("A workspace-relative path is needed.")
     base = settings.workspace_dir
     target = (base / rel_path).resolve()
     if not target.is_relative_to(base):
@@ -31,15 +35,21 @@ def files_list(path: str = ".") -> str:
         return f"Not found: {path}"
     if target.is_file():
         return f"File: {path} ({target.stat().st_size} bytes)"
-    items = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+    items = sorted(target.iterdir(),
+                   key=lambda p: (not p.is_dir(), p.name.lower()))
     if not items:
         return f"Contents of {path}:\n(empty)"
     lines = []
-    for p in items:
-        if p.is_dir():
-            lines.append(f"[dir]  {p.name}/")
-        else:
-            lines.append(f"       {p.name} ({p.stat().st_size} bytes)")
+    for p in items[:MAX_LIST_ENTRIES]:
+        try:
+            if p.is_dir():
+                lines.append(f"[dir]  {p.name}/")
+            else:
+                lines.append(f"       {p.name} ({p.stat().st_size} bytes)")
+        except OSError:
+            lines.append(f"       {p.name} (unreadable)")
+    if len(items) > MAX_LIST_ENTRIES:
+        lines.append(f"... and {len(items) - MAX_LIST_ENTRIES} more")
     return f"Contents of {path}:\n" + "\n".join(lines)
 
 
@@ -50,8 +60,12 @@ def files_read(path: str) -> str:
         raise FileNotFoundError(f"File not found: {path}")
     if target.is_dir():
         raise ValueError(f"'{path}' is a folder, not a file. Use files_list.")
-    text = target.read_text(encoding="utf-8", errors="replace")
-    if len(text) > MAX_READ_CHARS:
+    # Read only a bounded prefix — a multi-GB file must not be loaded
+    # whole just to show the first 12000 characters.
+    with open(target, "rb") as fh:
+        raw = fh.read(MAX_READ_CHARS * 4 + 4)
+    text = raw.decode("utf-8", errors="replace")
+    if len(text) > MAX_READ_CHARS or target.stat().st_size > len(raw):
         text = text[:MAX_READ_CHARS] + "\n... (file is too long, cut off here)"
     return text
 
@@ -59,8 +73,11 @@ def files_read(path: str) -> str:
 def files_write(path: str, content: str) -> str:
     """Write text to a file in the workspace (creates parent folders)."""
     target = _resolve(path)
-    if target.is_dir():
+    if target == settings.workspace_dir or target.is_dir():
         raise ValueError(f"'{path}' is a folder, not a file. Use files_list.")
+    content = str(content or "")
+    if len(content) > MAX_WRITE_CHARS:
+        raise ValueError("That content is too large to write in one go.")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
     return f"Wrote {len(content)} characters to {path}"
@@ -69,6 +86,8 @@ def files_write(path: str, content: str) -> str:
 def files_mkdir(path: str) -> str:
     """Create a folder (and parents) in the workspace."""
     target = _resolve(path)
+    if target == settings.workspace_dir:
+        return f"Folder already exists: {path}"
     if target.is_file():
         raise ValueError(f"'{path}' is a file, not a folder.")
     target.mkdir(parents=True, exist_ok=True)
@@ -78,6 +97,15 @@ def files_mkdir(path: str) -> str:
 def files_delete(path: str) -> str:
     """Delete a file or folder (with contents) from the workspace."""
     target = _resolve(path)
+    # The workspace root itself is never deletable — files_delete(".")
+    # used to rmtree the whole workspace.
+    if target == settings.workspace_dir:
+        raise ValueError(
+            "The workspace folder itself can't be deleted — "
+            "delete files inside it instead.")
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+        return f"File deleted: {path}"
     if not target.exists():
         return f"Doesn't exist: {path}"
     if target.is_dir():
