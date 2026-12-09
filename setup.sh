@@ -64,9 +64,10 @@ echo
 echo "============================================"
 echo "  Setup done!"
 echo "============================================"
-echo "  One last thing: Linda's brain is Google Gemini (free tier)."
-echo "  After starting, open Settings in the app and add a free"
-echo "  Gemini API key from aistudio.google.com (no card needed)."
+echo "  One last thing: Linda needs your own API key (BYOK)."
+echo "  After starting, open Settings, pick a provider (Gemini,"
+echo "  Groq or OpenRouter free tiers; Claude/ChatGPT paid),"
+echo "  paste its key, save, and tap Test key."
 echo
 echo "  Now run bash run.sh, then open in your browser:"
 echo "    http://127.0.0.1:8000"
