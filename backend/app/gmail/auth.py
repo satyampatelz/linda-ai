@@ -42,6 +42,10 @@ def main() -> int:
     creds = flow.run_local_server(port=0)
     TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
     TOKEN_PATH.write_text(creds.to_json())
+    try:
+        TOKEN_PATH.chmod(0o600)  # token is a credential — owner-only
+    except OSError:
+        pass  # best effort (e.g. Windows ACLs differ)
     print()
     print(f"Done! Token saved: {TOKEN_PATH}")
     print("Now ask Linda in chat: 'what's new in my Gmail?'")
