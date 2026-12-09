@@ -5,10 +5,10 @@ This is the most impressive demo: Linda writes code itself and pushes it to GitH
 ## Prepare in advance (once)
 1. Git must be installed, and this set (once, in the terminal):
    ```
-   git config --global user.name "Satyam Patel"
-   git config --global user.email "sp3856201@gmail.com"
+   git config --global user.name "Your Name"
+   git config --global user.email "you@example.com"
    ```
-2. Create an **empty repo** on GitHub (github.com → New repository → name `hello-linda` → public → NO README, NO .gitignore, NO license). Copy the URL, e.g. `https://github.com/satyampatelz/hello-linda.git`.
+2. Create an **empty repo** on GitHub (github.com → New repository → name `hello-linda` → public → NO README, NO .gitignore, NO license). Copy the URL, e.g. `https://github.com/<your-username>/hello-linda.git`.
 3. Log in to GitHub in the terminal once (`git` will ask you to log in the first time you push — you'll sign in via the browser). This way the push won't get stuck during the demo.
 
 ## Demo
@@ -17,7 +17,7 @@ This is the most impressive demo: Linda writes code itself and pushes it to GitH
 
 > In the workspace, create a Python project called 'hello-linda' — a calculator CLI
 > with tests — then commit it in git and push it to this repo:
-> https://github.com/satyampatelz/hello-linda.git
+> https://github.com/<your-username>/hello-linda.git
 
 ## What your friends will see
 - In the live steps: files written → git init → commit → remote add → **push**.
