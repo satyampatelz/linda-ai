@@ -4,7 +4,7 @@ Show your friends this first: Linda is not just a chatbot, it plans work.
 
 ## Setup
 1. Run `run.bat` (or `bash run.sh`), open `http://127.0.0.1:8000` in the browser.
-2. A free Gemini API key must be set in Settings (⚙️) — Linda's brain is Gemini (free tier, needs internet). The Status panel shows if the key is valid.
+2. Your provider's API key must be set in Settings (⚙️) — Gemini, Groq or OpenRouter free tiers are easiest (the brain needs internet). The Status panel shows if the key is valid.
 
 ## What to say
 Paste this in chat:
@@ -22,5 +22,5 @@ Then try this:
 - Every step's result shows live in the UI, nothing is hidden.
 
 ## If something gets stuck
-- "Gemini API key not set" → add a free key in Settings (⚙️) from aistudio.google.com.
+- "API key not set" → add your provider's key in Settings (⚙️), save, and tap Test key.
 - Answer is slow → check your internet; the free tier can also rate-limit for a short while.
