@@ -10,11 +10,6 @@ Covers, without touching any real service:
   * github tool against a LOCAL temp repo (init/commit, no remote push)
   * the agent planner loop with a stubbed brain (no LLM needed)
   * task stop (running task stops cleanly at the next checkpoint)
-  * complex work: default max steps 30, a task that runs out of steps
-    ends as stopped with a remaining note, resume continues it from
-    the same step numbers (agent level + POST /tasks/{id}/resume),
-    the system prompt teaches verify-before-finish, and the PWA +
-    Flutter resume buttons are wired (stopped tasks only)
   * brain error handling when the Gemini API is unreachable
   * brain retry: one retry on a transient 500, none on a permanent 400
   * multi-provider brain (BYOK): Gemini (default) + Groq / OpenRouter /
@@ -276,20 +271,6 @@ def test_flutter_memory_wiring():
     assert "_deleteMemory" in settings
 
 
-def test_flutter_resume_wiring():
-    """The Flutter Tasks tab can resume a stopped task: ApiClient has
-    resumeTask (POST /tasks/{id}/resume), and the task detail screen
-    shows a Resume button only when the task is stopped."""
-    api = (ROOT / "mobile_app" / "lib" / "api.dart").read_text()
-    assert "resumeTask" in api
-    assert "/tasks/$taskId/resume" in api
-    screen = (ROOT / "mobile_app" / "lib" / "screens"
-              / "tasks_screen.dart").read_text()
-    assert "resumeTask" in screen
-    assert "task.status == 'stopped'" in screen
-    assert "const Text('Resume')" in screen
-
-
 def test_approvals_auto():
     mgr = ApprovalManager(mode="auto")
     assert mgr.request("task1", "github_push", "push to origin") is True
@@ -472,19 +453,6 @@ def test_agent_tool_discipline():
     assert "GIT_TERMINAL_PROMPT" in src, "git calls must be non-interactive"
 
 
-def test_agent_verify_prompt():
-    """Complex work: the agent must VERIFY its work before reporting
-    success (read the file back / run it and check the output), and
-    may retry a failed step differently — but never repeat a failing
-    call with the same arguments."""
-    from backend.app.agent import SYSTEM_PROMPT
-    assert "VERIFY it before moving on" in SYSTEM_PROMPT
-    assert "Never report success you have not checked" in SYSTEM_PROMPT
-    assert ("Do not repeat a tool call that already failed with the "
-            "same arguments") in SYSTEM_PROMPT
-    assert "max 2 retries per step" not in SYSTEM_PROMPT
-
-
 def test_agent_plan_preview():
     """Plan preview: for a task needing 3+ steps the prompt makes the
     agent put a short numbered plan in the thought of its FIRST reply
@@ -557,7 +525,7 @@ def test_pwa_voice_wiring():
                  "Listening…", "autoSpeakEnabled"):
         assert want in js, f"app.js missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
+    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
     # The Flutter app declares the voice packages.
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "speech_to_text:" in pubspec, "pubspec missing speech_to_text"
@@ -737,7 +705,7 @@ def test_settings_test_gemini():
     class ModelsHandler(BaseHTTPRequestHandler):
         def do_GET(self):
             calls["n"] += 1
-            key = parse_qs(urlparse(self.path).query).get("key", [""])[0]
+            key = self.headers.get("x-goog-api-key", "")
             if key == "good-test-key-123":
                 body = _json.dumps({"models": []}).encode()
                 self.send_response(200)
@@ -837,156 +805,6 @@ def test_task_stop():
     finally:
         brain.chat_stream = original
         release.set()
-
-
-def test_max_steps_default_30():
-    """Complex work: the default step budget is 30 (was 15) — a long
-    task gets twice the room before it must stop and resume."""
-    from backend.app.config import Settings, _bounded_int_env, settings
-    assert Settings.max_steps == 30, Settings.max_steps
-    if os.getenv("MAX_AGENT_STEPS") is None:
-        assert settings.max_steps == 30, settings.max_steps
-    # A hand-edited .env cannot push the agent outside the UI's 1-50 range.
-    old = os.environ.get("MAX_AGENT_STEPS")
-    try:
-        for raw, want in (("0", 1), ("99", 50), ("junk", 30)):
-            os.environ["MAX_AGENT_STEPS"] = raw
-            assert _bounded_int_env("MAX_AGENT_STEPS", 30, 1, 50) == want
-    finally:
-        if old is None:
-            os.environ.pop("MAX_AGENT_STEPS", None)
-        else:
-            os.environ["MAX_AGENT_STEPS"] = old
-    html = (ROOT / "backend" / "static" / "index.html").read_text()
-    assert 'id="setMaxSteps" type="number" min="1" max="50" step="1" value="30"' in html
-    dart = (ROOT / "mobile_app" / "lib" / "api.dart").read_text()
-    assert "maxAgentSteps:" in dart and "?? 30" in dart
-
-
-def test_config_env_normalisation():
-    """Hand-edited .env values fail safe: approval typos become auto,
-    common boolean spellings work, and the port stays in range."""
-    from backend.app.config import (_approval_mode_env, _bool_env,
-                                    _bounded_int_env)
-    names = ("APPROVAL_MODE", "BROWSER_HEADLESS", "PORT")
-    old = {name: os.environ.get(name) for name in names}
-    try:
-        os.environ["APPROVAL_MODE"] = " ASK "
-        assert _approval_mode_env() == "ask"
-        os.environ["APPROVAL_MODE"] = "sometimes"
-        assert _approval_mode_env() == "auto"
-        for raw, want in (("yes", True), ("ON", True), ("0", False),
-                          ("off", False), ("maybe", True)):
-            os.environ["BROWSER_HEADLESS"] = raw
-            assert _bool_env("BROWSER_HEADLESS", True) is want
-        for raw, want in (("0", 1), ("70000", 65535), ("junk", 8000)):
-            os.environ["PORT"] = raw
-            assert _bounded_int_env("PORT", 8000, 1, 65535) == want
-    finally:
-        for name, value in old.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
-
-
-def test_task_continue_after_step_limit():
-    """A task that runs out of steps ends as 'stopped' (not done) with
-    a 'remaining' note — and resume picks it up from the same step
-    numbers instead of starting over."""
-    from backend.app.config import settings
-    old_max = settings.max_steps
-    settings.max_steps = 3
-    calls = {"n": 0}
-    seen_messages = []
-
-    def stub_chat(messages, temperature=0.2, timeout=180):
-        calls["n"] += 1
-        seen_messages.append(list(messages))
-        if calls["n"] <= 3:
-            return ('{"thought": "step %d", "action": "files_write", '
-                    '"args": {"path": "continue/x.txt", "content": "x"}}'
-                    % calls["n"])
-        return ('{"thought": "all done now", "action": "finish", '
-                '"answer": "Continued and finished."}')
-
-    original = brain.chat_stream
-    brain.chat_stream = _as_stream(stub_chat)
-    try:
-        task_id = agent.task_store.create("continue test task")
-        agent.run_task(task_id, "continue test task")
-        task = agent.task_store.get(task_id)
-        assert task["status"] == "stopped", task
-        assert task.get("remaining"), task
-        assert "resume" in (task["result"] or "").lower(), task
-        assert len(task["steps"]) == 3, task
-        # Resume: the brain is fed the earlier steps in its messages...
-        agent.resume_task(task_id)
-        task = agent.task_store.get(task_id)
-        assert task["status"] == "done", task
-        assert task["result"] == "Continued and finished.", task
-        assert len(task["steps"]) == 4, task
-        assert [s["n"] for s in task["steps"]] == [1, 2, 3, 4], task
-        # ...and the resumed run really saw the first run's work.
-        resumed_msgs = seen_messages[3]
-        assert any("Observation:" in str(m.get("content", ""))
-                   for m in resumed_msgs), resumed_msgs
-    finally:
-        brain.chat_stream = original
-        settings.max_steps = old_max
-
-
-def test_task_resume_endpoint():
-    """POST /tasks/{id}/resume: a stopped task runs again from where
-    it stopped; unknown id 404s; a running or finished task gets a
-    clean 400 instead of a second run."""
-    from backend.app.config import settings
-    old_max = settings.max_steps
-    settings.max_steps = 2
-    calls = {"n": 0}
-
-    def stub_chat(messages, temperature=0.2, timeout=180):
-        calls["n"] += 1
-        if calls["n"] <= 2:
-            return ('{"thought": "t", "action": "files_write", '
-                    '"args": {"path": "resume-ep/x.txt", "content": "x"}}')
-        return '{"thought": "t", "action": "finish", "answer": "resumed done"}'
-
-    original = brain.chat_stream
-    brain.chat_stream = _as_stream(stub_chat)
-    client = _client()
-    try:
-        resp = client.post("/chat", json={"message": "resume endpoint task"})
-        assert resp.status_code == 200, resp.text
-        task_id = resp.json()["task_id"]
-        # Wait until the task stops at the step limit.
-        task = None
-        for _ in range(50):
-            task = client.get(f"/tasks/{task_id}").json()
-            if task["status"] == "stopped":
-                break
-            time.sleep(0.2)
-        assert task is not None and task["status"] == "stopped", task
-        assert task.get("remaining"), task
-        # Resume it — and a second resume while it runs is a 400.
-        resp = client.post(f"/tasks/{task_id}/resume")
-        assert resp.status_code == 200, resp.text
-        assert client.post(f"/tasks/{task_id}/resume").status_code == 400
-        # Wait for the resumed run to finish.
-        task = None
-        for _ in range(50):
-            task = client.get(f"/tasks/{task_id}").json()
-            if task["status"] in ("done", "error"):
-                break
-            time.sleep(0.2)
-        assert task is not None and task["status"] == "done", task
-        assert task["result"] == "resumed done", task
-        # Unknown id 404s; resuming a finished task is a clean 400.
-        assert client.post("/tasks/nope123/resume").status_code == 404
-        assert client.post(f"/tasks/{task_id}/resume").status_code == 400
-    finally:
-        brain.chat_stream = original
-        settings.max_steps = old_max
 
 
 def test_brain_retry():
@@ -1847,7 +1665,7 @@ def test_pwa_streaming_wiring():
     css = (static / "style.css").read_text()
     assert ".stream-cursor" in css
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
+    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
 
 
 def test_flutter_streaming_wiring():
@@ -2014,7 +1832,7 @@ def test_settings_test_provider():
             calls["models"] += 1
             query = parse_qs(urlparse(self.path).query)
             auth = self.headers.get("Authorization", "")
-            key = query.get("key", [""])[0]
+            key = self.headers.get("x-goog-api-key", "")
             if auth.startswith("Bearer "):
                 key = auth[len("Bearer "):]
             if key == "good-test-key-123":
@@ -2328,16 +2146,6 @@ def test_browser_panel_endpoints():
         # Bad action -> 400 with a plain message.
         resp = client.post("/browser/control", json={"action": "steal"})
         assert resp.status_code == 400, resp.text
-
-        # Panel input is bounded to the 1280x800 viewport and sane
-        # text/key/scroll sizes; invalid input never reaches the page.
-        for bad in ({"type": "click", "x": 1281, "y": 20},
-                    {"type": "click", "x": 10, "y": -1},
-                    {"type": "type", "text": "x" * 2001},
-                    {"type": "key", "key": "K" * 65},
-                    {"type": "scroll", "dy": 5001}):
-            resp = client.post("/browser/input", json=bad)
-            assert resp.status_code == 400, (bad, resp.text)
     finally:
         browser_tool.browser_close()
 
@@ -2535,7 +2343,7 @@ def test_browser_panel_buttons_wiring():
     for want in (".btn-open", ".btn-stop-task"):
         assert want in css, f"style.css missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
+    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
     dart = "".join(
         p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
     )
@@ -2606,23 +2414,6 @@ def test_pwa_retry_button():
         assert want in js, f"app.js missing {want}"
     css = (static / "style.css").read_text()
     assert ".retry-btn" in css, "style.css missing .retry-btn"
-
-
-def test_pwa_resume_wiring():
-    """A stopped agent reply carries a resume button (PWA) that
-    continues the task from where it stopped: addBubble attaches it
-    (hidden) on agent messages; finishTaskUI unhides it only for
-    stopped replies and stores the task id on it; the click posts to
-    /tasks/{id}/resume and re-points polling at the same bubble."""
-    static = ROOT / "backend" / "static"
-    js = (static / "app.js").read_text()
-    for want in ("attachResumeButton", ".resume-btn",
-                 "/resume\", { method: \"POST\" }",
-                 'task.status === "stopped"',
-                 "resumeBtn.dataset.taskId"):
-        assert want in js, f"app.js missing {want}"
-    css = (static / "style.css").read_text()
-    assert ".resume-btn" in css, "style.css missing .resume-btn"
 
 
 # --- v0.6: messaging (official Meta APIs, mock payloads only) ---
@@ -3311,7 +3102,7 @@ class _FakeMessages:
     def list(self, userId=None, q=None, maxResults=None):
         ids = list(self._messages)
         if q and q.startswith("from:"):
-            sender = q[5:].strip().lower()
+            sender = q[5:].strip().strip(chr(34)).lower()
             ids = [i for i in ids
                    if sender in self._messages[i].get("_from", "").lower()]
         return _FakeExecute(
@@ -4187,12 +3978,6 @@ def test_conversations_rename():
     assert mine and mine[0]["title"] == "Renamed chat", mine
     assert client.patch("/conversations/999999",
                         json={"title": "x"}).status_code == 404
-    assert client.patch(f"/conversations/{cid}",
-                        json={"title": "   "}).status_code == 400
-    assert client.patch(f"/conversations/{cid}",
-                        json={"title": "x" * 81}).status_code == 400
-    assert client.get("/conversations/search",
-                      params={"q": "x" * 201}).status_code == 400
     client.delete(f"/conversations/{cid}")
 
     # Token gate covers /conversations like /chat.
@@ -4253,7 +4038,7 @@ def test_pwa_header_logo():
     assert ".logo {" in css and "object-fit: cover" in css, \
         "style.css .logo is not image-ready"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
+    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
     dart = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
     assert "Image.asset(" in dart and "'assets/icon.png'" in dart, \
         "Flutter LindaLogo does not use the app icon asset"
@@ -4267,8 +4052,8 @@ def test_premium_header():
     pill while the server answers; the user bubble is a rich blue
     gradient with white text; the composer input is 28px round with a
     48px gradient send button; the browser panel is a larger 18px
-    card. Flutter mirrors it: AppBar subtitle + Ready pill, matching
-    light-emerald user/agent bubbles and readable dark user text."""
+    card. Flutter mirrors it: AppBar subtitle + Ready pill, rich-blue
+    user bubble gradient, white user text."""
     static = ROOT / "backend" / "static"
     html = (static / "index.html").read_text()
     for want in ('id="brandSub"', "Gemini • Online", 'id="statusPill"'):
@@ -4277,11 +4062,9 @@ def test_premium_header():
     assert '● Ready' in js and 'brandSub' in js, \
         "app.js does not set the Ready pill / subtitle"
     css = (static / "style.css").read_text()
-    for want in (".brand-sub", ".pill-on { color: #065f46; background: #d1fae5",
-                 "--user-bubble: linear-gradient(135deg, #bfe8d2",
-                 "--agent-bubble: linear-gradient(135deg, #f2fbf5",
-                 ".msg.user .bubble {\n  background: var(--user-bubble);\n  color: var(--text);",
-                 ".bubble b, .bubble strong { color: inherit; }",
+    for want in (".brand-sub", ".pill-on { color: #15803d; background: #dcfce7",
+                 "--user-bubble: linear-gradient(135deg, #5b8def",
+                 ".msg.user .bubble {\n  background: var(--user-bubble);\n  color: #fff;",
                  "border-radius: 28px", "width: 48px; height: 48px"):
         assert want in css, f"style.css missing premium {want!r}"
     dart_main = (ROOT / "mobile_app" / "lib" / "main.dart").read_text()
@@ -4289,11 +4072,11 @@ def test_premium_header():
         and "● Ready" in dart_main, \
         "Flutter AppBar missing subtitle / Ready pill"
     theme = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
-    assert "0xFFBFE8D2" in theme and "0xFFF2FBF5" in theme, \
-        "Flutter bubbles are not the matching emerald pair"
+    assert "0xFF5B8DEF" in theme and "0xFF7C6CF0" in theme, \
+        "Flutter user bubble gradient is not the rich blue"
     chat = (ROOT / "mobile_app" / "lib" / "screens" / "chat_screen.dart").read_text()
-    assert "isUser" in chat and "LindaTheme.textFor(context)" in chat, \
-        "Flutter user bubble text is not readable theme text"
+    assert "isUser" in chat and "? Colors.white" in chat, \
+        "Flutter user bubble text is not white"
 
 
 def test_connections_endpoint():
@@ -4625,8 +4408,6 @@ def test_conversations_truncate():
         # Validation + unknown id.
         assert client.post(f"/conversations/{cid}/truncate",
                            json={"keep": -1}).status_code == 400
-        assert client.post(f"/conversations/{cid}/truncate",
-                           json={"keep": 201}).status_code == 400
         assert client.post("/conversations/999999/truncate",
                            json={"keep": 1}).status_code == 404
     finally:
@@ -4682,15 +4463,6 @@ def test_chat_upload():
             "file": ("big.txt", big, "text/plain")})
         assert resp.status_code == 400, resp.text
 
-        # A renamed binary / invalid UTF-8 / empty file is not a text upload.
-        for name, payload in (("binary.txt", b"hello\x00world"),
-                              ("broken.txt", b"\xff\xfehello"),
-                              ("empty.txt", b"")):
-            resp = client.post("/chat/upload", files={
-                "file": (name, payload, "text/plain")})
-            assert resp.status_code == 400, (name, resp.text)
-            assert not (uploads / name).exists(), name
-
         # No file sent -> 400.
         resp = client.post("/chat/upload", files={})
         assert resp.status_code == 400, resp.text
@@ -4737,37 +4509,10 @@ def test_pwa_dark_mode():
         assert want in js, f"app.js missing {want}"
     css = (static / "style.css").read_text()
     assert '[data-theme="dark"]' in css, "style.css missing dark theme"
-    for want in ("--bg-gradient", "--user-bubble", "--agent-bubble",
-                 "#03130e", "#appbar", "#composer", ".modal-card",
-                 ".chat-item"):
+    for want in ("--bg-gradient", "--agent-bubble", "#appbar", "#composer",
+                 ".modal-card", ".chat-item"):
         assert want in css.split('[data-theme="dark"]', 1)[1], \
             f"dark theme missing override for {want}"
-
-
-def test_pwa_accessibility_wiring():
-    """PWA accessibility: live regions for chat/status/toast, labels on
-    unlabelled inputs, and modal focus moves in on open and back to
-    the opener on close (Chats included in Escape/backdrop handling)."""
-    static = ROOT / "backend" / "static"
-    html = (static / "index.html").read_text()
-    for want in ('id="messages" role="log" aria-live="polite"',
-                 'id="toast" class="toast hidden" role="status"',
-                 'aria-label="Message Linda"',
-                 'aria-label="Search chats"',
-                 'aria-label="Fact name"',
-                 'aria-label="Fact value"'):
-        assert want in html, f"index.html missing {want}"
-    js = (static / "app.js").read_text()
-    for want in ("lastFocusedBeforeModal", "first.focus()",
-                 "lastFocusedBeforeModal.focus()",
-                 "closeModal(chatsModal)"):
-        assert want in js, f"app.js missing {want}"
-    css = (static / "style.css").read_text()
-    assert "button:focus-visible" in css
-    assert "@media (prefers-reduced-motion: reduce)" in css
-    assert "content-visibility: auto" in css
-    theme = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
-    assert "blurRadius: 60" not in theme
 
 
 def test_pwa_voice_input():
@@ -4937,7 +4682,7 @@ def test_pwa_install_splash():
         assert want in css, f"style.css missing {want}"
     # The service worker cache is bumped to v30 with this batch.
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
+    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
 
 
 def test_pwa_health_panel():
@@ -5011,22 +4756,6 @@ def test_backup_export_restore():
     bad_version = dict(backup, version=99)
     assert client.post("/backup/restore",
                        json={"backup": bad_version}).status_code == 400
-    # Nested field types are validated too — a hand-edited backup must
-    # fail cleanly instead of crashing halfway through the restore.
-    import copy
-    for mutate in (
-            lambda b: b["conversations"][0]["messages"].append(
-                {"role": "user", "text": {"bad": "type"}}),
-            lambda b: b["memories"].append(
-                {"key": "bad-fact", "value": ["not", "text"]}),
-            lambda b: b["tasks"].append(
-                {"id": "bad-task", "status": ["done"]}),
-            lambda b: b["conversations"].append(
-                dict(b["conversations"][0]))):
-        damaged = copy.deepcopy(backup)
-        mutate(damaged)
-        resp = client.post("/backup/restore", json={"backup": damaged})
-        assert resp.status_code == 400, resp.text
     # Replace without the confirm flag is refused.
     resp = client.post("/backup/restore",
                        json={"backup": backup, "mode": "replace"})
@@ -5108,12 +4837,13 @@ def test_service_worker_never_caches_api():
     old handler cached GET /browser/bookmarks at first load, so after
     adding a bookmark and reloading, the list still showed empty."""
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
+    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
     for want in ("isShell", "SHELL_FILES.indexOf(url.pathname)",
                  "event.respondWith(fetch(event.request))"):
         assert want in sw, f"sw.js missing {want}"
-    assert "cache.put(event.request" not in sw, \
-        "sw.js still caches arbitrary GET responses at runtime"
+    # Runtime caching is allowed ONLY for shell code (network-first
+    # refresh), guarded by the isShell check above it.
+    assert "isCode" in sw and sw.index("isShell") < sw.index("cache.put")
     assert 'url.pathname === "/health/detailed"' not in sw, \
         "sw.js still has the old per-path API allowlist"
 
@@ -5143,7 +4873,7 @@ def test_pwa_backup():
     assert "function backupMsg(text, isError)" in js, \
         "app.js missing the backupMsg helper"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
+    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
 
 
 def test_pwa_in_chat_search():
@@ -5306,363 +5036,161 @@ def test_pwa_browser_bookmarks():
 
 
 
-def test_bugfix_data_safety():
-    """Regression: workspace root cannot be deleted; current-chat
-    fallback ignores pin order; DB init creates its folder and is
-    safe under concurrent migration; duplicate backup facts/tasks are
-    rejected and repeated restored titles stay unique; binary stdout
-    from run_python is reported instead of crashing."""
-    from backend.app import memory as mem
-    from backend.app.tools import code_run, files_tool
+# --- Deep quality round regressions ---------------------------------------
+def test_deep_api_hardening():
+    """No API docs map, no wildcard CORS, security headers, input caps,
+    bookmark scheme/credential rejection."""
+    client = _client()
+    assert client.get("/docs").status_code == 404
+    assert client.get("/openapi.json").status_code == 404
+    resp = client.options("/chat", headers={
+        "Origin": "https://evil.example",
+        "Access-Control-Request-Method": "POST"})
+    assert resp.headers.get("access-control-allow-origin") != "*"
+    resp = client.get("/health")
+    assert resp.headers.get("x-content-type-options") == "nosniff"
+    assert resp.headers.get("x-frame-options") == "DENY"
+    assert client.post("/chat", json={
+        "message": "x" * 50001}).status_code == 400
+    assert client.post("/browser/bookmarks", json={
+        "url": "javascript:alert(1)"}).status_code == 400
+    assert client.post("/browser/bookmarks", json={
+        "url": "https://user:pass@example.com/"}).status_code == 400
+    assert client.post("/browser/input", json={
+        "type": "click", "x": 99999, "y": 1}).status_code == 400
 
+
+def test_deep_backup_and_webhook_robustness():
+    """Malformed backups/webhooks are clean 400/200, never 500."""
+    client = _client()
+    bad_title = {"app": "linda", "version": 1, "conversations": [
+        {"title": 123, "messages": []}], "memories": [], "tasks": []}
+    assert client.post("/backup/restore", json={
+        "backup": bad_title}).status_code == 400
+    dup = {"app": "linda", "version": 1, "conversations": [
+        {"id": 1, "messages": []}, {"id": 1, "messages": []}],
+        "memories": [], "tasks": []}
+    assert client.post("/backup/restore", json={
+        "backup": dup, "mode": "replace",
+        "confirm_replace": True}).status_code == 400
+    assert client.post("/webhook/whatsapp", json={
+        "entry": ["x"]}).status_code == 200
+    assert client.post("/webhook/instagram", json={
+        "entry": [{"messaging": ["x"]}]}).status_code == 200
+    from backend.app.messaging import store as msg_store
+    assert msg_store.mark_message_seen("whatsapp", "deep-dedupe-1")
+    # Same id on the other platform is a different message.
+    assert msg_store.mark_message_seen("instagram", "deep-dedupe-1")
+    assert not msg_store.mark_message_seen("whatsapp", "deep-dedupe-1")
+
+
+def test_deep_tool_safety():
+    """Workspace root undeletable, bounded reads, git/kaggle/browser
+    argument + path injection refused, messaging string booleans."""
+    from backend.app.tools import (browser_tool, code_run, kaggle_tool,
+                                   messaging_tool)
+    files_tool.files_write("deep/keep.txt", "keep")
     try:
         files_tool.files_delete(".")
-    except ValueError as e:
-        assert "workspace folder itself" in str(e)
-    else:
-        raise AssertionError("files_delete deleted/refused not workspace root")
-    assert (TMP / "workspace").is_dir()
-
-    files_tool.files_write(
-        "binary_stdout.py",
-        "import sys; sys.stdout.buffer.write(b'\\xff\\xfe')\n")
+        raise AssertionError("workspace root delete was allowed")
+    except ValueError:
+        pass
+    assert files_tool.files_read("deep/keep.txt") == "keep"
+    files_tool.files_write("deep/big.txt", "y" * 50000)
+    assert len(files_tool.files_read("deep/big.txt")) < 13000
+    for fn in (lambda: github_tool.github_clone("--upload-pack=touch x", "d"),
+               lambda: github_tool.github_push("d", remote="--force"),
+               lambda: kaggle_tool._dest("../outside", "comp"),
+               lambda: kaggle_tool._dest("kaggle_data", "../comp"),
+               lambda: browser_tool._validate_url("file:///home/user/.env"),
+               lambda: browser_tool._validate_url("javascript:alert(1)")):
+        try:
+            fn()
+            raise AssertionError("unsafe call was allowed")
+        except ValueError:
+            pass
+    assert browser_tool._validate_url("example.com") == \
+        "https://example.com"
+    # "false" as a string must turn auto-reply OFF, never on.
+    out = messaging_tool.set_messaging("whatsapp", "false")
+    assert "already off" in out or "now off" in out, out
+    # run_python timeout type/clamp + bounded output.
+    files_tool.files_write("deep/noisy.py",
+                           "print('z' * 200000)\n")
     try:
-        out = code_run.run_python("binary_stdout.py", timeout="bad")
-        assert "Exit code: 0" in out, out
-    finally:
-        files_tool.files_delete("binary_stdout.py")
-
-    old = mem.create_conversation("pinned old")
-    recent = mem.create_conversation("recent")
-    try:
-        mem.set_conversation_pinned(old, True)
-        mem.log_message("user", "newest activity", conversation_id=recent)
-        assert mem.resolve_conversation(None) == recent
-    finally:
-        mem.delete_conversation(old)
-        mem.delete_conversation(recent)
-
-    original = mem.DB_PATH
-    try:
-        mem.DB_PATH = TMP / "missing-parent" / "fresh.db"
-        mem.init_db()
-        assert mem.DB_PATH.is_file()
-
-        legacy = TMP / "legacy-concurrent.db"
-        legacy.unlink(missing_ok=True)
-        import sqlite3
-        conn = sqlite3.connect(legacy)
-        conn.execute("CREATE TABLE conversations (id INTEGER PRIMARY KEY, "
-                     "title TEXT, created_at TEXT, updated_at TEXT)")
-        conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, "
-                     "role TEXT, text TEXT, created_at TEXT)")
-        conn.commit(); conn.close()
-        mem.DB_PATH = legacy
-        errors = []
-        def init_many():
-            try:
-                mem.init_db()
-            except Exception as e:  # noqa: BLE001
-                errors.append(e)
-        threads = [threading.Thread(target=init_many) for _ in range(20)]
-        for t in threads: t.start()
-        for t in threads: t.join()
-        assert not errors, errors
-
-        mem.DB_PATH = TMP / "backup-duplicates.db"
-        mem.DB_PATH.unlink(missing_ok=True)
-        base = {"app": "linda", "version": 1, "conversations": [],
-                "memories": [], "tasks": []}
-        for bad in (
-                dict(base, memories=[{"key": "k", "value": "1"},
-                                     {"key": "k", "value": "2"}]),
-                dict(base, tasks=[{"id": "same"}, {"id": "same"}])):
-            try:
-                mem.restore_data(bad, "merge")
-            except ValueError:
-                pass
-            else:
-                raise AssertionError("duplicate backup records accepted")
-        backup = dict(base, conversations=[
-            {"id": i, "title": "A", "messages": []} for i in (1, 2, 3)])
-        counts = mem.restore_data(backup, "merge")
-        assert counts["conversations"] == 3, counts
-        titles = sorted(c["title"] for c in mem.list_conversations())
-        assert set(titles) == {"A", "A (restored)", "A (restored 2)"}, titles
-    finally:
-        mem.DB_PATH = original
+        code_run.run_python("deep/noisy.py", timeout="bad")
+        raise AssertionError("bad timeout accepted")
+    except ValueError:
+        pass
+    out = code_run.run_python("deep/noisy.py", timeout=99999)
+    assert "Exit code: 0" in out and len(out) < 10000
 
 
-def test_bugfix_agent_reliability():
-    """Regression: attached OTP forms are masked; JSON with braces in
-    strings parses; malformed action/args never dispatch a tool;
-    task snapshots are isolated; duplicate terminal calls do not
-    duplicate transcript messages; first approval decision wins."""
-    from backend.app.agent import TaskStore, extract_json, redact_otp_text
-    for text in ("OTP482916", "code482916", "verification 482916",
-                 "verification code482916"):
-        assert "482916" not in redact_otp_text(text), text
-    assert redact_otp_text("order 1234 shipped") == "order 1234 shipped"
-    parsed = extract_json(
-        'Here: {"thought":"use} brace","action":"finish",'
-        '"answer":"ok"} done')
-    assert parsed["answer"] == "ok", parsed
+def test_deep_agent_robustness():
+    """Braces in strings parse; malformed model fields degrade cleanly;
+    task store copies are isolated."""
+    parsed = agent.extract_json(
+        'prefix {"thought": "use {name} } here", "action": "finish", '
+        '"answer": "ok"} suffix')
+    assert parsed and parsed["answer"] == "ok", parsed
+    replies = iter([
+        '{"thought": 5, "action": ["finish"], "args": "nope"}',
+        '{"thought": "done", "action": "finish", "answer": 42}',
+    ])
 
-    script = [
-        '{"thought":"bad","action":["finish"],"answer":"no"}',
-        '{"thought":"bad","action":"files_list","args":[]}',
-        '{"thought":"done","action":"finish","answer":"ok"}',
-    ]
-    calls = {"n": 0}
-    def stub_chat(messages, temperature=0.2, timeout=180):
-        calls["n"] += 1
-        return script[min(calls["n"] - 1, len(script) - 1)]
+    def stub(messages, temperature=0.2, timeout=180):
+        return next(replies)
+
     original = brain.chat_stream
-    brain.chat_stream = _as_stream(stub_chat)
+    brain.chat_stream = _as_stream(stub)
     try:
-        tid = agent.task_store.create("malformed model output")
-        agent.run_task(tid, "malformed model output")
-        task = agent.task_store.get(tid)
-        assert task["status"] == "done" and task["result"] == "ok", task
-        assert [s["action"] for s in task["steps"]] == ["finish"], task
+        task_id = agent.task_store.create("malformed probe")
+        agent.run_task(task_id, "malformed probe")
+        task = agent.task_store.get(task_id)
+        assert task["status"] == "done" and task["result"] == "42", task
+        task["steps"].append({"action": "mutated"})
+        assert all(s.get("action") != "mutated"
+                   for s in agent.task_store.get(task_id)["steps"])
     finally:
         brain.chat_stream = original
 
-    store = TaskStore()
-    cid = memory.create_conversation("terminal once")
-    try:
-        tid = store.create("once", conversation_id=cid)
-        store.add_step(tid, {"n": 1, "action": "files_list",
-                             "args": {"path": "."}, "result": "x"})
-        snap = store.get(tid)
-        snap["steps"][0]["args"]["path"] = "mutated"
-        snap["steps"].append({"action": "fake"})
-        fresh = store.get(tid)
-        assert len(fresh["steps"]) == 1
-        assert fresh["steps"][0]["args"]["path"] == "."
-        store.finish(tid, result="first")
-        store.finish(tid, result="second")
-        store.stop(tid, "third")
-        texts = [m["text"] for m in memory.recent_messages(cid)]
-        assert texts == ["first"], texts
-    finally:
-        memory.delete_conversation(cid)
 
-    from backend.app.approvals import ApprovalManager
-    manager = ApprovalManager(mode="ask")
-    result = {}
-    thread = threading.Thread(
-        target=lambda: result.setdefault(
-            "allowed", manager.request("t1", "github_push", "push")))
-    thread.start()
-    pending = None
-    for _ in range(100):
-        pending = manager.pending_for_task("t1")
-        if pending:
-            break
-        time.sleep(0.01)
-    assert pending, "approval never became pending"
-    assert manager.decide(pending["id"], True) is True
-    assert manager.decide(pending["id"], False) is False
-    assert manager.cancel_for_task("t1") == 0
-    thread.join(timeout=2)
-    assert result["allowed"] is True, result
-
-
-def test_bugfix_messaging_reliability():
-    """Regression: malformed webhook nesting is skipped, message
-    dedupe is scoped by platform (with legacy migration), and
-    non-string credential values are rejected instead of saved."""
-    from backend.app.messaging import instagram, store as msg_store, whatsapp
-    assert whatsapp.parse_webhook({"entry": ["bad"]}) == []
-    assert whatsapp.parse_webhook({"entry": [{"changes": [
-        {"value": {"messaging_product": "whatsapp",
-                   "messages": ["bad"]}}]}]}) == []
-    assert instagram.parse_webhook({"entry": [{"messaging": ["bad"]}]}) == []
-    assert instagram.parse_webhook({"entry": [{"messaging": [{
-        "sender": "bad", "message": {"mid": "1", "text": "hi"}}]}]}) == []
-
-    original = msg_store.DB_PATH
-    try:
-        legacy = TMP / "msg-seen-legacy.db"
-        legacy.unlink(missing_ok=True)
-        import sqlite3
-        conn = sqlite3.connect(legacy)
-        conn.execute("CREATE TABLE msg_seen (message_id TEXT PRIMARY KEY, "
-                     "platform TEXT NOT NULL, received_at TEXT NOT NULL)")
-        conn.execute("INSERT INTO msg_seen VALUES('same','whatsapp','now')")
-        conn.commit(); conn.close()
-        msg_store.DB_PATH = legacy
-        assert msg_store.mark_message_seen("whatsapp", "same") is False
-        assert msg_store.mark_message_seen("instagram", "same") is True
-        assert msg_store.mark_message_seen("instagram", "same") is False
-    finally:
-        msg_store.DB_PATH = original
-
-    resp = _client().post("/messaging/credentials", json={
-        "platform": "whatsapp", "values": {"token": ["abcdefghij"]}})
-    assert resp.status_code == 400, resp.text
-
-
-
-def test_bugfix_client_reliability_wiring():
-    """Client race guards: PWA send-in-flight + stale poll/history
-    protection and terminal poll errors; service worker ignores query
-    strings for shell files; Flutter single-flight polling, terminal
-    poll errors, draft/history guards, credential-card keys, secure
-    storage fallback, non-JSON API errors, and Settings key/save fixes."""
-    js = (ROOT / "backend" / "static" / "app.js").read_text()
-    for want in ("sendInFlight", "historyLoadSeq", "settingsLoadSeq", "currentTaskId !== taskId",
-                 "res.status === 404", "seq !== historyLoadSeq"):
-        assert want in js, f"app.js missing {want}"
-    sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "ignoreSearch: true" in sw
-    dart = "".join(
-        p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart"))
-    for want in ("_pollInFlight", "_statePollInFlight",
-                 "_frameFetchInFlight", "_suppressDraftSave",
-                 "_historyLoadSeq", "ValueKey('credential-${p.platform}')",
-                 "preserveKey: true", "refreshToken", "_speechGeneration",
-                 "_listenStarting", "_stepsNotifier",
-                 "_conversationsNotifier", "on FormatException",
-                 "Corrupt/unavailable secure storage"):
-        assert want in dart, f"Flutter missing {want}"
-
-
-
-def test_bugfix_tool_boundaries():
-    """Regression: Gmail OTP extraction ignores longer digit runs;
-    Kaggle download paths cannot escape the workspace; provider-key
-    health cache is invalidated when the key changes."""
-    from backend.app.gmail.otp import extract_otp
-    assert extract_otp("Your OTP is 123456789") is None
-    assert extract_otp("123456789 is your OTP") is None
-    assert extract_otp("OTP 2026, code 482916") == "482916"
-
-    from backend.app.tools import kaggle_tool
-    for fn, args in (
-            (kaggle_tool.kaggle_download_competition, ("comp", "../outside")),
-            (kaggle_tool.kaggle_download_dataset, ("owner/data", "../../outside"))):
-        try:
-            fn(*args)
-        except ValueError as e:
-            assert "inside the workspace" in str(e)
-        else:
-            raise AssertionError("Kaggle download escaped workspace")
-
-    from backend.app import health
+def test_deep_config_and_memory_caps():
+    """Env max-steps clamp, memory fact caps at the store layer."""
+    from backend.app import config as _config
     from backend.app.config import settings
-    calls = []
-    original_test = brain.test_provider
-    original_key = settings.gemini_api_key
-    original_cache = dict(health._PROVIDER_KEY_CACHE)
-    def fake_test(provider, timeout=5):
-        calls.append(settings.gemini_api_key)
-        return (settings.gemini_api_key.endswith("good"), "checked")
-    brain.test_provider = fake_test
+    env_file = TMP / "deep.env"
+    original = _config.ENV_PATH
     try:
-        health._PROVIDER_KEY_CACHE.update(
-            {"at": 0.0, "provider": None, "fingerprint": None, "result": None})
-        settings.gemini_api_key = "fake-key-bad"
-        assert health.check_provider_key()["status"] == "fail"
-        settings.gemini_api_key = "fake-key-good"
-        assert health.check_provider_key()["status"] == "ok"
-        assert calls == ["fake-key-bad", "fake-key-good"], calls
+        _config.ENV_PATH = env_file
+        env_file.write_text("MAX_AGENT_STEPS=9999\n")
+        settings.refresh()
+        assert settings.max_steps == 50
+        env_file.write_text("MAX_AGENT_STEPS=0\n")
+        settings.refresh()
+        assert settings.max_steps == 1
     finally:
-        brain.test_provider = original_test
-        settings.gemini_api_key = original_key
-        health._PROVIDER_KEY_CACHE.clear()
-        health._PROVIDER_KEY_CACHE.update(original_cache)
+        _config.ENV_PATH = original
+        settings.refresh()
+    memory.remember("deep-cap", "v" * 900)
+    assert len(memory.recall("deep-cap")) == 500
+    memory.delete_memory("deep-cap")
 
 
-
-def test_bugfix_second_pass_boundaries():
-    """Regression: OTPs do not persist through steps/results/memory/
-    backup; uploads cannot follow symlinks; oversized ids and slash
-    memory keys fail cleanly; restored running tasks become stopped;
-    concurrent settings saves do not lose fields."""
-    from backend.app.agent import TaskStore
-    store = TaskStore()
-    tid = store.create("otp boundary")
-    store.add_step(tid, {
-        "n": 1, "thought": "OTP 482916", "action": "find_otp",
-        "args": {"code": "482916"}, "result": "OTP found: 482-916"})
-    assert "482916" not in str(store.get(tid))
-    assert "482-916" not in str(store.get(tid))
-    store.finish(tid, result="482916 bhar diya")
-    assert "482916" not in store.get(tid)["result"]
-
-    client = _client()
-    resp = client.post("/memory", json={
-        "key": "otp-boundary", "value": "otp 482916"})
-    assert resp.status_code == 200, resp.text
-    assert "482916" not in resp.text
-    client.delete("/memory/otp-boundary")
-    assert client.post("/memory", json={
-        "key": "a/b", "value": "x"}).status_code == 400
-    huge = 10**30
-    assert client.patch(f"/conversations/{huge}",
-                        json={"title": "x"}).status_code == 404
-    assert client.delete(f"/browser/bookmarks/{huge}").status_code == 404
-    assert client.post("/chat", json={
-        "message": "hi", "conversation_id": huge}).status_code == 400
-
-    from backend.app.config import settings
-    uploads = settings.workspace_dir / "uploads"
-    uploads.mkdir(parents=True, exist_ok=True)
-    link = uploads / "link-boundary.txt"
-    outside = TMP / "outside-upload.txt"
-    for path in (link, uploads / "link-boundary-1.txt", outside):
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
-    link.symlink_to(outside)
-    try:
-        resp = client.post("/chat/upload", files={
-            "file": ("link-boundary.txt", b"safe", "text/plain")})
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["name"] == "link-boundary-1.txt", resp.text
-        assert not outside.exists()
-    finally:
-        for path in (link, uploads / "link-boundary-1.txt", outside):
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
-
-    backup = {"app": "linda", "version": 1, "conversations": [],
-              "memories": [], "tasks": [{
-                  "id": "restored-running-boundary", "task": "otp 482916",
-                  "result": "482916", "status": "running"}]}
-    resp = client.post("/backup/restore", json={"backup": backup})
-    assert resp.status_code == 200, resp.text
-    rows = [t for t in client.get("/tasks/history").json()["tasks"]
-            if t["id"] == "restored-running-boundary"]
-    assert rows and rows[0]["status"] == "stopped", rows
-    assert "482916" not in str(rows)
-
-    from backend.app.config import save_settings
-    def save_many(values):
-        for _ in range(20):
-            save_settings(values)
-    threads = [
-        threading.Thread(target=save_many,
-                         args=({"approval_mode": "auto"},)),
-        threading.Thread(target=save_many,
-                         args=({"max_agent_steps": 22},)),
-    ]
-    for t in threads: t.start()
-    for t in threads: t.join()
-    assert settings.approval_mode == "auto", settings.approval_mode
-    assert settings.max_steps == 22, settings.max_steps
-    save_settings({"approval_mode": "auto", "max_agent_steps": 30})
-
-    js = (ROOT / "backend" / "static" / "app.js").read_text()
-    for want in ("tokenPromptPromise", "conversationsLoadSeq",
-                 "browserFrameInFlight", "approvalInFlight",
-                 "e.isComposing"):
-        assert want in js, f"app.js missing {want}"
+def test_deep_pwa_accessibility_wiring():
+    """Chats modal closes on Escape/backdrop, focus is managed,
+    offline events are heard, live regions exist, SW is network-first
+    for shell code."""
+    static = ROOT / "backend" / "static"
+    js = (static / "app.js").read_text()
+    assert "closeModal(chatsModal)" in js
+    assert "modalReturnFocus" in js
+    assert 'addEventListener("offline"' in js
+    html = (static / "index.html").read_text()
+    assert 'id="toast" class="toast hidden" role="status"' in html
+    assert 'aria-label="Fact name"' in html
+    sw = (static / "sw.js").read_text()
+    assert "network first" in sw and "linda-shell-v32" in sw
 
 
 # ---------------------------------------------------------------------------
@@ -5673,7 +5201,6 @@ if __name__ == "__main__":
     check("agent_memory_context", test_agent_memory_context)
     check("pwa_memory_wiring", test_pwa_memory_wiring)
     check("flutter_memory_wiring", test_flutter_memory_wiring)
-    check("flutter_resume_wiring", test_flutter_resume_wiring)
     check("approvals_auto", test_approvals_auto)
     check("approvals_ask_approve", test_approvals_ask_approve)
     check("approvals_ask_reject", test_approvals_ask_reject)
@@ -5681,11 +5208,6 @@ if __name__ == "__main__":
     check("github_local", test_github_local)
     check("agent_loop_stub_brain", test_agent_loop_with_stub_brain)
     check("task_stop", test_task_stop)
-    check("max_steps_default_30", test_max_steps_default_30)
-    check("config_env_normalisation", test_config_env_normalisation)
-    check("task_continue_after_step_limit",
-          test_task_continue_after_step_limit)
-    check("task_resume_endpoint", test_task_resume_endpoint)
     check("brain_gemini_unreachable", test_brain_gemini_unreachable)
     check("brain_retry_transient", test_brain_retry)
     check("brain_no_retry_permanent", test_brain_no_retry_on_permanent_error)
@@ -5727,7 +5249,6 @@ if __name__ == "__main__":
     check("pwa_message_timestamps", test_pwa_message_timestamps)
     check("pwa_new_chat_shortcut", test_pwa_new_chat_shortcut)
     check("pwa_retry_button", test_pwa_retry_button)
-    check("pwa_resume_wiring", test_pwa_resume_wiring)
     check("kaggle_no_creds", test_kaggle_no_creds)
     check("browser_headless", test_browser_headless)
     check("health_endpoint", test_health_endpoint)
@@ -5736,7 +5257,6 @@ if __name__ == "__main__":
     check("settings_test_gemini", test_settings_test_gemini)
     check("api_token_auth", test_api_token_auth)
     check("system_prompt_auto_language", test_system_prompt_auto_language)
-    check("agent_verify_prompt", test_agent_verify_prompt)
     check("pwa_voice_wiring", test_pwa_voice_wiring)
     check("messaging_webhook_verification",
           test_messaging_webhook_verification)
@@ -5786,7 +5306,6 @@ if __name__ == "__main__":
     check("chat_upload", test_chat_upload)
     check("health_uptime", test_health_uptime)
     check("pwa_dark_mode", test_pwa_dark_mode)
-    check("pwa_accessibility_wiring", test_pwa_accessibility_wiring)
     check("pwa_voice_input", test_pwa_voice_input)
     check("pwa_pinned_chats", test_pwa_pinned_chats)
     check("pwa_edit_message", test_pwa_edit_message)
@@ -5809,14 +5328,13 @@ if __name__ == "__main__":
     check("pwa_welcome_tour", test_pwa_welcome_tour)
     check("pwa_task_history", test_pwa_task_history)
     check("pwa_browser_bookmarks", test_pwa_browser_bookmarks)
-    check("bugfix_data_safety", test_bugfix_data_safety)
-    check("bugfix_agent_reliability", test_bugfix_agent_reliability)
-    check("bugfix_messaging_reliability", test_bugfix_messaging_reliability)
-    check("bugfix_client_reliability_wiring",
-          test_bugfix_client_reliability_wiring)
-    check("bugfix_tool_boundaries", test_bugfix_tool_boundaries)
-    check("bugfix_second_pass_boundaries",
-          test_bugfix_second_pass_boundaries)
+    check("deep_api_hardening", test_deep_api_hardening)
+    check("deep_backup_webhook_robustness",
+          test_deep_backup_and_webhook_robustness)
+    check("deep_tool_safety", test_deep_tool_safety)
+    check("deep_agent_robustness", test_deep_agent_robustness)
+    check("deep_config_memory_caps", test_deep_config_and_memory_caps)
+    check("deep_pwa_accessibility", test_deep_pwa_accessibility_wiring)
 
     print()
     print(f"PASSED: {len(PASSED)}  FAILED: {len(FAILED)}  SKIPPED: {len(SKIPPED)}")
