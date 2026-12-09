@@ -45,8 +45,8 @@ To turn it off: `Win + R` → `shell:startup` → delete `Linda.lnk`.
 ## Troubleshooting
 
 - **`ERR_CONNECTION_REFUSED` in the browser** — the server is not running yet. Run `run.bat` first (or click the Linda icon, which starts it for you), wait until the "Linda Server" window shows it is ready, then refresh the page.
-- **Gemini key not set / invalid** — open Settings, paste a free Gemini API key, save, then check the Status panel.
-- **Not sure what is missing?** — open the Status panel in the chat. It shows at a glance what is ready and what is missing (server, Gemini key), so you can fix the one thing that is red instead of guessing.
+- **API key not set / invalid** — open Settings, check the Brain provider matches your key, paste the key again, save, tap Test key, then check the Status panel.
+- **Not sure what is missing?** — open the Status panel in the chat. It shows at a glance what is ready and what is missing (server, brain key), so you can fix the one thing that is red instead of guessing.
 - **Clicking the icon opens a blank page** — the server is still starting. Wait 10–20 seconds, then refresh the window (F5). If it is still blank, look for the error in the "Linda Server" window.
 - **"Linda isn't set up yet" appears** — run `setup.bat` first (a one-time step), then click the icon again.
 - **No Chrome** — the launcher will use Edge (already on Windows 11). If neither is there, it will open in your default browser (with tabs).
