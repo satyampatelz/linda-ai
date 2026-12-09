@@ -9,8 +9,8 @@ server**, so a task started on one also shows up on the other.
 | Tab | What it does |
 |-----|---------------|
 | **Chat** | Talk to the agent — live steps, approval card, Stop button, **browser panel (Open browser / Stop task / Take control)**, **mic button (speak to type)** and a **speaker badge on agent messages (tap to hear the reply)** |
-| **Tasks** | List of past tasks + detail (steps, result); a stopped task can be **resumed** from where it stopped |
-| **Settings** | Appearance (dark mode + text size), tour, server URL + API token (saved only on this phone), **Brain provider (Gemini / Groq / OpenRouter free tiers, Claude / ChatGPT paid) + key + model + Test key**, connections, **"What Linda remembers about you"**, approval mode, browser, max steps (default 30), **auto-speak** |
+| **Tasks** | List of past tasks + detail (steps, result) |
+| **Settings** | Server URL + API token (saved only on this phone), **Brain — provider picker (Gemini/Groq/OpenRouter/Claude/ChatGPT) + API key + model name**, approval mode, browser, max steps, **auto-speak** |
 | **Status** | Server health checks, with an English fix under each failure |
 
 **There is no language setting** — the agent works out by itself which
@@ -109,8 +109,7 @@ flutter pub get
 flutter build apk --debug
 ```
 
-Before building, run `flutter analyze` in `mobile_app/` — it should
-report no issues. The APK is built here:
+The APK is built here:
 
 ```
 build\app\outputs\flutter-apk\app-debug.apk
@@ -139,17 +138,17 @@ flutter build apk --release
 ```
 lib/
   main.dart        App entry + bottom nav (Chat / Tasks / Settings / Status)
-  theme.dart       Premium emerald-and-gold light/dark theme (matching PWA bubbles) + LindaIcon (custom SVG icons)
+  theme.dart       Light Colourful theme (PWA-like gradient + glass bubbles) + LindaIcon (custom SVG icons)
   api.dart         Backend HTTP calls (/chat, /tasks, /settings, /health, /browser/…)
   storage.dart     Server URL + API token + auto-speak pref (flutter_secure_storage)
   voice.dart       Mic input + spoken replies (speech_to_text + flutter_tts)
   screens/
     chat_screen.dart      Chat + live steps + approval + voice + browser panel (v0.11: Open browser / Stop task / Take control)
     tasks_screen.dart     Task list + detail
-    settings_screen.dart  Appearance, server, BYOK brain, connections, memory, agent + voice settings
+    settings_screen.dart  Server + brain settings + auto-speak (no language option)
     status_screen.dart    Health checks + English fix hints
 android/           Android scaffolding (Gradle, manifest, launcher icon)
-assets/icon.png    Linda's real app icon (same artwork as the PWA logo)
+assets/icon.png    App icon (PWA pastel "L" icon)
 assets/icons/      Custom hand-drawn SVG icon set (mic, speaker, send, gear, …) — v0.5
 ```
 
