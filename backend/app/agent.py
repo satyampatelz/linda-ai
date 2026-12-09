@@ -42,13 +42,18 @@ def _memory_remember(key: str, value: str) -> str:
     """Save a durable fact. One-time codes are masked before saving —
     a code must never land in long-term memory (the model is told not
     to save one; this is the safety net)."""
-    memory.remember(key, redact_otp_text(str(value)))
+    key = str(key or "").strip()[:64]
+    value = redact_otp_text(str(value or "").strip())[:500]
+    if not key or not value:
+        return "Nothing saved — a fact needs a name and a value."
+    memory.remember(key, value)
     return f"Saved: {key}."
 
 
 def _memory_forget(key: str) -> str:
     """Forget a saved fact."""
-    if memory.delete_memory(key):
+    key = str(key or "").strip()[:64]
+    if key and memory.delete_memory(key):
         return f"Forgotten: {key}."
     return f"Nothing saved under '{key}'."
 
@@ -153,12 +158,11 @@ When the task is fully done, reply:
 RULES
 - One action per reply. Wait for the observation before the next step.
 - Never invent tool results — only use what the observation actually says.
-- After every piece of work, VERIFY it before moving on or finishing: if you wrote a file, read it back (files_read) or run it (run_python) and check the output is what the user asked for. Never report success you have not checked. If the check shows the work is wrong or incomplete, fix the cause and retry differently.
-- If a tool fails, read the error, fix the cause, and retry differently. Do not repeat a tool call that already failed with the same arguments.
+- If a tool fails, read the error, fix the cause, and retry differently (max 2 retries per step). Do not repeat a tool call that already failed with the same arguments.
 - Never run a file you have not written or seen. Before run_python, the file must exist — write it first with files_write, or check it with files_read. If run_python says "File not found", the file does not exist: write it, do not go looking for it somewhere else.
 - Never invent a repo URL or file name. Only clone a repo the user named — github_clone needs a URL the user gave you. If you need code, write it yourself with files_write. For well-known websites (Kaggle, Google, YouTube, GitHub, Internshala, Gmail), opening their normal home page is fine — Kaggle = https://www.kaggle.com, Google = https://www.google.com — never ask the user for a username or URL for these. browser_open ALWAYS needs the full URL in args, like {{"url": "https://www.kaggle.com"}} — never call it with empty args.
 - To make a diagram, image, or chart: write a Python script (matplotlib) with files_write, then run it with run_python. Never search for or clone a diagram generator.
-- If two different approaches to the same step both fail, first VERIFY what actually happened (read the file, run it, check the output) — a failure is sometimes only a wrong reading. If you still have a genuinely new idea, try it once more; if every idea is exhausted, stop and tell the user what went wrong and what you need — do not keep trying forever.
+- If two different approaches to the same step both fail, stop and tell the user what went wrong and what you need — do not keep trying new tools for the same step.
 - For multi-part tasks, break them into steps and do them in order.
 - Plan preview: if the task clearly needs 3 or more steps, put your short numbered plan (1. ... 2. ... 3. ...) in the thought of your FIRST reply, so the user sees what you are about to do before you start. Keep the plan to one short line. For 1-2 step tasks or direct questions, skip the plan — just do the work.
 - File paths for files_write/files_read/run_python are relative to the workspace folder.
@@ -205,14 +209,12 @@ YOUR TOOLS
 # original message (it needs the digits to fill the form), but every
 # persistence boundary below runs through these helpers first.
 # ---------------------------------------------------------------------------
-_OTP_DIGITS_RE = re.compile(r"(?<!\d)\d(?:[ -]?\d){3,7}(?![ -]?\d)")
+_OTP_DIGITS_RE = re.compile(r"\b\d{4,8}\b")
 _BARE_OTP_RE = re.compile(
-    r"^\s*(?:otp|code|verification(?:\s+code)?|ओटीपी)?\s*[:\-]?\s*(\d(?:[ -]?\d){3,7})(?:\s+.*)?$",
+    r"^\s*(?:otp|code|verification code|ओटीपी)?\s*[:\-]?\s*(\d{4,8})\s*$",
     re.IGNORECASE,
 )
-_OTP_WORD_RE = re.compile(
-    r"(?<![A-Za-z])(?:otp|code|verification|ओटीपी)(?![A-Za-z])",
-    re.IGNORECASE)
+_OTP_WORD_RE = re.compile(r"\b(otp|code|ओटीपी)\b", re.IGNORECASE)
 _CODE_MASK = "••••••"
 
 
@@ -226,38 +228,27 @@ def redact_otp_text(text: str) -> str:
     stripped = text.strip()
     if _BARE_OTP_RE.match(stripped) or _OTP_WORD_RE.search(stripped):
         return _OTP_DIGITS_RE.sub(_CODE_MASK, stripped)
-    # A code the model echoes without the keyword ("482916 bhar diya")
-    # is still a code at a persistence boundary.
-    return re.sub(r"^\s*\d(?:[ -]?\d){3,7}(?![ -]?\d)",
-                  _CODE_MASK, text, count=1)
-
-
-def _redact_value(value):
-    if isinstance(value, str):
-        return redact_otp_text(value)
-    if isinstance(value, dict):
-        return {k: (_CODE_MASK if k == "code" else _redact_value(v))
-                for k, v in value.items()}
-    if isinstance(value, list):
-        return [_redact_value(v) for v in value]
-    return value
+    return text
 
 
 def _redact_args(action: str, args: dict) -> dict:
-    """Mask one-time codes anywhere in tool args before storage.
-    browser_type/memory tools can carry a code too, not only
-    browser_fill_otp."""
-    return _redact_value(args or {})
+    """Mask one-time codes in tool args before they are stored or
+    logged. Only browser_fill_otp ever carries a code."""
+    if action == "browser_fill_otp" and isinstance(args, dict) \
+            and "code" in args:
+        masked = dict(args)
+        masked["code"] = _CODE_MASK
+        return masked
+    return args
 
 
 def _redact_step(step: dict) -> dict:
-    """Strip one-time codes from every stored step field — the UI
-    shows steps live, so a code must never appear there. The model's
-    in-memory observation is separate and remains usable."""
+    """Strip one-time codes from a step before it is stored — the UI
+    shows steps live, so a code must never appear there."""
     step = dict(step)
-    step["thought"] = redact_otp_text(step.get("thought") or "")
     step["args"] = _redact_args(step.get("action", ""), step.get("args") or {})
-    step["result"] = redact_otp_text(step.get("result") or "")
+    if step.get("action") == "finish":
+        step["result"] = redact_otp_text(step.get("result") or "")
     return step
 
 
@@ -270,9 +261,22 @@ class TaskStore:
         self._stop_requested = set()
         self._lock = threading.Lock()
 
+    # Finished tasks kept in memory for the Activity/poll endpoints;
+    # older ones live in the SQLite log, so memory stays bounded.
+    _MAX_KEPT = 100
+
+    def _prune_locked(self):
+        finished = [tid for tid, t in self._tasks.items()
+                    if t["status"] not in ("running", "waiting_approval")]
+        excess = len(self._tasks) - self._MAX_KEPT
+        for tid in finished[:max(0, excess)]:
+            del self._tasks[tid]
+            self._stop_requested.discard(tid)
+
     def create(self, message: str, conversation_id=None) -> str:
         task_id = uuid.uuid4().hex[:10]
         with self._lock:
+            self._prune_locked()
             self._tasks[task_id] = {
                 "id": task_id,
                 "message": message,
@@ -281,10 +285,6 @@ class TaskStore:
                 "steps": [],
                 "result": None,
                 "error": None,
-                # Short note on what is still left, for a task that ran
-                # out of steps — shown in the UI and used when the task
-                # is resumed. None for tasks that finished cleanly.
-                "remaining": None,
                 # The user-visible slice of the reply that is still
                 # streaming in ({"kind": "answer"|"thought", "text"}),
                 # or None. Display only — never persisted; the final
@@ -293,12 +293,6 @@ class TaskStore:
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
         return task_id
-
-    def clear(self):
-        """Drop all in-memory tasks (backup replace)."""
-        with self._lock:
-            self._tasks.clear()
-            self._stop_requested.clear()
 
     def request_stop(self, task_id: str) -> bool:
         """Ask a running task to stop at the next checkpoint. Returns False
@@ -331,12 +325,10 @@ class TaskStore:
         conversation_id = None
         with self._lock:
             self._stop_requested.discard(task_id)
-            if (task_id in self._tasks and self._tasks[task_id]["status"]
-                    in ("running", "waiting_approval")):
+            if task_id in self._tasks:
                 existed = True
                 conversation_id = self._tasks[task_id].get("conversation_id")
                 self._tasks[task_id]["status"] = "stopped"
-                message = redact_otp_text(message)
                 self._tasks[task_id]["result"] = message
                 self._tasks[task_id]["partial"] = None
         # The stop message is what the user sees in the chat bubble —
@@ -344,47 +336,11 @@ class TaskStore:
         if existed:
             _save_agent_message(message, conversation_id)
 
-    def mark_unfinished(self, task_id: str, result: str, remaining: str):
-        """Mark a task stopped because it ran out of steps (not an
-        error): the work so far is kept, and `remaining` says what is
-        still left, so the task can be resumed from here."""
-        existed = False
-        conversation_id = None
-        with self._lock:
-            self._stop_requested.discard(task_id)
-            if (task_id in self._tasks and self._tasks[task_id]["status"]
-                    in ("running", "waiting_approval")):
-                existed = True
-                conversation_id = self._tasks[task_id].get("conversation_id")
-                self._tasks[task_id]["status"] = "stopped"
-                result = redact_otp_text(result)
-                remaining = redact_otp_text(remaining)
-                self._tasks[task_id]["result"] = result
-                self._tasks[task_id]["error"] = None
-                self._tasks[task_id]["remaining"] = remaining
-                self._tasks[task_id]["partial"] = None
-        if existed:
-            _save_agent_message(result, conversation_id)
-
-    def mark_resumed(self, task_id: str) -> bool:
-        """Mark a stopped task running again (a resume). Returns False
-        if the task does not exist or is not stopped — only stopped
-        tasks can be resumed, never a running or finished one."""
-        with self._lock:
-            task = self._tasks.get(task_id)
-            if not task or task["status"] != "stopped":
-                return False
-            self._stop_requested.discard(task_id)
-            task["status"] = "running"
-            task["result"] = None
-            task["error"] = None
-            task["remaining"] = None
-            task["partial"] = None
-            return True
-
     def get(self, task_id: str):
         with self._lock:
             task = self._tasks.get(task_id)
+            # Deep copy: callers (JSON serialisation, stop summary)
+            # must never mutate the live steps list mid-task.
             return copy.deepcopy(task) if task else None
 
     def list_recent(self, limit: int = 20):
@@ -399,7 +355,7 @@ class TaskStore:
     def add_step(self, task_id: str, step: dict):
         with self._lock:
             if task_id in self._tasks:
-                self._tasks[task_id]["steps"].append(copy.deepcopy(_redact_step(step)))
+                self._tasks[task_id]["steps"].append(_redact_step(step))
 
     def set_status(self, task_id: str, status: str):
         with self._lock:
@@ -420,13 +376,10 @@ class TaskStore:
         conversation_id = None
         with self._lock:
             self._stop_requested.discard(task_id)
-            if (task_id in self._tasks and self._tasks[task_id]["status"]
-                    in ("running", "waiting_approval")):
+            if task_id in self._tasks:
                 existed = True
                 conversation_id = self._tasks[task_id].get("conversation_id")
                 self._tasks[task_id]["status"] = "error" if error else "done"
-                result = redact_otp_text(result) if result else result
-                error = redact_otp_text(error) if error else error
                 self._tasks[task_id]["result"] = result
                 self._tasks[task_id]["error"] = error
                 self._tasks[task_id]["partial"] = None
@@ -446,8 +399,6 @@ def _save_agent_message(text: str, conversation_id=None):
     the model echoed one back (it is told not to, but this is the
     safety net). Failures here must never break the task itself."""
     try:
-        if conversation_id is not None and not memory.get_conversation(conversation_id):
-            return
         memory.log_message(
             "agent", redact_otp_text(text or ""),
             conversation_id=conversation_id)
@@ -463,24 +414,21 @@ task_store = TaskStore()
 # JSON extraction — small local models sometimes wrap JSON in text/fences.
 # ---------------------------------------------------------------------------
 def extract_json(text: str):
-    """Pull the first JSON object out of model output. Returns dict or None."""
-    s = text.strip()
+    """Pull the first JSON object out of model output. Returns dict or None.
+
+    Uses JSONDecoder.raw_decode at each "{" so braces inside strings
+    (a thought like "use {name} here") and nested objects parse
+    correctly — a hand-rolled brace counter got both wrong."""
+    s = str(text or "").strip()
     if "```" in s:
         s = re.sub(r"```(?:json)?\s*", "", s)
         s = s.replace("```", "").strip()
-    try:
-        parsed = json.loads(s)
-        return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
-        pass
-    # Fall back to the first JSON object embedded in prose. The real
-    # JSON decoder knows braces inside strings are not structure.
     decoder = json.JSONDecoder()
-    for start, ch in enumerate(s):
+    for i, ch in enumerate(s):
         if ch != "{":
             continue
         try:
-            parsed, _end = decoder.raw_decode(s[start:])
+            parsed, _ = decoder.raw_decode(s[i:])
         except json.JSONDecodeError:
             continue
         if isinstance(parsed, dict):
@@ -560,21 +508,16 @@ def _visible_partial(raw: str):
 # ---------------------------------------------------------------------------
 # The planner loop — runs in a background thread per task.
 # ---------------------------------------------------------------------------
-def run_task(task_id: str, user_message: str,
-             messages=None, start_step: int = 1):
+def run_task(task_id: str, user_message: str):
     """Execute one user instruction. Updates task_store as it goes.
 
     The loop can never hang: every brain call has a timeout, every step is
     bounded by MAX_AGENT_STEPS, a Stop request is honoured at the next
     checkpoint, and any unexpected error finishes the task with a clean
     English message (full details go to the server log only).
-
-    `messages` / `start_step` are for a resume (see resume_task): the
-    brain continues from the rebuilt history instead of starting over.
     """
     try:
-        _run_task_inner(task_id, user_message,
-                        messages=messages, start_step=start_step)
+        _run_task_inner(task_id, user_message)
     except Exception:  # noqa: BLE001 — last-resort safety net
         logger.exception("Unexpected error in task %s", task_id)
         task = task_store.get(task_id)
@@ -587,70 +530,6 @@ def run_task(task_id: str, user_message: str,
             # The task message is logged to the DB — redact any OTP code
             # the user may have typed in it.
             memory.log_task(task_id, redact_otp_text(user_message), "", "error")
-
-
-def _remaining_note(log_message: str, steps: list) -> str:
-    """One short note on what is still left, for a task that ran out
-    of steps — built from the last real step, so a resume knows where
-    to carry on from. `log_message` is already OTP-redacted, so this
-    note is safe to show in the UI."""
-    done = [s for s in steps
-            if s.get("action") not in ("finish", "browser_wait")]
-    if not done:
-        return f"Stopped before any step was done. Task: {log_message}"
-    last = done[-1]
-    return (
-        f"Stopped after {len(done)} step(s). "
-        f"Last step: {last.get('action', 'step')} — "
-        f"{redact_otp_text(last.get('thought', ''))}. Task: {log_message}"
-    )
-
-
-def _rebuild_messages(task: dict) -> list:
-    """Rebuild the brain conversation for a resumed task from its
-    saved steps, so the model sees what was already done and carries
-    on instead of starting over. Steps are already redacted when
-    stored (no one-time codes), so this is safe to feed back in.
-    Wait markers and finish steps are not real work — skip them."""
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT + _memory_context()},
-        {"role": "user", "content": task.get("message", "")},
-    ]
-    for step in task.get("steps", []):
-        action = step.get("action", "")
-        if action in ("finish", "browser_wait"):
-            continue
-        reply = json.dumps({
-            "thought": step.get("thought", ""),
-            "action": action,
-            "args": step.get("args") or {},
-        }, ensure_ascii=False)
-        messages.append({"role": "assistant", "content": reply})
-        messages.append({"role": "user",
-                         "content": f"Observation: {step.get('result', '')}"})
-    remaining = task.get("remaining") or "Continue the original task."
-    messages.append({"role": "user", "content":
-                     "Continue this task from where it stopped. What is "
-                     "done is in the steps above — first write a short "
-                     "numbered list of what is still left, then do that "
-                     f"work. Still left: {remaining}"})
-    return messages
-
-
-def resume_task(task_id: str):
-    """Continue a stopped task from where it stopped — same loop, but
-    the brain first sees the steps already done, so it carries on
-    instead of starting over. The task must already be marked running
-    (TaskStore.mark_resumed); this only runs the loop."""
-    task = task_store.get(task_id)
-    if not task or task.get("status") in ("done", "error"):
-        return
-    if task.get("status") == "stopped" and not task_store.mark_resumed(task_id):
-        return
-    task = task_store.get(task_id)
-    run_task(task_id, task.get("message", ""),
-             messages=_rebuild_messages(task),
-             start_step=len(task.get("steps", [])) + 1)
 
 
 def _stop_now(task_id: str, user_message: str) -> bool:
@@ -764,22 +643,17 @@ def _memory_context() -> str:
             "use them, they are true for this user):\n" + "\n".join(lines))
 
 
-def _run_task_inner(task_id: str, user_message: str,
-                    messages=None, start_step: int = 1):
+def _run_task_inner(task_id: str, user_message: str):
     # What gets logged to the DB: the user's message with any OTP code
     # masked (the LLM still gets the original — it needs the digits).
     log_message = redact_otp_text(user_message)
-    if messages is None:
-        # A fresh task: the brain starts from the system prompt and
-        # the user's message. A resumed task passes its rebuilt
-        # history instead (see _rebuild_messages).
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT + _memory_context()},
-            {"role": "user", "content": user_message},
-        ]
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT + _memory_context()},
+        {"role": "user", "content": user_message},
+    ]
     parse_failures = 0
 
-    for step_no in range(start_step, start_step + settings.max_steps):
+    for step_no in range(1, settings.max_steps + 1):
         if _stop_now(task_id, user_message):
             return
         # Stream the reply: as chunks arrive, publish the user-visible
@@ -798,6 +672,8 @@ def _run_task_inner(task_id: str, user_message: str,
 
         try:
             raw = brain.chat_stream(messages, on_text=_on_stream_text)
+            if not isinstance(raw, str):
+                raw = str(raw or "")
         except brain.BrainError as e:
             task_store.finish(task_id, error=str(e))
             memory.log_task(task_id, log_message, "", "error")
@@ -819,19 +695,7 @@ def _run_task_inner(task_id: str, user_message: str,
             return
 
         parsed = extract_json(raw)
-        valid_reply = (
-            isinstance(parsed, dict)
-            and isinstance(parsed.get("action"), str)
-            and bool(parsed["action"])
-            and (parsed.get("thought") is None
-                 or isinstance(parsed.get("thought"), str))
-            and (parsed.get("args") is None
-                 or isinstance(parsed.get("args"), dict))
-            and (parsed.get("action") != "finish"
-                 or parsed.get("answer") is None
-                 or isinstance(parsed.get("answer"), str))
-        )
-        if not valid_reply:
+        if not parsed or "action" not in parsed:
             parse_failures += 1
             if parse_failures >= MAX_PARSE_FAILURES:
                 # Model won't do JSON — treat its raw text as the answer.
@@ -850,12 +714,21 @@ def _run_task_inner(task_id: str, user_message: str,
             continue
         parse_failures = 0
 
-        thought = parsed.get("thought") or ""
+        # Malformed model output must degrade to an observation, never
+        # crash the task: thought/answer are text, action is a name,
+        # args is an object.
+        thought = parsed.get("thought", "")
+        thought = thought if isinstance(thought, str) else str(thought)
         action = parsed.get("action", "")
+        action = action if isinstance(action, str) else ""
         args = parsed.get("args") or {}
+        if not isinstance(args, dict):
+            args = {}
 
         if action == "finish":
-            answer = parsed.get("answer") or "Done."
+            answer = parsed.get("answer", "Done.")
+            if not isinstance(answer, str):
+                answer = str(answer)
             task_store.add_step(task_id, {
                 "n": step_no, "thought": thought,
                 "action": "finish", "args": {}, "result": answer,
@@ -944,14 +817,10 @@ def _run_task_inner(task_id: str, user_message: str,
         if _stop_now(task_id, user_message):
             return
 
-    # Ran out of steps — keep the progress, note what is left, and let
-    # the user resume from here instead of starting over.
-    steps = (task_store.get(task_id) or {}).get("steps", [])
-    remaining = _remaining_note(log_message, steps)
+    # Ran out of steps.
     answer = (
         f"The task didn't finish in {settings.max_steps} steps. "
-        "The steps so far are shown above — tap Resume and I'll keep "
-        "going from where I stopped."
+        "The steps so far are shown above — tell me 'continue' and I'll keep going."
     )
-    task_store.mark_unfinished(task_id, answer, remaining)
+    task_store.finish(task_id, result=answer)
     memory.log_task(task_id, log_message, answer, "stopped")

@@ -13,6 +13,7 @@ re-opened without re-hitting Google.
 """
 import hashlib
 import shutil
+import threading
 import subprocess
 import tempfile
 import time
@@ -27,7 +28,9 @@ from .config import settings
 _PROCESS_STARTED_AT = datetime.now(timezone.utc)
 _PROCESS_STARTED_MONOTONIC = time.monotonic()
 
-_PROVIDER_KEY_CACHE = {"at": 0.0, "provider": None, "fingerprint": None, "result": None}
+_PROVIDER_KEY_CACHE = {"at": 0.0, "provider": None, "result": None,
+                       "fingerprint": None}
+_PROVIDER_KEY_LOCK = threading.Lock()
 _PROVIDER_KEY_CACHE_TTL = 60.0
 
 CHECK_TIMEOUT = 5  # seconds per network check — the panel must stay snappy
@@ -65,20 +68,27 @@ def check_provider_key():
             f"Add a {label} key in Settings (⚙️) — get one at "
             f"{PROVIDERS[provider]['key_hint']}.",
         )
-    now = time.monotonic()
-    # Fingerprint (never the raw key) so changing the key/model in
-    # Settings cannot reuse the previous key's cached verdict.
+    # Fingerprint (never the key itself): a key/model change must not
+    # serve the previous key's cached verdict for up to a minute.
     fingerprint = hashlib.sha256(
-        f"{settings.active_key()}\0{settings.active_model()}".encode()
-    ).hexdigest()
+        f"{provider}|{settings.active_key()}|{settings.active_model()}"
+        .encode()).hexdigest()
+    now = time.monotonic()
     cached = _PROVIDER_KEY_CACHE["result"]
     if (cached is not None
             and _PROVIDER_KEY_CACHE["provider"] == provider
-            and _PROVIDER_KEY_CACHE.get("fingerprint") == fingerprint
+            and _PROVIDER_KEY_CACHE["fingerprint"] == fingerprint
             and now - _PROVIDER_KEY_CACHE["at"] < _PROVIDER_KEY_CACHE_TTL):
         return cached
-    # Reuse the brain's key test: one tiny call, plain-English result.
-    ok, message = brain.test_provider(provider, timeout=CHECK_TIMEOUT)
+    # One test call at a time — parallel panel opens share the result.
+    with _PROVIDER_KEY_LOCK:
+        cached = _PROVIDER_KEY_CACHE["result"]
+        if (cached is not None
+                and _PROVIDER_KEY_CACHE["fingerprint"] == fingerprint
+                and time.monotonic() - _PROVIDER_KEY_CACHE["at"]
+                < _PROVIDER_KEY_CACHE_TTL):
+            return cached
+        ok, message = brain.test_provider(provider, timeout=CHECK_TIMEOUT)
     if ok:
         result = _check(
             check_id, check_label, "ok",
@@ -91,7 +101,7 @@ def check_provider_key():
             f"Check the {label} key in Settings (⚙️) — get a new key at "
             f"{PROVIDERS[provider]['key_hint']}.",
         )
-    _PROVIDER_KEY_CACHE["at"] = now
+    _PROVIDER_KEY_CACHE["at"] = time.monotonic()
     _PROVIDER_KEY_CACHE["provider"] = provider
     _PROVIDER_KEY_CACHE["fingerprint"] = fingerprint
     _PROVIDER_KEY_CACHE["result"] = result

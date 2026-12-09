@@ -16,7 +16,6 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 # Where settings live. LINDA_ENV_FILE lets tests point at a temp file.
 ENV_PATH = Path(os.getenv("LINDA_ENV_FILE", str(BASE_DIR / ".env")))
-_ENV_WRITE_LOCK = threading.RLock()
 
 
 def _heal_env_encoding() -> None:
@@ -147,31 +146,6 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
-def _bounded_int_env(name: str, default: int, minimum: int,
-                     maximum: int) -> int:
-    """Read an int env var and clamp it to the supported range."""
-    return max(minimum, min(maximum, _int_env(name, default)))
-
-
-def _bool_env(name: str, default: bool) -> bool:
-    """Read a boolean env var; unknown spellings keep the default."""
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    value = raw.strip().lower()
-    if value in ("1", "true", "yes", "on"):
-        return True
-    if value in ("0", "false", "no", "off"):
-        return False
-    return default
-
-
-def _approval_mode_env() -> str:
-    """Approval mode from .env, falling back to auto on a typo."""
-    value = os.getenv("APPROVAL_MODE", "auto").strip().lower()
-    return value if value in ("auto", "ask") else "auto"
-
-
 def mask_secret(value: str) -> str:
     """Mask a secret for display: 'AIza••••••••3f9a'. Empty stays empty."""
     if not value:
@@ -220,7 +194,7 @@ class Settings:
     openai_model = "gpt-4o-mini"
     approval_mode = "auto"
     browser_headless = True
-    max_steps = 30
+    max_steps = 15
     host = "127.0.0.1"
     port = 8000
     # Server API token (env API_TOKEN). Empty = no auth (laptop use).
@@ -251,8 +225,9 @@ class Settings:
         self.data_dir = Path(
             os.getenv("DATA_DIR", str(_default_data_dir()))
         ).resolve()
-        self.host = os.getenv("HOST", "127.0.0.1")
-        self.port = _bounded_int_env("PORT", 8000, 1, 65535)
+        self.host = os.getenv("HOST", "127.0.0.1").strip() or "127.0.0.1"
+        port = _int_env("PORT", 8000)
+        self.port = port if 1 <= port <= 65535 else 8000
 
     def refresh(self):
         """Re-read .env and update all settings live. No restart needed.
@@ -269,30 +244,35 @@ class Settings:
         self.gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
         # Free-tier model (verified Nov 2026). If Google ever rejects this id,
         # try gemini-3.8-flash or gemini-3.5-flash-lite — both also have a free tier.
-        self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+        self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
         self.groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
         self.groq_model = os.getenv(
-            "GROQ_MODEL", PROVIDERS["groq"]["default_model"])
+            "GROQ_MODEL", PROVIDERS["groq"]["default_model"]).strip()
         self.openrouter_api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
         self.openrouter_model = os.getenv(
-            "OPENROUTER_MODEL", PROVIDERS["openrouter"]["default_model"])
+            "OPENROUTER_MODEL", PROVIDERS["openrouter"]["default_model"]).strip()
         self.anthropic_api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
         self.anthropic_model = os.getenv(
-            "ANTHROPIC_MODEL", PROVIDERS["anthropic"]["default_model"])
+            "ANTHROPIC_MODEL", PROVIDERS["anthropic"]["default_model"]).strip()
         self.openai_api_key = os.getenv("OPENAI_API_KEY", "").strip()
         self.openai_model = os.getenv(
-            "OPENAI_MODEL", PROVIDERS["openai"]["default_model"])
+            "OPENAI_MODEL", PROVIDERS["openai"]["default_model"]).strip()
         # "auto" (default): every action runs immediately, no prompts.
         # "ask": external actions (git push/clone, Kaggle submit) pause and
         # wait for a one-click Approve/Reject in the UI. Nothing else is
         # ever blocked.
-        self.approval_mode = _approval_mode_env()
+        approval = os.getenv("APPROVAL_MODE", "auto").strip().lower()
+        self.approval_mode = approval if approval in ("auto", "ask") else "auto"
         # Headless (panel mode) by default: the browser lives inside the
         # chat as a live panel with a "Take control" button, so no
         # separate window pops up. Settings can switch it back to a
         # visible on-screen window.
-        self.browser_headless = _bool_env("BROWSER_HEADLESS", True)
-        self.max_steps = _bounded_int_env("MAX_AGENT_STEPS", 30, 1, 50)
+        self.browser_headless = (
+            os.getenv("BROWSER_HEADLESS", "true").strip().lower() == "true"
+        )
+        # Same 1-50 range the Settings UI enforces — a hand-edited .env
+        # must not make tasks effectively unbounded (or zero-step).
+        self.max_steps = max(1, min(50, _int_env("MAX_AGENT_STEPS", 15)))
         # Server API token — env-only, never in the Settings UI.
         self.api_token = os.getenv("API_TOKEN", "").strip()
         # WhatsApp / Instagram auto-reply (v0.6). Tokens/secrets are
@@ -367,6 +347,21 @@ settings.workspace_dir.mkdir(parents=True, exist_ok=True)
 settings.data_dir.mkdir(parents=True, exist_ok=True)
 
 
+# Serialises .env writes: Settings save, secure-box save and the
+# Gemini fallback-model save can run on different threads, and
+# interleaved set_key rewrites could lose each other's values.
+_ENV_WRITE_LOCK = threading.Lock()
+
+
+def _restrict_env_permissions() -> None:
+    """Best-effort owner-only .env (it holds API keys/tokens).
+    A no-op where chmod doesn't apply (Windows ACLs)."""
+    try:
+        os.chmod(ENV_PATH, 0o600)
+    except OSError:
+        pass
+
+
 def _ensure_env_file(header: str) -> None:
     """Make sure .env exists and is readable as UTF-8.
 
@@ -394,19 +389,16 @@ def save_settings(values: dict) -> None:
     clears the key.
     """
     with _ENV_WRITE_LOCK:
-        _save_settings_locked(values)
-
-
-def _save_settings_locked(values: dict) -> None:
-    _ensure_env_file("# Linda settings — created by the Settings screen.\n")
-    for field, env_key in SETTABLE_KEYS.items():
-        if field not in values or values[field] is None:
-            continue
-        value = values[field]
-        if isinstance(value, bool):
-            value = "true" if value else "false"
-        set_key(str(ENV_PATH), env_key, str(value))
-    settings.refresh()
+        _ensure_env_file("# Linda settings — created by the Settings screen.\n")
+        for field, env_key in SETTABLE_KEYS.items():
+            if field not in values or values[field] is None:
+                continue
+            value = values[field]
+            if isinstance(value, bool):
+                value = "true" if value else "false"
+            set_key(str(ENV_PATH), env_key, str(value))
+        _restrict_env_permissions()
+        settings.refresh()
 
 
 # --- Messaging credentials (v0.7, secure box) -------------------------------
@@ -436,22 +428,19 @@ def save_messaging_credentials(platform: str, values: dict) -> list:
     skipped (existing values stay). Returns the list of fields actually
     saved. Values are NEVER logged — only field names leave this
     function."""
-    with _ENV_WRITE_LOCK:
-        return _save_messaging_credentials_locked(platform, values)
-
-
-def _save_messaging_credentials_locked(platform: str, values: dict) -> list:
     mapping = MESSAGING_CREDENTIAL_KEYS.get(platform, {})
-    _ensure_env_file("# Linda settings — created by the secure box.\n")
     saved = []
-    for field, env_key in mapping.items():
-        value = values.get(field)
-        if value is None:
-            continue
-        value = str(value).strip()
-        if not value:
-            continue
-        set_key(str(ENV_PATH), env_key, value)
-        saved.append(field)
-    settings.refresh()
+    with _ENV_WRITE_LOCK:
+        _ensure_env_file("# Linda settings — created by the secure box.\n")
+        for field, env_key in mapping.items():
+            value = values.get(field)
+            if value is None:
+                continue
+            value = str(value).strip()
+            if not value:
+                continue
+            set_key(str(ENV_PATH), env_key, value)
+            saved.append(field)
+        _restrict_env_permissions()
+        settings.refresh()
     return saved

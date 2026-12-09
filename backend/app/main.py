@@ -19,9 +19,7 @@ API:
   POST /chat        {"message"} start a task, returns {"task_id"}
   GET  /conversations           side chats, most recently active first
   GET  /conversations/search    side chats matching ?q= (title/messages)
-  POST /conversations           start a new side chat
   PATCH /conversations/{id}     rename a side chat {"title"}
-  DELETE /conversations/{id}    delete a side chat and its messages
   POST /conversations/{id}/pin  pin/unpin a side chat {"pinned": bool}
   POST /conversations/{id}/truncate  drop messages after the first N
                                      {"keep": N} (edit-own-message flow)
@@ -33,14 +31,12 @@ API:
   GET  /tasks/history           finished tasks from the saved log
   GET  /backup/export           one JSON file: all chats + facts + tasks
   POST /backup/restore          import a backup (merge, or replace with confirm)
-  GET  /browser/shot            latest live-browser screenshot (PNG)
   GET  /browser/bookmarks       saved browser pages
   POST /browser/bookmarks       save the current page as a bookmark
   DELETE /browser/bookmarks/{id}  remove a bookmark
   POST /browser/open            open a URL in the agent browser
   POST /tasks/{id}/approve {"approve": true|false}   (ask mode only)
   POST /tasks/{id}/stop         ask a running task to stop
-  POST /tasks/{id}/resume       continue a stopped task from its saved steps
   GET  /browser/state           browser panel state (open/url/title/control)
   POST /browser/control         {"action": "take"|"release"} panel Take control
   POST /browser/input           forward a panel click/type/key/scroll (control mode only)
@@ -70,22 +66,21 @@ Every error the UI can see is a short English message — full tracebacks
 go to the server log only, never to the user.
 """
 import logging
-import os
 import re
 import secrets
 import threading
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from . import brain, health, memory
-from .agent import redact_otp_text, resume_task, run_task, task_store
+from .agent import redact_otp_text, run_task, task_store
 from .approvals import approvals
 from .config import (MESSAGING_CREDENTIAL_KEYS, PROVIDERS, mask_secret,
                      save_messaging_credentials, save_settings, settings)
@@ -101,16 +96,17 @@ logger = logging.getLogger("linda.server")
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
-app = FastAPI(title="Linda", version=settings.app_version)
+# No interactive API docs: this is a personal agent with file/browser
+# tools, and /docs + /openapi.json would hand any visitor a full map of
+# the API even when an API token protects the endpoints themselves.
+app = FastAPI(title="Linda", version=settings.app_version,
+              docs_url=None, redoc_url=None, openapi_url=None)
 
-# Local app: the UI and API live on the same origin, but CORS open makes
-# phone-on-same-WiFi access painless too.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# No CORS middleware on purpose: the UI and API are same-origin (phone
+# on the same Wi-Fi opens this server's own page), and the Flutter app
+# is native (no CORS). Wildcard CORS would let ANY website the user
+# visits call this laptop API from their browser when no API token is
+# set — a drive-by page must never be able to start agent tasks.
 
 
 # Paths that need the API token when one is set. /health stays public so
@@ -131,9 +127,38 @@ class _ApiTokenMiddleware(BaseHTTPMiddleware):
     does. With no token configured, this middleware does nothing at all.
     """
 
+    # Generous per-route request-body caps (bytes). A chat message, a
+    # settings save or a Meta webhook is small; only a backup restore
+    # or a file upload is legitimately large. Caps stop a stray or
+    # hostile client from making the server buffer unbounded bodies.
+    _BODY_CAPS = (
+        ("/backup/restore", 25 * 1024 * 1024),
+        ("/chat/upload", 3 * 1024 * 1024),
+        ("/webhook/", 1024 * 1024),
+        ("/chat", 256 * 1024),
+        ("/settings", 64 * 1024),
+        ("/memory", 64 * 1024),
+        ("/messaging", 64 * 1024),
+        ("/browser", 64 * 1024),
+        ("/conversations", 64 * 1024),
+    )
+
     async def dispatch(self, request, call_next):
-        token = settings.api_token
         path = request.url.path
+        length = request.headers.get("content-length")
+        if length:
+            try:
+                size = int(length)
+            except ValueError:
+                size = -1
+            for prefix, cap in self._BODY_CAPS:
+                if path.startswith(prefix):
+                    if size > cap:
+                        return JSONResponse(
+                            status_code=413,
+                            content={"detail": "That request is too large."})
+                    break  # most specific prefix first (upload < chat)
+        token = settings.api_token
         if token and any(path.startswith(p) for p in _PROTECTED_PREFIXES):
             auth = request.headers.get("Authorization", "")
             ok = auth.startswith("Bearer ") and secrets.compare_digest(
@@ -145,7 +170,15 @@ class _ApiTokenMiddleware(BaseHTTPMiddleware):
                     content={"detail": "API token wrong or missing — "
                                        "enter the correct server token in Settings."},
                 )
-        return await call_next(request)
+        response = await call_next(request)
+        # Cheap hardening headers for every response: no MIME sniffing,
+        # no framing by other sites, no referrer leakage of local URLs.
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault(
+            "Content-Security-Policy", "frame-ancestors 'none'")
+        return response
 
 
 app.add_middleware(_ApiTokenMiddleware)
@@ -186,31 +219,14 @@ async def _unhandled_error(request: Request, exc: Exception):
 
 
 class ChatRequest(BaseModel):
-    message: str = Field(max_length=20000)
+    message: str = Field(max_length=50000)
     # Which side chat this message belongs to. Optional for older
     # clients — the server falls back to the most recent chat.
-    conversation_id: int | None = Field(default=None, ge=1, le=2**63 - 1)
-
-    @field_validator("conversation_id", mode="before")
-    @classmethod
-    def _check_conversation_id(cls, v):
-        if isinstance(v, bool):
-            raise ValueError("conversation_id is invalid.")
-        return v
+    conversation_id: int | None = None
 
 
 class RenameConversationRequest(BaseModel):
-    title: str
-
-    @field_validator("title")
-    @classmethod
-    def _check_title(cls, v):
-        v = (v or "").strip()
-        if not v:
-            raise ValueError("Chat title is empty.")
-        if len(v) > 80:
-            raise ValueError("Chat title is too long — 80 characters max.")
-        return v
+    title: str = Field(max_length=500)
 
 
 class PinConversationRequest(BaseModel):
@@ -218,9 +234,7 @@ class PinConversationRequest(BaseModel):
 
 
 class TruncateConversationRequest(BaseModel):
-    # A transcript keeps at most 200 messages, so a larger keep count
-    # can only be a client bug.
-    keep: int = Field(ge=0, le=200)
+    keep: int = Field(ge=0, le=100000)
 
 
 class ApproveRequest(BaseModel):
@@ -310,24 +324,9 @@ class BrowserInputRequest(BaseModel):
     type: str
     x: float = Field(default=0, ge=0, le=1280)
     y: float = Field(default=0, ge=0, le=800)
-    text: str = ""
-    key: str = ""
-    dy: float = Field(default=0, ge=-5000, le=5000)
-
-    @field_validator("text")
-    @classmethod
-    def _check_text(cls, v):
-        if len(v or "") > 2000:
-            raise ValueError("Typed text is too long — 2000 characters max.")
-        return v or ""
-
-    @field_validator("key")
-    @classmethod
-    def _check_key(cls, v):
-        v = (v or "").strip()
-        if len(v) > 64:
-            raise ValueError("Key name is too long — 64 characters max.")
-        return v
+    text: str = Field(default="", max_length=10000)
+    key: str = Field(default="", max_length=100)
+    dy: float = Field(default=0, ge=-10000, le=10000)
 
     @field_validator("type")
     @classmethod
@@ -398,7 +397,7 @@ class SettingsRequest(BaseModel):
     def _check_key(cls, v, info: ValidationInfo):
         if v is not None:
             v = v.strip()
-            if v and (len(v) < 10 or len(v) > 500
+            if v and (len(v) < 10 or len(v) > 512
                       or any(ch.isspace() for ch in v)):
                 label = PROVIDERS.get(
                     info.field_name.replace("_api_key", ""),
@@ -620,43 +619,27 @@ async def upload_chat_file(file: UploadFile = File(None)):
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=400,
                             detail="That file is too big — the limit is 2 MB.")
-    if not data:
-        raise HTTPException(status_code=400,
-                            detail="That file is empty — attach a file with text in it.")
-    # The extension alone is not proof: a renamed binary must not land
-    # in the workspace as a "text" upload the agent then tries to read.
-    if b"\x00" in data:
-        raise HTTPException(status_code=400,
-                            detail="That file looks binary — text and code files only.")
-    try:
-        data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        raise HTTPException(status_code=400,
-                            detail="That file isn't readable text — save it as UTF-8 and try again.")
     uploads_dir = settings.workspace_dir / "uploads"
-    if uploads_dir.is_symlink():
-        raise HTTPException(status_code=400,
-                            detail="Upload folder is not safe to write to.")
     uploads_dir.mkdir(parents=True, exist_ok=True)
-    if uploads_dir.resolve() != (settings.workspace_dir.resolve() / "uploads"):
-        raise HTTPException(status_code=400,
-                            detail="Upload folder is not safe to write to.")
+    # A pre-existing uploads/ symlink must not redirect writes outside
+    # the workspace.
+    if not uploads_dir.resolve().is_relative_to(settings.workspace_dir):
+        raise HTTPException(
+            status_code=500,
+            detail="The uploads folder points outside the workspace.")
     name = _sanitise_upload_name(file.filename)
     stem, suffix = Path(name).stem, Path(name).suffix
-    target = uploads_dir / name
-    n = 1
+    # Exclusive create: two simultaneous uploads of the same name must
+    # not overwrite each other (exists-check + write would race).
+    n = 0
     while True:
+        target = uploads_dir / (name if n == 0 else f"{stem}-{n}{suffix}")
         try:
-            # O_EXCL also refuses dangling symlinks, so an upload can
-            # never follow a planted link outside the workspace.
-            fd = os.open(
-                target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with open(target, "xb") as fh:
+                fh.write(data)
             break
         except FileExistsError:
-            target = uploads_dir / f"{stem}-{n}{suffix}"
             n += 1
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(data)
     return {"name": target.name, "size": len(data),
             "path": f"uploads/{target.name}"}
 
@@ -668,12 +651,9 @@ def conversations():
 
 
 @app.get("/conversations/search")
-def search_conversations(q: str = ""):
+def search_conversations(q: str = Query("", max_length=200)):
     """Side chats whose title or messages match the query
     (case-insensitive). An empty query returns every chat."""
-    if len(q) > 200:
-        raise HTTPException(status_code=400,
-                            detail="Search text is too long — 200 characters max.")
     return {"conversations": memory.search_conversations(q)}
 
 
@@ -717,6 +697,9 @@ def truncate_conversation(conversation_id: int,
     """Drop every message after the first `keep` messages of a chat.
     The PWA "edit your own message" flow truncates here, then resends
     the edited message as new."""
+    if req.keep < 0:
+        raise HTTPException(status_code=400,
+                            detail="keep must be 0 or more.")
     if not memory.get_conversation(conversation_id):
         raise HTTPException(status_code=404, detail="Chat not found.")
     kept, deleted = memory.truncate_conversation(
@@ -796,7 +779,23 @@ def save_bookmark(req: BookmarkRequest):
     just updates its title — no duplicates."""
     url = req.url
     if not url.startswith(("http://", "https://")):
+        # Bare domain gets https://; anything with another scheme
+        # (javascript:, data:, file:) is not a bookmarkable web page.
+        if ":" in url.split("/", 1)[0]:
+            raise HTTPException(
+                status_code=400,
+                detail="Only http(s) pages can be bookmarked.")
         url = "https://" + url
+    parts = urlsplit(url)
+    if not parts.netloc:
+        raise HTTPException(status_code=400,
+                            detail="That URL doesn't look complete.")
+    if parts.username or parts.password:
+        # Never persist credentials embedded in a URL.
+        raise HTTPException(
+            status_code=400,
+            detail="That URL contains a username/password — "
+                   "bookmarks don't store credentials.")
     title = req.title or url
     return memory.add_bookmark(url, title)
 
@@ -907,8 +906,6 @@ def restore_backup(req: RestoreBackupRequest):
         )
     try:
         counts = memory.restore_data(req.backup, req.mode)
-        if req.mode == "replace":
-            task_store.clear()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     if req.mode == "replace":
@@ -928,10 +925,7 @@ def approve_task(task_id: str, req: ApproveRequest):
         raise HTTPException(
             status_code=404, detail="There is no pending approval for this task."
         )
-    if not approvals.decide(pending["id"], req.approve):
-        raise HTTPException(
-            status_code=409,
-            detail="That approval was already decided or timed out.")
+    approvals.decide(pending["id"], req.approve)
     return {"ok": True, "approved": req.approve}
 
 
@@ -950,37 +944,6 @@ def stop_task(task_id: str):
     task_store.request_stop(task_id)
     return {"ok": True, "message": "Stopping the task — it will stop as "
                                    "soon as the current step finishes."}
-
-
-@app.post("/tasks/{task_id}/resume")
-def resume_task_endpoint(task_id: str):
-    """Resume a stopped task from where it stopped — the agent sees
-    the steps already done and carries on, instead of starting over.
-    Only stopped tasks (user-stopped, or ran out of steps) can be
-    resumed; a running or finished task gets a clean 400, and an
-    unknown id a 404. A second resume while one is running is also
-    a 400 — the task is already marked running before the thread
-    starts, so it can never run twice."""
-    task = task_store.get(task_id)
-    if not task:
-        raise HTTPException(status_code=404, detail="Task not found.")
-    if task["status"] != "stopped":
-        raise HTTPException(
-            status_code=400,
-            detail="Only a stopped task can be resumed — this one is "
-                   f"{task['status']}.",
-        )
-    if not task_store.mark_resumed(task_id):
-        raise HTTPException(
-            status_code=400,
-            detail="This task can't be resumed right now — try again.",
-        )
-    thread = threading.Thread(
-        target=resume_task, args=(task_id,), daemon=True
-    )
-    thread.start()
-    return {"ok": True, "task_id": task_id,
-            "message": "Continuing the task from where it stopped."}
 
 
 @app.get("/memory")
@@ -1006,8 +969,6 @@ class MemoryFactRequest(BaseModel):
             raise ValueError("Give the fact a short name (like 'name').")
         if len(v) > 64:
             raise ValueError("That name is too long — 64 characters max.")
-        if "/" in v or "\\" in v:
-            raise ValueError("That name can't contain slashes.")
         return v
 
     @field_validator("value")
@@ -1078,12 +1039,7 @@ def save_messaging_credentials_endpoint(req: MessagingCredentialsRequest):
                 status_code=400, detail=f"Unknown credential field: {field}.")
         if value is None:
             continue
-        if not isinstance(value, str):
-            raise HTTPException(
-                status_code=400,
-                detail="Credential values must be text — paste the value "
-                       "from the Meta dashboard.")
-        value = value.strip()
+        value = str(value).strip()
         if not value:
             continue
         if field == "target_id":
@@ -1092,14 +1048,15 @@ def save_messaging_credentials_endpoint(req: MessagingCredentialsRequest):
                     status_code=400,
                     detail="The ID looks wrong — copy-paste the full ID "
                            "from the Meta dashboard.")
-        elif len(value) < 10 or len(value) > 2000 or any(ch.isspace() for ch in value):
+        elif (len(value) < 10 or len(value) > 4096
+              or any(ch.isspace() for ch in value)):
             raise HTTPException(
                 status_code=400,
                 detail="The token/secret looks wrong — paste the full "
                        "value (available from the Meta dashboard).")
     req.platform = platform
-    values = {k: v.strip() for k, v in (req.values or {}).items()
-              if isinstance(v, str) and v.strip()}
+    values = {k: str(v).strip() for k, v in (req.values or {}).items()
+              if v is not None and str(v).strip()}
     # Only fields this platform actually has (unknown keys are dropped).
     allowed = MESSAGING_CREDENTIAL_KEYS.get(req.platform, {})
     values = {k: v for k, v in values.items() if k in allowed}

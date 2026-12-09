@@ -63,7 +63,7 @@ class ApprovalManager:
             "id": approval_id,
             "task_id": task_id,
             "action": action,
-            "detail": detail,
+            "detail": str(detail)[:2000],
             "decision": None,
             "event": event,
             "created_at": time.time(),
@@ -94,15 +94,15 @@ class ApprovalManager:
         return None
 
     def decide(self, approval_id: str, approve: bool) -> bool:
-        """Record the user's decision. Returns False if no such approval.
-
-        The first decision wins: a second click (or a Stop racing an
-        Approve) must not reverse a decision already made."""
+        """Record the user's decision. Returns False if no such approval."""
         with self._lock:
             rec = self._pending.get(approval_id)
-            if not rec or rec.get("decision") is not None:
+            if not rec:
                 return False
-            rec["decision"] = bool(approve)
+            # Decide under the lock: a Stop-cancel racing an Approve
+            # must not flip the decision after the waiter woke.
+            if rec["decision"] is None:
+                rec["decision"] = bool(approve)
             event = rec["event"]
         event.set()
         return True
@@ -112,15 +112,15 @@ class ApprovalManager:
         waiting agent loop wakes up immediately instead of waiting out the
         timeout. Returns how many were cancelled."""
         cancelled = 0
-        events = []
         with self._lock:
-            for rec in self._pending.values():
-                if rec["task_id"] == task_id and rec.get("decision") is None:
+            recs = [r for r in self._pending.values()
+                    if r["task_id"] == task_id]
+            for rec in recs:
+                if rec["decision"] is None:
                     rec["decision"] = False
-                    events.append(rec["event"])
                     cancelled += 1
-        for event in events:
-            event.set()
+        for rec in recs:
+            rec["event"].set()
         return cancelled
 
 

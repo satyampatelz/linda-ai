@@ -19,6 +19,7 @@ in .env (see config.py) and are never logged or printed.
 """
 import json
 import logging
+from urllib.parse import quote
 import time
 
 import httpx
@@ -221,12 +222,16 @@ def _stream_openai_compatible(messages: list, temperature: float,
                         chunk = json.loads(data)
                     except ValueError:
                         continue
-                    choices = chunk.get("choices") or []
-                    if not choices:
+                    if not isinstance(chunk, dict):
                         continue
-                    delta = ((choices[0] or {}).get("delta") or {}).get(
-                        "content")
-                    if delta:
+                    choices = chunk.get("choices") or []
+                    if not isinstance(choices, list) or not choices:
+                        continue
+                    first = choices[0] if isinstance(choices[0], dict) else {}
+                    delta_obj = first.get("delta")
+                    delta = delta_obj.get("content") if isinstance(
+                        delta_obj, dict) else None
+                    if isinstance(delta, str) and delta:
                         accumulated += delta
                         _emit(on_text, accumulated)
     except BrainError:
@@ -279,17 +284,24 @@ def _stream_anthropic(messages: list, temperature: float, timeout: int,
                         event = json.loads(line[len("data:"):].strip())
                     except ValueError:
                         continue
+                    if not isinstance(event, dict):
+                        continue
                     etype = event.get("type")
                     if etype == "content_block_delta":
                         delta = event.get("delta") or {}
+                        if not isinstance(delta, dict):
+                            delta = {}
                         if delta.get("type") == "text_delta" \
+                                and isinstance(delta.get("text"), str) \
                                 and delta.get("text"):
                             accumulated += delta["text"]
                             _emit(on_text, accumulated)
                     elif etype == "error":
                         if accumulated:
                             return accumulated
-                        err = (event.get("error") or {}).get("message", "")
+                        err_obj = event.get("error") or {}
+                        err = err_obj.get("message", "") if isinstance(
+                            err_obj, dict) else ""
                         raise BrainError(
                             f"Claude stream error: {err}".strip(),
                             transient=True)
@@ -330,13 +342,14 @@ def _stream_gemini(messages: list, temperature: float, timeout: int,
         m for m in GEMINI_FALLBACK_MODELS if m != settings.gemini_model
     ]
     for model in candidates:
-        url = f"{GEMINI_API_URL}/{model}:streamGenerateContent"
+        url = f"{GEMINI_API_URL}/{quote(model, safe='')}:streamGenerateContent"
         accumulated = ""
         try:
             with httpx.Client(timeout=timeout, trust_env=False) as client:
                 with client.stream(
                     "POST", url,
-                    params={"key": settings.gemini_api_key, "alt": "sse"},
+                    params={"alt": "sse"},
+                    headers={"x-goog-api-key": settings.gemini_api_key},
                     json=payload,
                 ) as resp:
                     if resp.status_code == 404:
@@ -488,9 +501,10 @@ def _post_json(url: str, headers: dict, payload: dict, timeout: int,
     if resp.status_code != 200:
         raise _http_error(provider, resp.status_code, resp.text)
     try:
-        return resp.json()
+        data = resp.json()
     except ValueError:
         return {}
+    return data if isinstance(data, dict) else {}
 
 
 def test_key(timeout: int = 15):
@@ -538,7 +552,8 @@ def _test_gemini_key(timeout: int):
         with httpx.Client(timeout=timeout, trust_env=False) as client:
             resp = client.get(
                 GEMINI_API_URL,
-                params={"key": settings.gemini_api_key, "pageSize": 1},
+                params={"pageSize": 1},
+                headers={"x-goog-api-key": settings.gemini_api_key},
             )
     except Exception:  # noqa: BLE001 — any transport error, cleanly
         return False, "Couldn't connect to Google — check your internet."
@@ -634,9 +649,11 @@ def _chat_openai_compatible(messages: list, temperature: float,
                       timeout, provider)
     choices = data.get("choices") or []
     content = None
-    if choices:
-        content = ((choices[0] or {}).get("message") or {}).get("content")
-    if content and str(content).strip():
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        message = choices[0].get("message")
+        if isinstance(message, dict):
+            content = message.get("content")
+    if isinstance(content, str) and content.strip():
         return content
     # A 200 with no text is a glitch, not an answer — transient, so the
     # outer chat() retries once (same as Gemini's empty-reply retry).
@@ -674,9 +691,12 @@ def _anthropic_reply_text(data: dict):
     blocks, e.g. tool_use, are ignored — the agent uses plain JSON
     replies, not native tool calls). None when there is no text."""
     blocks = data.get("content") or []
+    if not isinstance(blocks, list):
+        return None
     text = "".join(
         b.get("text", "") for b in blocks
         if isinstance(b, dict) and b.get("type") == "text"
+        and isinstance(b.get("text"), str)
     )
     return text if text.strip() else None
 
@@ -745,21 +765,29 @@ def _gemini_reply_text(data: dict):
     candidate with finishReason SAFETY and no parts, or parts with no text;
     the old code crashed on all of those and killed the whole task.
     """
+    if not isinstance(data, dict):
+        return None, "empty"
     feedback = data.get("promptFeedback") or {}
+    if not isinstance(feedback, dict):
+        feedback = {}
     block = feedback.get("blockReason")
     if block:
         return None, f"blocked: {block}"
     candidates = data.get("candidates") or []
     if not candidates:
         return None, "empty"
-    cand = candidates[0] or {}
-    parts = (cand.get("content") or {}).get("parts") or []
+    cand = candidates[0] if isinstance(candidates[0], dict) else {}
+    content = cand.get("content") or {}
+    parts = content.get("parts") or [] if isinstance(content, dict) else []
+    if not isinstance(parts, list):
+        parts = []
     # Gemini 3 thinking models can put a "thought" part first — the reply
     # text lives in the non-thought parts. (The old code read parts[0] only
     # and called every such reply "empty".)
     text = "".join(
         p.get("text", "") for p in parts
         if isinstance(p, dict) and not p.get("thought")
+        and isinstance(p.get("text"), str)
     )
     if text.strip():
         return text, None
@@ -804,7 +832,7 @@ def _chat_gemini(messages: list, temperature: float, timeout: int) -> str:
     ]
     last_problem = None
     for model in candidates:
-        url = f"{GEMINI_API_URL}/{model}:generateContent"
+        url = f"{GEMINI_API_URL}/{quote(model, safe='')}:generateContent"
         empty_attempts = 0
         while True:
             try:
@@ -814,7 +842,7 @@ def _chat_gemini(messages: list, temperature: float, timeout: int) -> str:
                 with httpx.Client(timeout=timeout, trust_env=False) as client:
                     resp = client.post(
                         url,
-                        params={"key": settings.gemini_api_key},
+                        headers={"x-goog-api-key": settings.gemini_api_key},
                         # First try: the plain prompt. Retry after an empty
                         # reply: the nudged prompt (see nudge_payload above).
                         json=nudge_payload if empty_attempts else payload,
