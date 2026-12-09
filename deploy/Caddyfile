@@ -10,5 +10,6 @@
 #                                  (fallback; the Flutter app still works,
 #                                  but the connection is not encrypted)
 {$DOMAIN} {
+	encode zstd gzip
 	reverse_proxy linda:8000
 }
