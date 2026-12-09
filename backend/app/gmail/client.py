@@ -84,7 +84,11 @@ def get_credentials():
         except Exception as e:  # noqa: BLE001 — refresh can fail
             logger.warning("Gmail token refresh failed: %s", e)
             return None
-        TOKEN_PATH.write_text(creds.to_json())
+        TOKEN_PATH.write_text(creds.to_json(), encoding="utf-8")
+        try:
+            TOKEN_PATH.chmod(0o600)
+        except OSError:
+            pass
         return creds
     return None
 
@@ -124,17 +128,23 @@ def _strip_html(text: str) -> str:
     return text.strip()
 
 
-def _walk_parts(payload: dict, plain: list, html_parts: list):
+def _walk_parts(payload: dict, plain: list, html_parts: list, depth=0):
     """Collect text/plain and text/html bodies from a (possibly nested)
     MIME payload. Attachments are ignored — we only need readable text."""
+    if depth > 10 or not isinstance(payload, dict):
+        return
     mime = payload.get("mimeType", "")
     body = payload.get("body", {}) or {}
+    if not isinstance(body, dict):
+        body = {}
     if mime == "text/plain":
         plain.append(_decode_body(body.get("data", "")))
     elif mime == "text/html":
         html_parts.append(_decode_body(body.get("data", "")))
-    for part in payload.get("parts", []) or []:
-        _walk_parts(part, plain, html_parts)
+    parts = payload.get("parts", []) or []
+    if isinstance(parts, list):
+        for part in parts[:50]:
+            _walk_parts(part, plain, html_parts, depth + 1)
 
 
 def parse_message(raw: dict) -> dict:
@@ -144,8 +154,11 @@ def parse_message(raw: dict) -> dict:
     message becomes an empty-body entry instead of crashing the search."""
     headers = {}
     try:
-        for h in raw.get("payload", {}).get("headers", []) or []:
-            headers[h.get("name", "").lower()] = h.get("value", "")
+        payload = raw.get("payload", {}) or {}
+        for h in payload.get("headers", []) or []:
+            if isinstance(h, dict):
+                headers[str(h.get("name", "")).lower()] = str(
+                    h.get("value", ""))
     except Exception:  # noqa: BLE001 — headers are best-effort
         pass
     plain, html_parts = [], []
@@ -178,7 +191,10 @@ def search_messages(service, query: str, max_results: int = 5) -> list:
     """Search the mailbox (Gmail search syntax — e.g. 'from:internshala',
     'newer_than:1d', or plain words) and return parsed messages, newest
     first. `service` is injectable so tests can pass a stub."""
-    max_results = max(1, min(int(max_results), 20))
+    try:
+        max_results = max(1, min(int(max_results), 20))
+    except (TypeError, ValueError):
+        max_results = 5
     try:
         resp = (
             service.users().messages().list(
