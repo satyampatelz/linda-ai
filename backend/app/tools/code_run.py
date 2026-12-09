@@ -22,20 +22,18 @@ def run_python(path: str, timeout: int = DEFAULT_TIMEOUT) -> str:
         raise FileNotFoundError(
             f"File not found: {path} — this file does not exist in the "
             "workspace. Write it first with files_write, then run it.")
+    if target.is_dir():
+        raise ValueError(f"'{path}' is a folder, not a Python file.")
     if target.suffix != ".py":
         raise ValueError("Only .py files can be run.")
+    if timeout <= 0:
+        raise ValueError("Timeout must be a positive number of seconds.")
 
-    try:
-        timeout = int(timeout)
-    except (TypeError, ValueError):
-        timeout = DEFAULT_TIMEOUT
-    timeout = max(1, min(timeout, DEFAULT_TIMEOUT))
     result = subprocess.run(
         [sys.executable, str(target)],
         cwd=str(base),
         capture_output=True,
         text=True,
-        errors="replace",
         timeout=timeout,
     )
     out = result.stdout.strip()
