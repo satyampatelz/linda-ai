@@ -10,7 +10,6 @@ Meta's own rules and loop guards (never a prompt to the user):
   * the brain or the send itself fails (logged, no crash, no retry storm)
 """
 import logging
-import threading
 import time
 
 from .. import brain
@@ -22,8 +21,6 @@ logger = logging.getLogger("linda.messaging.autoreply")
 REPLY_WINDOW_SECONDS = 24 * 3600  # Meta's 24-hour customer-service window
 MAX_REPLIES_PER_HOUR = 30         # loop guard per contact
 MAX_TEXT_LEN = {"whatsapp": 4096, "instagram": 2000}
-_CONTACT_LOCKS = {}
-_CONTACT_LOCKS_GUARD = threading.Lock()
 
 PERSONA_PROMPT = (
     "You are Linda, replying to a friend's WhatsApp/Instagram DM as yourself. "
@@ -80,7 +77,7 @@ def send_reply(platform: str, contact_id: str, text: str) -> str:
 def _clean_reply(text: str, platform: str) -> str:
     """Tidy a brain reply for chat: no code fences, no huge gaps,
     within the platform's length limit."""
-    reply = (text or "").strip()
+    reply = str(text or "").strip()
     if reply.startswith("```") and reply.endswith("```") and len(reply) > 6:
         reply = reply[3:-3].strip()
         if "\n" in reply and reply.split("\n", 1)[0].strip().lower() in (
@@ -106,14 +103,9 @@ def handle_incoming(platform: str, message_id: str, contact_id: str,
     """
     chat_fn = chat_fn or brain.chat
     send_fn = send_fn or send_reply
-    with _CONTACT_LOCKS_GUARD:
-        lock = _CONTACT_LOCKS.setdefault((platform, contact_id), threading.Lock())
     try:
-        # Serialize one contact so the rate-limit check and the
-        # recorded reply cannot race past the hourly cap.
-        with lock:
-            return _handle(platform, message_id, contact_id, text, timestamp,
-                           chat_fn, send_fn)
+        return _handle(platform, message_id, contact_id, text, timestamp,
+                       chat_fn, send_fn)
     except Exception:  # noqa: BLE001 — the webhook must never crash
         logger.exception("Auto-reply failed for %s message %s",
                          platform, message_id)
@@ -133,7 +125,14 @@ def _handle(platform, message_id, contact_id, text, timestamp,
     # 24-hour window: measured from the contact's LAST inbound message
     # (this one, or a newer one we already recorded).
     now = time.time()
-    msg_ts = timestamp or now
+    try:
+        msg_ts = float(timestamp or now)
+    except (TypeError, ValueError):
+        msg_ts = now
+    # A future-dated (or negative) timestamp must not poison the 24h
+    # window for this contact.
+    if msg_ts > now or msg_ts <= 0:
+        msg_ts = now
     last_in = store.get_last_incoming(platform, contact_id) or 0
     window_start = max(msg_ts, last_in)
     store.update_last_incoming(platform, contact_id, msg_ts)
@@ -148,7 +147,8 @@ def _handle(platform, message_id, contact_id, text, timestamp,
                        platform, message_id, contact_id)
         return {"action": "skipped", "reason": "rate_limited"}
 
-    store.record_message(platform, contact_id, "user", text)
+    store.record_message(platform, contact_id, "user",
+                         str(text or "")[:10000])
     history = store.get_history(platform, contact_id)
     messages = [{"role": "system", "content": PERSONA_PROMPT}] + history
     try:

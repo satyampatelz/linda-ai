@@ -55,12 +55,12 @@ def parse_webhook(payload: dict):
             if not isinstance(text, str) or not text.strip():
                 continue  # attachment-only message (share, sticker, ...)
             sender_obj = event.get("sender")
-            sender = sender_obj.get("id", "") if isinstance(sender_obj, dict) else ""
+            sender = sender_obj.get("id", "") if isinstance(
+                sender_obj, dict) else ""
             mid = msg.get("mid", "")
-            if not isinstance(sender, (str, int)) or not isinstance(mid, (str, int)):
+            if not isinstance(sender, (str, int)) or not isinstance(
+                    mid, (str, int)):
                 continue
-            sender = str(sender)
-            mid = str(mid)
             try:
                 # Instagram timestamps are epoch MILLIseconds.
                 ts = float(event.get("timestamp", 0) or 0) / 1000.0
@@ -68,9 +68,9 @@ def parse_webhook(payload: dict):
                 ts = 0.0
             if sender and mid:
                 messages.append({
-                    "message_id": mid,
-                    "contact_id": sender,
-                    "text": text,
+                    "message_id": str(mid)[:256],
+                    "contact_id": str(sender)[:256],
+                    "text": text[:10000],
                     "timestamp": ts,
                 })
     return messages

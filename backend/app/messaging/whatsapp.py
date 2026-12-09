@@ -53,27 +53,29 @@ def parse_webhook(payload: dict):
                 continue
             if value.get("messaging_product") != "whatsapp":
                 continue
-            raw_messages = value.get("messages")
-            if not isinstance(raw_messages, list):
+            msgs = value.get("messages")
+            if not isinstance(msgs, list):
                 continue
-            for msg in raw_messages:
+            for msg in msgs:
                 if not isinstance(msg, dict) or msg.get("type") != "text":
                     continue
                 text_obj = msg.get("text")
-                body = text_obj.get("body", "") if isinstance(text_obj, dict) else ""
+                body = text_obj.get("body", "") if isinstance(
+                    text_obj, dict) else ""
                 if not isinstance(body, str) or not body.strip():
-                    continue
-                if not isinstance(msg.get("id"), (str, int)) or \
-                        not isinstance(msg.get("from"), (str, int)):
                     continue
                 try:
                     ts = float(msg.get("timestamp", 0) or 0)
                 except (TypeError, ValueError):
                     ts = 0.0
+                mid, sender = msg.get("id", ""), msg.get("from", "")
+                if not isinstance(mid, (str, int)) or not isinstance(
+                        sender, (str, int)):
+                    continue
                 messages.append({
-                    "message_id": str(msg.get("id", "")),
-                    "contact_id": str(msg.get("from", "")),
-                    "text": body,
+                    "message_id": str(mid)[:256],
+                    "contact_id": str(sender)[:256],
+                    "text": body[:10000],
                     "timestamp": ts,
                 })
     # Drop anything without an id or sender — dedupe needs both.

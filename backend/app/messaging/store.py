@@ -11,58 +11,37 @@ Same database as the rest of Linda (data/satyam.db), four tables:
                    auto-replying when the user says so in chat.
 """
 import sqlite3
-import threading
 from datetime import datetime, timedelta, timezone
 
-from ..memory import DB_PATH
+from .. import memory as _memory
 
 HISTORY_LIMIT = 10      # turns of context the brain sees per contact
 HISTORY_KEEP = 50       # turns kept per contact before pruning
-_INIT_LOCK = threading.RLock()
 
 
 def _conn():
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    # Resolve the path live (memory.DB_PATH) so both stores always
+    # share one database file; busy_timeout for concurrent writers.
+    conn = sqlite3.connect(_memory.DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 
+_INITIALISED = set()
+
+
 def init_db():
-    with _INIT_LOCK:
-        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _init_db_locked()
-
-
-def _init_db_locked():
+    key = str(_memory.DB_PATH)
+    if key in _INITIALISED and _memory.DB_PATH.exists():
+        return
     with _conn() as conn:
         conn.execute(
             """CREATE TABLE IF NOT EXISTS msg_seen (
-                   message_id TEXT NOT NULL,
+                   message_id TEXT PRIMARY KEY,
                    platform TEXT NOT NULL,
-                   received_at TEXT NOT NULL,
-                   PRIMARY KEY (platform, message_id))"""
+                   received_at TEXT NOT NULL)"""
         )
-        # Older databases keyed dedupe by message_id alone, so the
-        # same id arriving on the other platform was dropped as a
-        # duplicate. Migrate in place, preserving every seen row.
-        pk_cols = [r[1] for r in sorted(
-            (r for r in conn.execute("PRAGMA table_info(msg_seen)") if r[5]),
-            key=lambda r: r[5])]
-        if pk_cols != ["platform", "message_id"]:
-            conn.execute("ALTER TABLE msg_seen RENAME TO msg_seen_legacy")
-            conn.execute(
-                """CREATE TABLE msg_seen (
-                       message_id TEXT NOT NULL,
-                       platform TEXT NOT NULL,
-                       received_at TEXT NOT NULL,
-                       PRIMARY KEY (platform, message_id))""")
-            conn.execute(
-                """INSERT OR IGNORE INTO msg_seen
-                       (message_id, platform, received_at)
-                   SELECT message_id, platform, received_at
-                   FROM msg_seen_legacy""")
-            conn.execute("DROP TABLE msg_seen_legacy")
         conn.execute(
             """CREATE TABLE IF NOT EXISTS msg_history (
                    id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -93,6 +72,31 @@ def _init_db_locked():
         )
 
 
+        # Migration: msg_seen used to key on message_id alone, so the
+        # same id on WhatsApp and Instagram deduped against each
+        # other. Rebuild with a (platform, message_id) key.
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(msg_seen)")]
+        pk = [r[1] for r in conn.execute("PRAGMA table_info(msg_seen)")
+              if r[5]]
+        if cols and pk != ["platform", "message_id"]:
+            conn.execute(
+                """CREATE TABLE msg_seen_new (
+                       platform TEXT NOT NULL,
+                       message_id TEXT NOT NULL,
+                       received_at TEXT NOT NULL,
+                       PRIMARY KEY (platform, message_id))""")
+            conn.execute(
+                "INSERT OR IGNORE INTO msg_seen_new"
+                "(platform, message_id, received_at) "
+                "SELECT platform, message_id, received_at FROM msg_seen")
+            conn.execute("DROP TABLE msg_seen")
+            conn.execute("ALTER TABLE msg_seen_new RENAME TO msg_seen")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_msg_history_contact "
+            "ON msg_history(platform, contact_id, id)")
+    _INITIALISED.add(key)
+
+
 def _now_iso():
     return datetime.now(timezone.utc).isoformat()
 
@@ -105,10 +109,16 @@ def mark_message_seen(platform: str, message_id: str) -> bool:
     on the same id can't both win."""
     init_db()
     with _conn() as conn:
+        # Dedupe rows older than 30 days can never be redelivered by
+        # Meta — prune so the table stays bounded.
+        cutoff = (datetime.now(timezone.utc)
+                  - timedelta(days=30)).isoformat()
+        conn.execute("DELETE FROM msg_seen WHERE received_at < ?",
+                     (cutoff,))
         cur = conn.execute(
-            "INSERT OR IGNORE INTO msg_seen(message_id, platform, received_at)"
+            "INSERT OR IGNORE INTO msg_seen(platform, message_id, received_at)"
             " VALUES(?,?,?)",
-            (message_id, platform, _now_iso()),
+            (platform, str(message_id)[:256], _now_iso()),
         )
         return cur.rowcount == 1
 
@@ -120,7 +130,8 @@ def record_message(platform: str, contact_id: str, role: str, text: str):
         conn.execute(
             "INSERT INTO msg_history(platform, contact_id, role, text, created_at)"
             " VALUES(?,?,?,?,?)",
-            (platform, contact_id, role, text, _now_iso()),
+            (platform, str(contact_id)[:256], role,
+             str(text or "")[:10000], _now_iso()),
         )
         # Prune: keep the last HISTORY_KEEP turns per contact so the
         # table stays small forever.

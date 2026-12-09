@@ -20,6 +20,7 @@ dedupe table makes a retry harmless anyway.
 """
 import json
 import logging
+import secrets
 import threading
 
 from fastapi import APIRouter, Request
@@ -62,7 +63,8 @@ async def _verify(request: Request, platform: str):
     token = request.query_params.get("hub.verify_token")
     challenge = request.query_params.get("hub.challenge")
     expected = _verify_token(platform)
-    if mode == "subscribe" and expected and token == expected and challenge:
+    if (mode == "subscribe" and expected and token
+            and secrets.compare_digest(token, expected) and challenge):
         logger.info("%s webhook verified", platform)
         return PlainTextResponse(challenge)
     logger.warning("%s webhook verification failed (mode=%s)", platform, mode)
@@ -70,8 +72,14 @@ async def _verify(request: Request, platform: str):
                         content={"detail": "Webhook verification failed."})
 
 
+MAX_WEBHOOK_BYTES = 1024 * 1024
+
+
 async def _receive(request: Request, platform: str):
     raw = await request.body()
+    if len(raw) > MAX_WEBHOOK_BYTES:
+        return JSONResponse(status_code=413,
+                            content={"detail": "Webhook body too large."})
     secret = _app_secret(platform)
     if secret:
         sig = request.headers.get("X-Hub-Signature-256")
@@ -88,9 +96,16 @@ async def _receive(request: Request, platform: str):
     except (ValueError, UnicodeDecodeError):
         return JSONResponse(status_code=400,
                             content={"detail": "Webhook body is not JSON."})
+    if not isinstance(payload, dict):
+        return {"ok": True}  # malformed shape — ack, never 500 to Meta
     parser = (whatsapp.parse_webhook if platform == "whatsapp"
               else instagram.parse_webhook)
-    for message in parser(payload):
+    try:
+        messages = parser(payload)
+    except Exception:  # noqa: BLE001 — a parser surprise must not 500
+        logger.exception("%s webhook parse failed", platform)
+        return {"ok": True}
+    for message in messages[:20]:
         _dispatch(platform, message)
     return {"ok": True}
 
