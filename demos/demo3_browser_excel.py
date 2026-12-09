@@ -13,6 +13,7 @@ with 5 key points in the workspace."
 """
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -26,7 +27,7 @@ from backend.app.tools import browser_tool
 
 def main() -> None:
     topic = sys.argv[1] if len(sys.argv) > 1 else "Machine Learning"
-    url = "https://en.wikipedia.org/wiki/" + topic.replace(" ", "_")
+    url = "https://en.wikipedia.org/wiki/" + quote(topic.replace(" ", "_"))
 
     print(f"[1/4] Opening in the browser: {url}")
     print("      " + browser_tool.browser_open(url))
@@ -59,6 +60,7 @@ def main() -> None:
         row += 1
     ws.column_dimensions["A"].width = 120
 
+    settings.workspace_dir.mkdir(parents=True, exist_ok=True)
     out = settings.workspace_dir / f"{topic.replace(' ', '_')}_report.xlsx"
     wb.save(out)
     print(f"      Report saved: {out}")
