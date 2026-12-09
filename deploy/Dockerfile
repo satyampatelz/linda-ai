@@ -5,12 +5,13 @@
 # the deploy/ folder — see deploy.sh and ORACLE_GUIDE.md.
 #
 # The cloud VM has no GPU and no screen, so:
-#   * the brain is Gemini's free tier (MODEL_PROVIDER=gemini in .env)
+#   * the brain is an online API (MODEL_PROVIDER + your key in .env)
 #   * the browser runs headless (BROWSER_HEADLESS=true in compose)
 # Everything else works exactly like the laptop version.
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1
 
 WORKDIR /app
