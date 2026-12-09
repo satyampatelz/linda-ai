@@ -123,53 +123,33 @@
   // sent nowhere except this server. On a laptop server (no token set)
   // this does nothing at all — no prompt, no header.
   var TOKEN_KEY = "linda_api_token";
-  var tokenPromptPromise = null;
+  var tokenAsked = false;
   function getToken() { try { return localStorage.getItem(TOKEN_KEY) || ""; } catch (e) { return ""; } }
   function setToken(t) { try { localStorage.setItem(TOKEN_KEY, t || ""); } catch (e) {} }
-  function promptForToken() {
-    if (!tokenPromptPromise) {
-      tokenPromptPromise = Promise.resolve().then(function () {
-        var t = window.prompt("This server needs an API token (set as API_TOKEN in the server's .env). Enter the token:");
-        if (t && t.trim()) {
-          setToken(t.trim());
-          return true;
-        }
-        return false;
-      }).then(function (ok) {
-        tokenPromptPromise = null;
-        return ok;
-      });
-    }
-    return tokenPromptPromise;
-  }
 
-  function apiFetch(url, options, retried) {
+  function apiFetch(url, options) {
     options = options || {};
     var headers = {};
     var k;
     for (k in options.headers) headers[k] = options.headers[k];
-    var sameOrigin = true;
-    try { sameOrigin = new URL(url, window.location.href).origin === window.location.origin; } catch (e) { sameOrigin = false; }
-    var token = sameOrigin ? getToken() : "";
+    var token = getToken();
     if (token) headers["Authorization"] = "Bearer " + token;
-    var opts = {};
-    for (k in options) opts[k] = options[k];
-    opts.headers = headers;
-    return fetch(url, opts).then(function (resp) {
-      if (resp.status === 401 && sameOrigin && !retried) {
-        return promptForToken().then(function (ok) {
-          return ok ? apiFetch(url, options, true) : resp;
-        });
+    options.headers = headers;
+    return fetch(url, options).then(function (resp) {
+      if (resp.status === 401 && !tokenAsked) {
+        tokenAsked = true; // one prompt max per page load
+        var t = window.prompt("This server needs an API token (set as API_TOKEN in the server's .env). Enter the token:");
+        if (t && t.trim()) {
+          setToken(t.trim());
+          return apiFetch(url, options); // retry once with the new token
+        }
       }
       return resp;
     });
   }
 
   var currentTaskId = null;
-  var sendInFlight = false; // POST /chat started, task id not back yet
   var pollTimer = null;
-  var historyLoadSeq = 0; // only the newest history load may render
-  var conversationsLoadSeq = 0;
   var renderedSteps = 0;
   var lastShotUrl = "";
   var liveShotObjectUrl = "";
@@ -195,9 +175,7 @@
     return String(s)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
+      .replace(/>/g, "&gt;");
   }
 
   function scrollChat() {
@@ -348,9 +326,6 @@
     // Agent messages also get a retry button — hidden unless the reply
     // is an error (unhidden at finish/history time for error replies).
     if (role === "agent") attachRetryButton(msg, bubble);
-    // Agent messages also get a resume button — hidden unless the reply
-    // is a stopped task (unhidden at finish time for stopped replies).
-    if (role === "agent") attachResumeButton(msg, bubble);
     // HH:MM under the bubble — the stored time for history messages,
     // render time for fresh ones.
     var timeEl = document.createElement("div");
@@ -795,54 +770,6 @@
     return btn;
   }
 
-  // ---- Resume button on stopped agent replies ----
-  // Same badge family as the retry button; hidden unless the reply
-  // is a stopped task. Resumes the task from where it stopped
-  // (POST /tasks/{id}/resume) instead of starting over — the same
-  // bubble keeps polling, so the continued work appears right here.
-  var RESUME_SVG = '<svg class="voice-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M7 5 l10 7 -10 7 z" fill="none" stroke="url(#voiceGrad)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-
-  function attachResumeButton(msgEl, bubbleEl) {
-    var btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "resume-btn hidden";
-    btn.innerHTML = RESUME_SVG;
-    btn.title = "Resume";
-    btn.setAttribute("aria-label", "Resume this task");
-    btn.addEventListener("click", function () {
-      if (currentTaskId) {
-        showToast("Wait for the current task to finish, or stop it first.", true);
-        return;
-      }
-      var taskId = btn.dataset.taskId;
-      if (!taskId) return;
-      // Point the polling at this bubble again and restart it.
-      agentBubble = bubbleEl;
-      agentStepLine = bubbleEl.querySelector(".step-line");
-      currentTaskId = taskId;
-      sendBtn.disabled = true;
-      stopBtn.classList.remove("hidden");
-      browserStopBtn.textContent = "Stop task";
-      syncBrowserStopBtn();
-      apiFetch("/tasks/" + taskId + "/resume", { method: "POST" })
-        .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
-        .then(function (res) {
-          if (!res.ok) throw new Error((res.d && res.d.detail) || "Couldn't resume the task.");
-          startPolling();
-        })
-        .catch(function (err) {
-          stopPolling();
-          currentTaskId = null;
-          agentBubble = null;
-          sendBtn.disabled = false;
-          stopBtn.classList.add("hidden");
-          showToast(err.message || "Couldn't resume the task.", true);
-        });
-    });
-    msgEl.appendChild(btn);
-    return btn;
-  }
-
   // Premium header: green "Ready" pill + "<Brain> • Online" under the
   // name while the server answers; grey "Offline" when it does not.
   var brandSub = document.getElementById("brandSub");
@@ -881,6 +808,10 @@
     showOfflineBanner();
     scheduleOfflineRetry();
   }
+  // The browser knows the moment connectivity drops/returns — show
+  // the banner then, not at the next 30s health poll.
+  window.addEventListener("offline", markOffline);
+  window.addEventListener("online", function () { refreshHealth(); });
   function scheduleOfflineRetry() {
     if (offlineRetryTimer) return;
     var delay = OFFLINE_BACKOFF[Math.min(offlineRetryStep, OFFLINE_BACKOFF.length - 1)];
@@ -899,7 +830,7 @@
   // ---- Health / status line ----
   function refreshHealth() {
     apiFetch("/health")
-      .then(function (r) { if (!r.ok) throw new Error("health"); return r.json(); })
+      .then(function (r) { return r.json(); })
       .then(function (h) {
         if (h && h.provider_label) brainLabel = h.provider_label;
         markOnline();
@@ -910,23 +841,22 @@
   }
 
   // ---- Modals ----
-  var lastFocusedBeforeModal = null;
+  // Focus moves into the dialog on open and back to the opener on
+  // close, so keyboard/screen-reader users are never stranded.
+  var modalReturnFocus = null;
   function openModal(modal) {
-    if (modal.classList.contains("hidden")) {
-      lastFocusedBeforeModal = document.activeElement;
-    }
+    modalReturnFocus = document.activeElement;
     modal.classList.remove("hidden");
-    var first = modal.querySelector(
-      "button:not([disabled]), input:not([disabled]), " +
-      "select:not([disabled]), textarea:not([disabled]), a[href]");
-    if (first) first.focus();
+    var target = modal.querySelector(
+      "input:not([type=file]), select, textarea, button");
+    if (target) target.focus();
   }
   function closeModal(modal) {
     var wasOpen = !modal.classList.contains("hidden");
     modal.classList.add("hidden");
-    if (wasOpen && lastFocusedBeforeModal &&
-        document.contains(lastFocusedBeforeModal)) {
-      lastFocusedBeforeModal.focus();
+    if (wasOpen && modalReturnFocus && modalReturnFocus.focus) {
+      modalReturnFocus.focus();
+      modalReturnFocus = null;
     }
   }
   function closeAllModals() {
@@ -934,6 +864,7 @@
     closeModal(healthModal);
     closeModal(chatsModal);
     closeModal(activityModal);
+    if (shotLightbox) shotLightbox.classList.add("hidden");
     if (tourModal && !tourModal.classList.contains("hidden")) closeTour();
     if (findBar && !findBar.classList.contains("hidden")) closeFind();
   }
@@ -1017,10 +948,8 @@
   // dropdown fast, Save — and the late fetch would silently put the
   // OLD provider back, so the save wrote the wrong brain).
   var settingsDirty = false;
-  var settingsLoadSeq = 0;
 
   function loadSettings() {
-    var seq = ++settingsLoadSeq;
     settingsMsg.classList.add("hidden");
     setProviderKey.value = "";
     setApiToken.value = getToken();
@@ -1028,22 +957,17 @@
     if (setFontSize) setFontSize.value = getFontSize();
     if (setNotifyFinish) setNotifyFinish.checked = notifyOnFinishEnabled();
     apiFetch("/settings")
-      .then(function (r) {
-        if (!r.ok) throw new Error("settings failed");
-        return r.json();
-      })
+      .then(function (r) { return r.json(); })
       .then(function (s) {
-        if (seq !== settingsLoadSeq) return;
         lastSettings = s;
         if (settingsDirty) return; // user already edited — keep their values
         if (setProvider) setProvider.value = s.provider || "gemini";
         updateProviderFields();
         setApproval.value = s.approval_mode || "auto";
         setBrowser.value = s.browser_headless ? "headless" : "visible";
-        setMaxSteps.value = s.max_agent_steps || 30;
+        setMaxSteps.value = s.max_agent_steps || 15;
       })
       .catch(function () {
-        if (seq !== settingsLoadSeq) return;
         settingsMsg.textContent = "Couldn't load Settings — is the server running?";
         settingsMsg.className = "form-msg error";
       });
@@ -1473,9 +1397,8 @@
     // Individual checks.
     html += "<div class='health-section'>Checks</div>";
     data.checks.forEach(function (c) {
-      var statusCls = ["ok", "fail", "skip"].indexOf(c.status) >= 0 ? c.status : "skip";
-      var icon = HEALTH_ICONS[statusCls] || HEALTH_ICONS.skip;
-      html += "<div class='health-row " + statusCls + "'>" +
+      var icon = HEALTH_ICONS[c.status] || HEALTH_ICONS.skip;
+      html += "<div class='health-row " + c.status + "'>" +
         "<div class='health-head'><span class='health-icon'>" + icon + "</span>" +
         escapeHtml(c.label) + "</div>";
       if (c.detail) html += "<div class='health-detail'>" + escapeHtml(c.detail) + "</div>";
@@ -1547,9 +1470,6 @@
   var browserControlled = false;
   var browserStateTimer = null;
   var browserFrameTimer = null;
-  var browserFrameInFlight = false;
-  var browserStateInFlight = false;
-  var browserPanelSeq = 0;
   var scrollAccum = 0;
   var scrollTimer = null;
 
@@ -1562,18 +1482,10 @@
   }
 
   function fetchBrowserFrame(url) {
-    if (browserFrameInFlight || document.hidden) return;
-    browserFrameInFlight = true;
-    var seq = browserPanelSeq;
     apiFetch(url)
       .then(function (r) { if (!r.ok) throw new Error("shot"); return r.blob(); })
-      .then(function (blob) {
-        if (seq === browserPanelSeq && !browserLive.classList.contains("hidden")) {
-          showBrowserFrame(blob);
-        }
-      })
-      .catch(function () { /* live view is best-effort */ })
-      .then(function () { browserFrameInFlight = false; });
+      .then(showBrowserFrame)
+      .catch(function () { /* live view is best-effort */ });
   }
 
   function refreshBrowserFrame() {
@@ -1601,7 +1513,6 @@
 
   function applyBrowserState(state) {
     if (!state || !state.open) {
-      browserPanelSeq++;
       browserLive.classList.add("hidden");
       stopBrowserFramePolling();
       browserControlled = false;
@@ -1623,13 +1534,10 @@
   }
 
   function pollBrowserState() {
-    if (browserStateInFlight || document.hidden) return;
-    browserStateInFlight = true;
     apiFetch("/browser/state")
       .then(function (r) { if (!r.ok) throw new Error("state"); return r.json(); })
       .then(applyBrowserState)
-      .catch(function () { /* panel state is best-effort */ })
-      .then(function () { browserStateInFlight = false; });
+      .catch(function () { /* panel state is best-effort */ });
   }
 
   function startBrowserPolling() {
@@ -1834,15 +1742,6 @@
         var retryBtn = agentBubble.parentElement.querySelector(".retry-btn");
         if (retryBtn) retryBtn.classList.remove("hidden");
       }
-      // A stopped reply gets a resume button (continues the task from
-      // where it stopped, instead of starting over).
-      if (task.status === "stopped") {
-        var resumeBtn = agentBubble.parentElement.querySelector(".resume-btn");
-        if (resumeBtn) {
-          resumeBtn.dataset.taskId = task.id;
-          resumeBtn.classList.remove("hidden");
-        }
-      }
       if (task.status === "done" && autoSpeakEnabled()) speakText(text, speakBtn);
       // Finished while the tab was in the background? Tell the user.
       notifyTaskFinished(task.status, text);
@@ -1888,28 +1787,20 @@
 
   function pollTask() {
     if (!currentTaskId) return;
-    var taskId = currentTaskId;
-    apiFetch("/tasks/" + taskId)
+    apiFetch("/tasks/" + currentTaskId)
       .then(function (r) {
-        return r.json().then(function (d) {
-          return { ok: r.ok, status: r.status, d: d };
-        });
+        return r.json().then(function (d) { return { ok: r.ok, d: d }; });
       })
       .then(function (res) {
-        if (currentTaskId !== taskId) return; // stale poll
-        if (!res.ok) {
-          if (res.status === 404 || res.status === 401) {
-            finishTaskUI({
-              id: taskId, status: "error", steps: [],
-              error: res.status === 404
-                ? "This task is no longer on the server (it may have restarted). Send the message again."
-                : "The server rejected the API token. Reload and enter the correct token.",
-            });
-            return;
-          }
-          throw new Error("poll failed");
-        }
         var task = res.d;
+        if (!res.ok || !task || !task.status) {
+          // Task gone (server restarted) — finish with an error
+          // instead of polling a 404 forever.
+          finishTaskUI({ status: "error",
+            error: "the task was lost (the server may have restarted). "
+                   + "Send the message again." });
+          return;
+        }
         renderSteps(task.steps);
         renderPartial(task);
 
@@ -1930,7 +1821,6 @@
         }
       })
       .catch(function () {
-        if (currentTaskId !== taskId) return;
         // Transient network hiccup — keep polling, and show the
         // offline banner (the retry loop re-checks /health).
         markOffline();
@@ -1977,8 +1867,7 @@
   // ---- Send a message ----
   function sendMessage(text) {
     text = (text || "").trim();
-    if (!text || currentTaskId || sendInFlight) return;
-    sendInFlight = true;
+    if (!text || currentTaskId) return;
     lastUserText = text; // the retry button re-sends this
     stopSpeaking(); // a new message silences the previous reply
 
@@ -2011,14 +1900,12 @@
         }
         if (res.d.conversation_id) currentConversationId = res.d.conversation_id;
         currentTaskId = res.d.task_id;
-        sendInFlight = false;
         syncBrowserStopBtn();
         startPolling();
       })
       .catch(function (err) {
         stopPolling();
         currentTaskId = null;
-        sendInFlight = false;
         syncBrowserStopBtn();
         markOffline(); // the /chat call itself failed to reach the server
         if (agentBubble) {
@@ -2235,16 +2122,11 @@
   }
 
   function loadChatHistory(conversationId) {
-    var seq = ++historyLoadSeq;
     var url = "/chat/history" +
       (conversationId ? "?conversation_id=" + conversationId : "");
     return apiFetch(url)
-      .then(function (r) {
-        if (!r.ok) throw new Error("history failed");
-        return r.json();
-      })
+      .then(function (r) { return r.json(); })
       .then(function (d) {
-        if (seq !== historyLoadSeq) return; // a newer chat load won
         if (d && d.conversation_id) currentConversationId = d.conversation_id;
         renderHistoryMessages((d && d.messages) || []);
         restoreDraft(); // the open chat's unsent draft comes back
@@ -2339,7 +2221,7 @@
       main.innerHTML =
         '<span class="chat-item-title">' + escapeHtml(c.title || "New chat") + "</span>" +
         '<span class="chat-item-meta">' + escapeHtml(formatChatDate(c.updated_at)) +
-        (Number(c.message_count) ? " · " + Number(c.message_count) + " messages" : "") + "</span>";
+        (c.message_count ? " · " + c.message_count + " messages" : "") + "</span>";
       main.addEventListener("click", function () { openConversation(c.id); });
       var pin = document.createElement("button");
       pin.type = "button";
@@ -2397,11 +2279,9 @@
   }
 
   function loadConversations() {
-    var seq = ++conversationsLoadSeq;
     return apiFetch("/conversations")
-      .then(function (r) { if (!r.ok) throw new Error("conversations"); return r.json(); })
+      .then(function (r) { return r.json(); })
       .then(function (d) {
-        if (seq !== conversationsLoadSeq) return conversations;
         conversations = (d && d.conversations) || [];
         renderChatsList();
         return conversations;
@@ -2414,11 +2294,9 @@
   function searchChats(q) {
     chatSearchQuery = (q || "").trim();
     if (!chatSearchQuery) { loadConversations(); return; }
-    var seq = ++conversationsLoadSeq;
     apiFetch("/conversations/search?q=" + encodeURIComponent(chatSearchQuery))
-      .then(function (r) { if (!r.ok) throw new Error("search"); return r.json(); })
+      .then(function (r) { return r.json(); })
       .then(function (d) {
-        if (seq !== conversationsLoadSeq) return;
         conversations = (d && d.conversations) || [];
         renderChatsList();
       })
@@ -2439,7 +2317,6 @@
       return;
     }
     saveDraftNow(); // keep the old chat's draft under its own id
-    if (draftTimer) { clearTimeout(draftTimer); draftTimer = null; }
     if (editingMsg) { editingMsg = null; editHint.classList.add("hidden"); }
     currentConversationId = id;
     clearChatBubbles();
@@ -2548,20 +2425,17 @@
   }
   function scheduleDraftSave() {
     if (draftTimer) clearTimeout(draftTimer);
-    var key = draftKey();
-    var text = inputEl.value;
-    draftTimer = setTimeout(function () {
-      try { localStorage.setItem(key, text); } catch (e) {}
-    }, 300);
+    draftTimer = setTimeout(saveDraftNow, 300);
   }
   function clearDraft() {
-    if (draftTimer) { clearTimeout(draftTimer); draftTimer = null; }
     try { localStorage.removeItem(draftKey()); } catch (e) {}
   }
   function restoreDraft() {
-    inputEl.value = readDraft();
-    inputEl.style.removeProperty("height");
-    autosizeComposer();
+    var d = readDraft();
+    if (d) {
+      inputEl.value = d;
+      autosizeComposer();
+    }
   }
 
   // Composer grows as you type (up to 120px). The grow logic lives in
@@ -2593,7 +2467,7 @@
 
   // Enter sends, Shift+Enter makes a new line. Textarea grows as you type.
   inputEl.addEventListener("keydown", function (e) {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       form.requestSubmit();
     }
@@ -2602,28 +2476,14 @@
   inputEl.addEventListener("input", scheduleDraftSave);
 
   // ---- Approval buttons (ask mode only) ----
-  var approvalInFlight = false;
   function decide(approve) {
-    if (!currentTaskId || approvalInFlight) return;
-    approvalInFlight = true;
-    var yes = document.getElementById("approveYes");
-    var no = document.getElementById("approveNo");
-    yes.disabled = true;
-    no.disabled = true;
+    if (!currentTaskId) return;
     apiFetch("/tasks/" + currentTaskId + "/approve", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ approve: approve }),
-    }).then(function (r) {
-      if (!r.ok) throw new Error("approval failed");
-      approvalCard.classList.add("hidden");
-    }).catch(function () {
-      showToast("Couldn't record that decision — try again.", true);
-    }).then(function () {
-      approvalInFlight = false;
-      yes.disabled = false;
-      no.disabled = false;
-    });
+    }).catch(function () { /* polling will surface any problem */ });
+    approvalCard.classList.add("hidden");
   }
   document.getElementById("approveYes").addEventListener("click", function () { decide(true); });
   document.getElementById("approveNo").addEventListener("click", function () { decide(false); });

@@ -5,7 +5,7 @@
    /settings, ...) — always goes to the network. Caching API GETs
    once served stale answers (e.g. an empty bookmark list cached at
    first load, shown again after a bookmark was added). */
-var CACHE_NAME = "linda-shell-v34";
+var CACHE_NAME = "linda-shell-v32";
 var SHELL_FILES = [
   "/",
   "/index.html",
@@ -51,9 +51,27 @@ self.addEventListener("fetch", function (event) {
     return;
   }
 
-  // App shell: cache first, fall back to network.
+  // Shell code (html/js/css/manifest): network first so an updated
+  // server is never masked by a stale cached shell, cache as the
+  // offline fallback. Icons: cache first (they rarely change).
+  var isCode = /\.(html|js|css|json)$/.test(url.pathname) ||
+    url.pathname === "/";
+  if (isCode) {
+    event.respondWith(
+      fetch(event.request).then(function (resp) {
+        var copy = resp.clone();
+        caches.open(CACHE_NAME).then(function (cache) {
+          cache.put(event.request, copy);
+        });
+        return resp;
+      }).catch(function () {
+        return caches.match(event.request);
+      })
+    );
+    return;
+  }
   event.respondWith(
-    caches.match(event.request, { ignoreSearch: true }).then(function (cached) {
+    caches.match(event.request).then(function (cached) {
       if (cached) return cached;
       return fetch(event.request);
     })
