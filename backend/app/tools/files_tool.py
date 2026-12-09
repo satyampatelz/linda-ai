@@ -39,11 +39,7 @@ def files_list(path: str = ".") -> str:
         if p.is_dir():
             lines.append(f"[dir]  {p.name}/")
         else:
-            try:
-                size = p.stat().st_size
-            except OSError:
-                size = 0
-            lines.append(f"       {p.name} ({size} bytes)")
+            lines.append(f"       {p.name} ({p.stat().st_size} bytes)")
     return f"Contents of {path}:\n" + "\n".join(lines)
 
 
@@ -63,6 +59,8 @@ def files_read(path: str) -> str:
 def files_write(path: str, content: str) -> str:
     """Write text to a file in the workspace (creates parent folders)."""
     target = _resolve(path)
+    if target.is_dir():
+        raise ValueError(f"'{path}' is a folder, not a file. Use files_list.")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(content, encoding="utf-8")
     return f"Wrote {len(content)} characters to {path}"
@@ -71,6 +69,8 @@ def files_write(path: str, content: str) -> str:
 def files_mkdir(path: str) -> str:
     """Create a folder (and parents) in the workspace."""
     target = _resolve(path)
+    if target.is_file():
+        raise ValueError(f"'{path}' is a file, not a folder.")
     target.mkdir(parents=True, exist_ok=True)
     return f"Folder created: {path}"
 
@@ -78,8 +78,6 @@ def files_mkdir(path: str) -> str:
 def files_delete(path: str) -> str:
     """Delete a file or folder (with contents) from the workspace."""
     target = _resolve(path)
-    if target == settings.workspace_dir.resolve():
-        raise ValueError("Refusing to delete the workspace folder itself.")
     if not target.exists():
         return f"Doesn't exist: {path}"
     if target.is_dir():
