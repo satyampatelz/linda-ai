@@ -27,6 +27,18 @@ internshala:
     fill it itself (browser_fill_otp) — only SMS OTPs and CAPTCHAs need
     the user, in the visible browser.
 
+github:
+  name: "GitHub"
+  base_url: "https://github.com"
+  login_url: "https://github.com/login"
+  notes: >
+    Prefer the git tools (clone/commit/push) for code work — use the
+    browser only for reading pages, issues and pull requests. Never
+    type the user's password: if GitHub asks to sign in, stop and let
+    the user sign in themselves in the visible browser (the profile
+    stays logged in afterwards). Never invent a repository URL —
+    only open or clone a repo the user actually named.
+
 # Example (commented out):
 #
 # seek_iitm:
