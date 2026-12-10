@@ -26,7 +26,7 @@ Then:
 Paste this (put in your own URL):
 > In the workspace, create a Python project called 'hello-linda' — a calculator CLI
 > with tests — then commit it in git and push it to this repo:
-> https://github.com/satyampatelz/hello-linda.git
+> https://github.com/<your-username>/hello-linda.git
 
 **What you'll see:** Live steps — files → git init → commit → push. Then **open the repo on github.com and refresh — the code is live.** This is the moment that will impress your friends the most.
 
@@ -52,5 +52,5 @@ This does the same work directly — browser + Excel, no AI planning.
 - A **free-tier key** (Gemini, Groq or OpenRouter) is plenty for demos. Claude/ChatGPT work too if you already pay for them.
 - The browser now lives **inside the chat panel** — your friends watch it click and type right there. **Take control** lets you drive it yourself mid-demo (logins, CAPTCHAs); Linda waits and continues when you give it back.
 - **You can also show it from your phone** — see "Phone" in the README. Chat from the phone, and the browser runs on the laptop. Your friends will be very impressed by this.
-- A nice extra: tell Linda *"mera naam <your name> hai, yaad rakh lo"*, start a **new chat**, and ask *"mera naam kya hai?"* — she remembers (Settings → "What Linda remembers about you").
+- A nice extra: tell Linda *"remember my name is <your name>"*, start a **new chat**, and ask *"what is my name?"* — she remembers (Settings → "What Linda remembers about you").
 - If something fails, don't panic — the error shows in the live steps, read it and say it again ("try that step again").
