@@ -1,4 +1,4 @@
-# Gmail Setup — Let Linda read your Gmail (v0.8)
+# Gmail Setup — Let Linda read your Gmail
 
 Linda **only reads** your Gmail — it never sends, deletes, or changes mail.
 That lets it do this:
@@ -43,10 +43,10 @@ python -m backend.app.gmail.auth
 14. Google's consent screen will open in the browser. Choose your Gmail account.
     - If Google shows **"This app isn't verified"**: press **Advanced** → **Go to Linda (unsafe)** — this warning appears because you made the app yourself (test mode), it's no problem.
     - Press **Allow** (Gmail read-only permission).
-15. The browser tab will show "The authentication flow has completed". In the terminal you'll see "Done! Token saved: data/token.json".
+15. The browser tab will show "The authentication flow has completed". In the terminal you'll see "Done! Token saved: …/token.json".
 16. That's it! Now say in chat with Linda: **"what's new in my Gmail?"**
 
-The token is saved in `data/token.json` (git-ignored, never goes into the repo/zip). When it expires it refreshes by itself — no need to sign in again. To ever stop access, go to [Google account permissions](https://myaccount.google.com/permissions) and revoke Linda, and delete `data/token.json`.
+The token is saved as `token.json` in Linda's data folder (`~/.linda/data/` — on Windows, `C:\Users\<you>\.linda\data\`; older installs use the app folder's `data/`). It never goes into the repo/zip. When it expires it refreshes by itself — no need to sign in again. To ever stop access, go to [Google account permissions](https://myaccount.google.com/permissions) and revoke Linda, and delete `token.json` from the data folder.
 
 ---
 
@@ -56,9 +56,9 @@ For "Sign in with Google" / "Login with Google" on sites:
 
 1. Run Linda, then say in chat: **"open Google"** (or open the browser yourself — open `google.com` in the visible browser).
 2. **Sign in to Google with your account** (once, yourself — you enter the password, not Linda).
-3. Done. The browser profile stays saved (`data/browser-profile/`) — now on sites like Internshala, pressing "Login with Google" takes you straight in, it won't ask for the password again.
+3. Done. The browser profile stays saved (`browser-profile/` inside Linda's data folder) — now on sites like Internshala, pressing "Login with Google" takes you straight in, it won't ask for the password again.
 
-**On the cloud (Oracle VM):** a VM has no screen, so the first Google login won't work directly there. Easy way: sign in on the laptop, then copy the `data/browser-profile/` folder to the VM (with scp, into `~/linda-ai/data/`). After that, the VM's browser will stay logged in too.
+**On the cloud (Oracle VM):** a VM has no screen, so the first Google login won't work directly there. Easy way: sign in on the laptop, then copy the `browser-profile/` folder from Linda's data folder to the VM's data folder (with scp). After that, the VM's browser will stay logged in too.
 
 ---
 
