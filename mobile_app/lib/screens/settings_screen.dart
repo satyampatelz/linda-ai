@@ -47,7 +47,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _tokenCtrl = TextEditingController();
   final _keyCtrl = TextEditingController();
   final _modelCtrl = TextEditingController();
-  final _maxStepsCtrl = TextEditingController(text: '30');
+  final _maxStepsCtrl = TextEditingController();
   final _memoryKeyCtrl = TextEditingController();
   final _memoryValueCtrl = TextEditingController();
   // No messaging fields (v0.7): WhatsApp/Instagram auto-reply is
@@ -245,12 +245,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   /// Show one provider's saved key/model state in the fields.
-  void _showProvider(String provider, {bool preserveKey = false}) {
+  void _showProvider(String provider) {
     final s = _settings;
     final meta = _providers[provider] ?? _providers['gemini']!;
     setState(() {
       _provider = provider;
-      if (!preserveKey) _keyCtrl.clear();
+      _keyCtrl.clear();
       _keySet = s?.providerKeySet[provider] ?? false;
       _keyMasked = s?.providerKeyMasked[provider] ?? '';
       final savedModel = s?.providerModels[provider] ?? '';
@@ -269,7 +269,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _keySet = s.keySet;
         _keyMasked = s.keyMasked;
         _modelCtrl.text = s.model;
-        _approval = s.approvalMode == 'ask' ? 'ask' : 'auto';
+        _approval = s.approvalMode;
         _browser = s.browserHeadless ? 'headless' : 'visible';
         _maxStepsCtrl.text = s.maxAgentSteps.toString();
         _loading = false;
@@ -333,6 +333,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     // Server connection lives in secure storage on this phone only.
     final config = ServerConfig(baseUrl: url, apiToken: _tokenCtrl.text.trim());
+    await config.save();
+    widget.api.updateConfig(config);
+    widget.onConfigChanged(config);
+
     // The rest goes to the server (same as the PWA). The key/model
     // fields always belong to the selected provider.
     final payload = <String, dynamic>{
@@ -346,9 +350,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       payload['${_provider}_api_key'] = _keyCtrl.text.trim();
     }
     try {
-      await config.save();
-      widget.api.updateConfig(config);
-      widget.onConfigChanged(config);
       await widget.api.updateSettings(payload);
       if (!mounted) return;
       setState(() {
@@ -413,15 +414,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final String pillLabel;
     switch (c.status) {
       case 'connected':
-        pillBg = LindaTheme.isDark(context) ? const Color(0xFF14532D) : const Color(0xFFD1FAE5);
+        pillBg = const Color(0xFFDCFCE7);
         pillFg = LindaTheme.green;
         pillLabel = 'Connected';
       case 'incomplete':
-        pillBg = LindaTheme.isDark(context) ? const Color(0xFF451A03) : const Color(0xFFFEF3C7);
+        pillBg = const Color(0xFFFEF3C7);
         pillFg = LindaTheme.amber;
         pillLabel = 'Setup incomplete';
       default:
-        pillBg = LindaTheme.isDark(context) ? const Color(0xFF0A2E22) : const Color(0xFFEEF8F1);
+        pillBg = const Color(0xFFF1F5F9);
         pillFg = LindaTheme.mutedFor(context);
         pillLabel = 'Not connected';
     }
@@ -434,12 +435,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
         border: Border.all(color: LindaTheme.borderFor(context)),
         boxShadow: const [
           BoxShadow(
-            color: Color(0x14064E3B),
+            color: Color(0x145A6EA0),
             blurRadius: 2,
             offset: Offset(0, 1),
           ),
           BoxShadow(
-            color: Color(0x1F064E3B),
+            color: Color(0x1F5A6EA0),
             blurRadius: 14,
             offset: Offset(0, 4),
           ),
@@ -680,9 +681,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             // Pasting a key pre-fills the provider from its prefix
             // (a bare "sk-..." key is ambiguous and never auto-picks).
             final hint = _detectProviderHint(v.trim());
-            if (hint != null && hint != _provider) {
-              _showProvider(hint, preserveKey: true);
-            }
+            if (hint != null && hint != _provider) _showProvider(hint);
           },
           decoration: InputDecoration(
             hintText: _keySet ? 'Key set: $_keyMasked' : 'No key set yet',
@@ -798,7 +797,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           controller: _memoryKeyCtrl,
           autocorrect: false,
           decoration: const InputDecoration(
-            hintText: 'Name (e.g. name)',
+            hintText: 'Key (e.g. name)',
           ),
         ),
         const SizedBox(height: 8),
@@ -806,7 +805,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           controller: _memoryValueCtrl,
           autocorrect: false,
           decoration: const InputDecoration(
-            hintText: 'Fact (e.g. Satyam)',
+            hintText: 'Fact (e.g. Alex)',
           ),
         ),
         const SizedBox(height: 10),
@@ -896,12 +895,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             margin: const EdgeInsets.only(bottom: 12),
             decoration: BoxDecoration(
               color: _messageIsError
-                  ? (LindaTheme.isDark(context)
-                      ? const Color(0xFF450A0A)
-                      : const Color(0xFFFEE2E2))
-                  : (LindaTheme.isDark(context)
-                      ? const Color(0xFF14532D)
-                      : const Color(0xFFD1FAE5)),
+                  ? const Color(0xFFFEE2E2)
+                  : const Color(0xFFDCFCE7),
               borderRadius: BorderRadius.circular(10),
               border: Border.all(
                 color: _messageIsError
