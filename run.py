@@ -15,12 +15,33 @@ Claude/ChatGPT paid. Easiest free key: aistudio.google.com (no card).
 If no key is set, the server still starts (with a warning) — the
 Status panel in the app will show exactly what to fix.
 """
+import socket
+import sys
+
 import uvicorn
 
 from backend.app.config import PROVIDERS, settings
 
 
+def _port_free(host: str, port: int) -> bool:
+    """True if nothing is already listening on host:port."""
+    probe = socket.socket()
+    try:
+        probe.bind((host, port))
+    except OSError:
+        return False
+    finally:
+        probe.close()
+    return True
+
+
 if __name__ == "__main__":
+    if not _port_free(settings.host, settings.port):
+        print(f"Linda can't start: port {settings.port} is already in use.")
+        print("Linda is probably already running — open "
+              f"http://127.0.0.1:{settings.port} in your browser.")
+        print("To run a second copy, set a different PORT in .env.")
+        sys.exit(1)
     print("Linda is running.")
     print(f"  Laptop: http://127.0.0.1:{settings.port}")
     if settings.host == "0.0.0.0":
