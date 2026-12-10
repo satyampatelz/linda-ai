@@ -76,8 +76,8 @@ server online, API key valid, browser ready. If something is red,
 the panel tells you the fix right under it.
 
 On first run a short **welcome tour** points out the main buttons.
-And try this: tell Linda *"mera naam <your name> hai, yaad rakh lo"*,
-open a **new chat**, and ask *"mera naam kya hai?"* — she remembers
+And try this: tell Linda *"remember my name is <your name>"*,
+open a **new chat**, and ask *"what is my name?"* — she remembers
 across chats. Everything she remembers is listed in Settings →
 **"What Linda remembers about you"**, where you can add or delete
 facts anytime.
@@ -115,12 +115,16 @@ Linda replies in whatever language you use — English, Hindi, Hinglish.
 
 ## Good to know
 
-- **Your data is yours:** chat history lives in the `data/` folder on
-  your laptop. Delete that folder and Linda starts fresh.
+- **Your data is yours:** chat history lives in a per-user folder on
+  your laptop (`~/.linda/data` — on Windows,
+  `C:\Users\<you>\.linda\data`; older installs keep using the app
+  folder's `data/`). Delete that folder and Linda starts fresh.
 - **Never share your `.env` file** — it holds your API key. (It's
   already git-ignored, so it won't be pushed by accident.)
-- **Updates:** download the new ZIP, copy your old `data/` and `.env`
-  into the new folder, run `setup.bat` once, then `run.bat`.
+- **Updates:** download the new ZIP and extract it — your chat
+  history survives on its own (it lives outside the app folder, see
+  above). Copy your old `.env` into the new folder, run
+  `setup.bat` once, then `run.bat`.
 - **More guides:** [DEMO_GUIDE.md](DEMO_GUIDE.md) (things to try),
   [MESSAGING_SETUP.md](MESSAGING_SETUP.md) (WhatsApp/Instagram
   auto-reply), [GMAIL_SETUP.md](GMAIL_SETUP.md) (Gmail + OTP),
