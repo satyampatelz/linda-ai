@@ -1,3 +1,24 @@
+# Delivery Notes — after v0.11.0 (unreleased, Dec 2026)
+
+No version bump since v0.11.0 — these landed as small commits on main:
+
+- **BYOK brain:** five providers in Settings (Gemini, Groq and
+  OpenRouter free tiers; Claude and ChatGPT paid, your own key),
+  with a Test button and the active provider/model shown in the app.
+  Ollama was removed.
+- **Streaming replies** in the PWA and the Flutter app.
+- **Long-term memory:** Settings → "What Linda remembers about you"
+  (list / add / delete); facts carry across chats.
+- **Browser fixes:** concurrent opens and dead-page relaunch fixed;
+  the live panel frame refreshes on open and while idle.
+- **Hardening:** API docs and wildcard CORS removed, input/body caps,
+  strict backup/webhook validation, tool guards against malformed
+  model output, PWA modal Escape/focus and offline-event handling.
+- Cloud/Oracle 24×7 is still **planned, not live** — see
+  `deploy/ORACLE_GUIDE.md`.
+
+---
+
 # Delivery Notes — Linda v0.11.0
 
 Built 28 Nov 2026. Source: `~/workspace/satyam-ai/`.
