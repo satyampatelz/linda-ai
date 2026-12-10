@@ -1,5 +1,5 @@
 @echo off
-REM Linda v0.9 — desktop launcher (Windows).
+REM Linda — desktop launcher (Windows).
 REM The desktop shortcut ("Linda" icon) runs this: it starts the local
 REM server if it is stopped, then opens the chat in its own app window —
 REM no browser tabs or address bar, just like a real app.
@@ -21,6 +21,9 @@ if not defined SERVER_URL (
   ) 2>nul
 )
 if not defined SERVER_URL set "SERVER_URL=http://127.0.0.1:8000"
+REM Drop one trailing slash so "%SERVER_URL%/health" never doubles it
+REM (a server.txt line like http://127.0.0.1:8000/ is a common typo).
+if "!SERVER_URL:~-1!"=="/" set "SERVER_URL=!SERVER_URL:~0,-1!"
 
 REM --- Local server (127.0.0.1 / localhost)? Make sure it is running.
 set "URL_CHECK=!SERVER_URL!"
