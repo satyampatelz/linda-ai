@@ -52,7 +52,7 @@ Setup guide: `MESSAGING_SETUP.md`.
 3. **API token** — only for the cloud server. Enter the same `API_TOKEN`
    that is in the cloud VM's `deploy/.env` here. The laptop server doesn't
    need a token.
-4. Tap **Save settings**. If "● online" shows at the top, you're connected.
+4. Tap **Save settings**. If "● Ready" shows at the top, you're connected.
 
 ## How to build the APK (on a Windows laptop)
 
