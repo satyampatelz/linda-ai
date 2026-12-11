@@ -75,6 +75,14 @@ class ApprovalManager:
 
         with self._lock:
             record = self._pending.pop(approval_id, record)
+            # A decision that landed after event.wait timed out but
+            # before this pop still counts: the agent has not acted on
+            # the timeout yet (it only moves on after request() returns),
+            # so the decision is atomic with the return. Without this,
+            # decide() could return True ("approved") while request()
+            # returned False — a late click approving an action the
+            # agent had already skipped.
+            decided = decided or record.get("decision") is not None
 
         if not decided:
             return False
@@ -94,15 +102,18 @@ class ApprovalManager:
         return None
 
     def decide(self, approval_id: str, approve: bool) -> bool:
-        """Record the user's decision. Returns False if no such approval."""
+        """Record the user's decision. Returns True only when this call
+        actually recorded a fresh decision. False when there is no such
+        approval, or it was already decided (by an earlier click) or
+        cancelled (by Stop) — the caller must not report those as a
+        successful approval."""
         with self._lock:
             rec = self._pending.get(approval_id)
-            if not rec:
+            if not rec or rec.get("decision") is not None:
                 return False
             # Decide under the lock: a Stop-cancel racing an Approve
             # must not flip the decision after the waiter woke.
-            if rec["decision"] is None:
-                rec["decision"] = bool(approve)
+            rec["decision"] = bool(approve)
             event = rec["event"]
         event.set()
         return True

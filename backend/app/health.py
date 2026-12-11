@@ -114,7 +114,15 @@ def check_gemini_key():
     return check_provider_key()
 
 
-def check_git():
+def check_git(repo_dir=None):
+    """Git installed + identity configured. Identity is read as the
+    EFFECTIVE config (repo-local, then global) in the project folder:
+    the old check read --global only, so a user with identity set
+    per-repo (common on shared machines) got a false "not configured"
+    even though git commit worked fine. repo_dir is injectable so
+    tests can point it at a temp repo."""
+    from .config import BASE_DIR
+
     if not shutil.which("git"):
         return _check(
             "git", "Git installed + configured", "fail",
@@ -124,11 +132,13 @@ def check_git():
         )
     try:
         name = subprocess.run(
-            ["git", "config", "--global", "user.name"],
+            ["git", "config", "user.name"],
+            cwd=str(repo_dir or BASE_DIR),
             capture_output=True, text=True, timeout=10,
         ).stdout.strip()
         email = subprocess.run(
-            ["git", "config", "--global", "user.email"],
+            ["git", "config", "user.email"],
+            cwd=str(repo_dir or BASE_DIR),
             capture_output=True, text=True, timeout=10,
         ).stdout.strip()
     except Exception:  # noqa: BLE001
@@ -253,13 +263,27 @@ def check_instagram_autoreply():
 def check_gmail():
     """Gmail read access (v0.8). Optional, so "not set up at all" is a
     skip, not a failure. client_secret present but no token = the user
-    started the setup and did not finish the one-time auth."""
-    from .gmail.client import has_client_secret, is_configured
+    started the setup and did not finish the one-time auth. A token
+    file that exists but doesn't parse (or has no usable credential
+    in it) is a FAIL, not an "ok": the old check only asked whether
+    the file exists, so a corrupt token.json showed "Gmail connected"
+    while every Gmail call failed with "not configured"."""
+    from .gmail.client import (has_client_secret, is_configured,
+                               token_is_usable)
 
     if is_configured():
+        if token_is_usable():
+            return _check(
+                "gmail", "Gmail connected", "ok",
+                "token.json is ready — Linda can read emails.",
+            )
         return _check(
-            "gmail", "Gmail connected", "ok",
-            "token.json is ready — Linda can read emails.",
+            "gmail", "Gmail connected", "fail",
+            "token.json is there, but it is damaged or has no usable "
+            "credential in it — Gmail calls will fail.",
+            "Run the one-time auth again: python -m "
+            "backend.app.gmail.auth — Google's consent screen will "
+            "open, click Allow once. Steps are in GMAIL_SETUP.md.",
         )
     if has_client_secret():
         return _check(
