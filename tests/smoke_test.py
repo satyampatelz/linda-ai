@@ -94,6 +94,88 @@ Covers, without touching any real service:
     task without knowing its id (clean no-op when idle), and the
     three buttons are wired in the served PWA + Flutter panel
 
+  * first-run + robustness audit (Dec 2026): /health reports key_set
+    and the header pill shows "No key" (not "Ready") with no brain
+    key; the Status Model row fails without a key; a dead site is a
+    400 saying the site didn't load (panel reports no page open, and
+    browser_read says so too); the service-worker shell actually
+    refreshes after a server update (no-cache fetch + header, live
+    Playwright check with a marker); a long first reply shows a
+    "Still working…" line after 20s of silence (live, stub brain)
+
+  * deep quality round 1 (Dec 2026): reliability/speed/error-handling —
+    unknown provider is a clean BrainError (not a KeyError); the
+    ~271.9s stream-timeout stall chain is cut to ~2 timeouts (the plain
+    call IS the retry) while non-timeout transients still retry and
+    recover; the agent trims brain history to 22 messages; concurrent
+    init_db on an old-schema DB can't die on duplicate-column
+    migrations; a vanished data dir self-heals; Kaggle calls are
+    timeout-bounded; Meta error bodies that aren't dicts don't raise
+    AttributeError and the URL id is validated; webhook reply threads
+    are semaphore-bounded; Gmail builds with a 30s HTTP timeout;
+    token/file writes are atomic and a corrupt token.json is a clean
+    "not configured"; a failed link-list read can't fail a browser
+    snapshot; an unreadable .env can't kill startup
+  * deep quality round 2 (Dec 2026): PWA + Flutter — a slow
+    /chat/history response for a chat the user already left no longer
+    renders into the new chat (generation guard, both apps); a hidden
+    tab pauses the 1/s browser-state and 30s health polls (live
+    Playwright checks); the browser frame fetch, the Flutter task
+    poll and the Flutter browser-state poll never overlap in flight;
+    pasting a provider key in Flutter Settings no longer wipes it
+    when the provider auto-switches (widget test); the Flutter mic
+    retries init after a denied permission instead of blocking until
+    restart, and tapping another message while one is reading no
+    longer interleaves the two spoken replies
+  * deep quality round 2 (Dec 2026): backend reliability — backup
+    export streams (flat memory on a large synthetic history) and a
+    backup with >1000 chats round-trips (restore caps raised to match
+    what export can produce, with clear "too large" errors); a replace
+    restore of a chat without an id keeps its messages attached; a
+    webhook burst dispatches every message (no silent [:20] loss) and
+    the semaphore slot is claimed before spawning the worker thread
+    (saturated drops are never marked seen, so Meta redelivers);
+    decide() is False for an already-cancelled/timed-out approval and
+    the approve endpoint answers 409 instead of a false "approved";
+    tasks are logged as "running" at creation and orphaned ones are
+    marked "interrupted" at startup; health fails on a corrupt Gmail
+    token and accepts repo-local git identity; saved chat messages are
+    capped at 50k chars; the msg_seen prune has an index
+  * deep quality round 3 (Dec 2026): security audit — a chunked
+    (no Content-Length) body still hits the middleware body caps
+    (413) and a small chunked body still reaches the endpoint intact;
+    /tasks/* joins the capped routes; a find_otp step no longer stores
+    the code, browser_type no longer echoes typed text, and git URLs
+    with embedded credentials are masked in returns, errors, stored
+    args and approval details; file:// can no longer open system
+    files, hidden files/dirs or the token DB (plain local test pages
+    still load); webhook POSTs have a global per-platform rate limit
+    (120/min, 429 past it) so a forged-sender flood can't burn brain
+    quota when no app secret is configured. Audited and deliberately
+    NOT changed: localhost/private-IP browser opens (SSRF — local
+    demos and dev servers live there), unsigned webhooks when no app
+    secret is set (by design, with a warning), cross-origin simple
+    POSTs (FastAPI rejects non-JSON bodies; JSON ones need a preflight
+    that fails with no CORS headers), absolute paths in the git tools
+    (the user's repos live outside the workspace; option injection is
+    blocked), and run_python reading any local file (the agent runs
+    code as the user, by design — the workspace sandbox is for the
+    files_* tools, not executed code). All SQL stays parameterised;
+    LIKE wildcards are escaped in conversation search.
+  * deep quality round 3 (Dec 2026): test flakiness + PWA/Flutter
+    edge cases — the conversations_migration flake (a stray /chat
+    agent thread logging its error reply into the temp DB while
+    DB_PATH was swapped) is fixed by running every DB_PATH-swapping
+    check in a fresh subprocess (--only + check_isolated); a Settings
+    save response no longer wipes edits typed while it was in flight,
+    and a late key-test result no longer shows under a switched
+    provider (both apps — live Playwright checks for the PWA, widget
+    tests for Flutter, including the post-save reload race); a /chat
+    HTTP error (e.g. 401) no longer shows the Offline banner; a
+    backup whose conversations is not an array is refused before the
+    confirm (no more "4 chat(s)"/"undefined chat(s)"); a 200-message
+    chat and a 20,000-character message render without horizontal
+    overflow (live Playwright checks).
 Exit code 0 = all passed (skips are fine, they print SKIP).
 """
 import os
@@ -141,6 +223,47 @@ def check(name, fn):
     else:
         PASSED.append(name)
         print(f"PASS  {name}")
+
+
+def check_isolated(name, fn):
+    """Run one check in a fresh subprocess (see --only below).
+
+    Why: some checks point the shared memory.DB_PATH global at a temp
+    file. POST /chat spawns a daemon agent thread, and when that thread
+    finishes it logs its reply through the CURRENT global DB_PATH —
+    TaskStore.finish() -> _save_agent_message() -> memory.log_message().
+    A thread from an earlier /chat test (e.g. test_chat_history_redaction)
+    can still be running when a DB_PATH-swapping check starts, and its
+    "Error: ..." reply then lands in the temp DB instead of the test
+    DB: conversations_migration failed exactly this way (an extra agent
+    message in legacy.db). Waiting for tasks to drain does not close
+    it — finish() marks the task done BEFORE saving the reply, so a
+    drain sees "done" while the log is still about to happen. A fresh
+    process has no agent threads at all, so the swap is truly isolated.
+    The check itself is unchanged — same function, same assertions —
+    it just runs where no stray thread can reach it."""
+    cmd = [sys.executable, str(Path(__file__).resolve()),
+           "--only", fn.__name__]
+    try:
+        proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
+                              text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        FAILED.append(name)
+        print(f"FAIL  {name}: isolated run timed out after 300s")
+        return
+    if proc.returncode == 0:
+        PASSED.append(name)
+        print(f"PASS  {name} (isolated subprocess)")
+    elif proc.returncode == 2:
+        SKIPPED.append(name)
+        print(f"SKIP  {name} (isolated subprocess)")
+    else:
+        FAILED.append(name)
+        print(f"FAIL  {name}: isolated run exited {proc.returncode}")
+        tail = "\n".join(
+            (proc.stdout + proc.stderr).splitlines()[-25:])
+        if tail:
+            print(tail)
 
 
 def skip(name, reason):
@@ -3723,6 +3846,665 @@ def test_pwa_composer_resets():
             proc.kill()
 
 
+def _live_server_port():
+    """A free port for a throwaway live server (run.py subprocess)."""
+    import socket
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+def _wait_for_live_server(base, timeout=30):
+    import urllib.request
+
+    deadline = time.time() + timeout
+    while True:
+        try:
+            urllib.request.urlopen(base + "/health", timeout=1)
+            return
+        except Exception:  # noqa: BLE001 — server not up yet
+            if time.time() > deadline:
+                raise AssertionError("test server did not come up")
+            time.sleep(0.5)
+
+
+def test_pwa_history_race():
+    """Switching chats fast must not mix transcripts: a slow
+    /chat/history response for the chat the user already left used to
+    render into the new chat (both transcripts visible at once — and
+    the retry button then re-sent the WRONG chat's last message).
+    Playwright, live server; chat A's history is delayed 2.5s while
+    the user switches A -> B. (async API: a blocking sleep in a sync
+    route handler would stall the driver; service_workers="block":
+    requests served through the service worker bypass page.route.)"""
+    import asyncio
+    import re
+
+    from backend.app import memory as mem
+
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError as e:
+        skip("history race test", f"Playwright not installed here: {e}")
+
+    a_id = mem.create_conversation("Chat AAA")
+    mem.log_message("user", "AAA-marker-question", conversation_id=a_id)
+    mem.log_message("agent", "AAA-marker-answer", conversation_id=a_id)
+    b_id = mem.create_conversation("Chat BBB")
+    mem.log_message("user", "BBB-marker-question", conversation_id=b_id)
+    mem.log_message("agent", "BBB-marker-answer", conversation_id=b_id)
+
+    port = _live_server_port()
+    env = dict(os.environ)
+    env["PORT"] = str(port)
+    proc = subprocess.Popen(
+        [sys.executable, "run.py"], cwd=ROOT, env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        base = f"http://127.0.0.1:{port}"
+        _wait_for_live_server(base)
+
+        async def _run():
+            async with async_playwright() as p:
+                browser = await p.chromium.launch()
+                ctx = await browser.new_context(
+                    service_workers="block",
+                    viewport={"width": 390, "height": 844})
+                page = await ctx.new_page()
+
+                async def delayed(route):
+                    await asyncio.sleep(2.5)
+                    await route.continue_()
+
+                await page.route(
+                    re.compile(r"conversation_id=%d" % a_id), delayed)
+                await page.goto(base + "/", wait_until="load")
+                await page.wait_for_timeout(1200)
+                if await page.locator("#healthModal:not(.hidden)").count():
+                    await page.locator("#healthClose").click()
+                    await page.wait_for_timeout(300)
+                await page.locator("#chatsBtn").click()
+                await page.wait_for_timeout(300)
+                await page.locator(".chat-item",
+                                   has_text="Chat AAA").click()
+                await page.wait_for_timeout(200)
+                await page.locator("#chatsBtn").click()
+                await page.wait_for_timeout(300)
+                await page.locator(".chat-item",
+                                   has_text="Chat BBB").click()
+                # A's delayed response lands inside this window,
+                # after B already rendered.
+                await page.wait_for_timeout(3500)
+                text = await page.locator("#messages").inner_text()
+                await browser.close()
+                assert "BBB-marker-answer" in text, text[-300:]
+                assert "AAA-marker-answer" not in text, text[-300:]
+
+        try:
+            asyncio.run(_run())
+        except Exception as e:  # noqa: BLE001
+            if _skip_if_no_chromium(e):
+                return
+            raise
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def test_pwa_settings_save_keeps_edits():
+    """A Settings save response must not wipe edits made while the
+    save was in flight: switch provider + type a model/key during a
+    slow save, and the fields keep the new values (the late reply
+    used to reset the model to the saved default and clear the key).
+    Playwright, live server; async API so the route delay does not
+    stall the driver (see test_pwa_history_race)."""
+    import asyncio
+    import json as _json
+    import urllib.request
+
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError as e:
+        skip("settings save test", f"Playwright not installed here: {e}")
+
+    port = _live_server_port()
+    env = dict(os.environ)
+    env["PORT"] = str(port)
+    proc = subprocess.Popen(
+        [sys.executable, "run.py"], cwd=ROOT, env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        base = f"http://127.0.0.1:{port}"
+        _wait_for_live_server(base)
+
+        async def _run():
+            async with async_playwright() as p:
+                browser = await p.chromium.launch()
+                ctx = await browser.new_context(
+                    service_workers="block",
+                    viewport={"width": 390, "height": 844})
+                page = await ctx.new_page()
+
+                async def delayed(route):
+                    if route.request.method == "POST":
+                        await asyncio.sleep(2)
+                    await route.continue_()
+
+                await page.route("**/settings", delayed)
+                await page.goto(base + "/", wait_until="load")
+                await page.wait_for_timeout(1000)
+                if await page.locator("#healthModal:not(.hidden)").count():
+                    await page.locator("#healthClose").click()
+                    await page.wait_for_timeout(300)
+                await page.locator("#settingsBtn").click()
+                await page.wait_for_timeout(600)
+                await page.locator("#setProvider").select_option("gemini")
+                await page.evaluate(
+                    "document.getElementById('settingsSave').click()")
+                await asyncio.sleep(0.3)
+                # Edits while the save is still in flight.
+                await page.evaluate("""() => {
+                  const sel = document.getElementById('setProvider');
+                  sel.value = 'groq';
+                  sel.dispatchEvent(new Event('change', {bubbles: true}));
+                  const model = document.getElementById('setProviderModel');
+                  model.value = 'llama-test-model-xyz';
+                  model.dispatchEvent(new Event('input', {bubbles: true}));
+                  const key = document.getElementById('setProviderKey');
+                  key.value = 'gsk_testkey123';
+                  key.dispatchEvent(new Event('input', {bubbles: true}));
+                }""")
+                await asyncio.sleep(3)
+                fields = await page.evaluate("""() => ({
+                  provider: document.getElementById('setProvider').value,
+                  model: document.getElementById('setProviderModel').value,
+                  key: document.getElementById('setProviderKey').value })""")
+                await browser.close()
+                assert fields["provider"] == "groq", fields
+                assert fields["model"] == "llama-test-model-xyz", fields
+                assert fields["key"] == "gsk_testkey123", fields
+
+        try:
+            asyncio.run(_run())
+        except Exception as e:  # noqa: BLE001
+            if _skip_if_no_chromium(e):
+                return
+            raise
+        # The save itself wrote the provider selected at click time.
+        with urllib.request.urlopen(base + "/settings", timeout=5) as r:
+            saved = _json.loads(r.read().decode())
+        assert saved.get("provider") == "gemini", saved
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def test_pwa_test_key_stale_result_dropped():
+    """Switching provider while a key test runs must drop the late
+    result: a Gemini verdict shown under the Groq fields answers a
+    question nobody asked. Playwright, live server; async API."""
+    import asyncio
+
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError as e:
+        skip("test key test", f"Playwright not installed here: {e}")
+
+    port = _live_server_port()
+    env = dict(os.environ)
+    env["PORT"] = str(port)
+    proc = subprocess.Popen(
+        [sys.executable, "run.py"], cwd=ROOT, env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        base = f"http://127.0.0.1:{port}"
+        _wait_for_live_server(base)
+
+        async def _run():
+            async with async_playwright() as p:
+                browser = await p.chromium.launch()
+                ctx = await browser.new_context(
+                    service_workers="block",
+                    viewport={"width": 390, "height": 844})
+                page = await ctx.new_page()
+
+                async def delayed(route):
+                    if route.request.method == "POST":
+                        await asyncio.sleep(2)
+                    await route.continue_()
+
+                await page.route("**/settings/test-provider", delayed)
+                await page.goto(base + "/", wait_until="load")
+                await page.wait_for_timeout(1000)
+                if await page.locator("#healthModal:not(.hidden)").count():
+                    await page.locator("#healthClose").click()
+                    await page.wait_for_timeout(300)
+                await page.locator("#settingsBtn").click()
+                await page.wait_for_timeout(600)
+                await page.locator("#setProvider").select_option("gemini")
+                await page.evaluate(
+                    "document.getElementById('testProviderBtn').click()")
+                await asyncio.sleep(0.3)
+                await page.locator("#setProvider").select_option("groq")
+                await asyncio.sleep(3)
+                hidden = await page.evaluate(
+                    "document.getElementById('testProviderMsg')"
+                    ".classList.contains('hidden')")
+                text = await page.locator("#testProviderMsg").inner_text()
+                await browser.close()
+                assert hidden, text
+                assert text.strip() == "", text
+
+        try:
+            asyncio.run(_run())
+        except Exception as e:  # noqa: BLE001
+            if _skip_if_no_chromium(e):
+                return
+            raise
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def test_pwa_chat_http_error_not_offline():
+    """A /chat that answers 401 (wrong API token) must not show the
+    Offline banner: the server is up and the bubble already says the
+    token is wrong. Playwright, live server started with
+    API_TOKEN=secret123; the browser carries a wrong token."""
+    import asyncio
+    import urllib.request
+
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError as e:
+        skip("auth offline test", f"Playwright not installed here: {e}")
+
+    port = _live_server_port()
+    env = dict(os.environ)
+    env["PORT"] = str(port)
+    env["API_TOKEN"] = "secret123"
+    proc = subprocess.Popen(
+        [sys.executable, "run.py"], cwd=ROOT, env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        base = f"http://127.0.0.1:{port}"
+        _wait_for_live_server(base)
+
+        async def _run():
+            async with async_playwright() as p:
+                browser = await p.chromium.launch()
+                ctx = await browser.new_context(
+                    service_workers="block",
+                    viewport={"width": 390, "height": 844})
+                page = await ctx.new_page()
+
+                async def _dismiss(dialog):
+                    await dialog.dismiss()
+
+                # The 401 prompts for a token once per page load.
+                page.on("dialog", _dismiss)
+                await page.add_init_script(
+                    "localStorage.setItem('linda_api_token',"
+                    " 'wrong-token')")
+                await page.goto(base + "/", wait_until="load")
+                await page.wait_for_timeout(1000)
+                if await page.locator("#healthModal:not(.hidden)").count():
+                    await page.locator("#healthClose").click()
+                    await page.wait_for_timeout(300)
+                await page.locator("#input").fill("hello with wrong token")
+                await page.locator("#sendBtn").click()
+                await page.wait_for_timeout(1500)
+                banner = await page.locator(
+                    "#offlineBanner").is_visible()
+                pill = await page.locator("#statusPill").inner_text()
+                bubble = await page.locator(
+                    "#messages .bubble").last.inner_text()
+                await browser.close()
+                assert not banner, pill
+                assert "Offline" not in pill, pill
+                assert "token" in bubble.lower(), bubble
+
+        try:
+            asyncio.run(_run())
+        except Exception as e:  # noqa: BLE001
+            if _skip_if_no_chromium(e):
+                return
+            raise
+        # Proof the server was up the whole time: /health answers.
+        with urllib.request.urlopen(base + "/health", timeout=5) as r:
+            assert r.status == 200
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def test_pwa_restore_rejects_nonarray_conversations():
+    """A backup whose conversations is not an array must be refused
+    in the UI before any confirm: the confirm used to quote a bogus
+    count ("4 chat(s)" for a string, "undefined chat(s)" for a
+    number) before the server rejected the file anyway. Playwright,
+    live server; async API."""
+    import asyncio
+    import json as _json
+
+    from backend.app import memory as mem
+
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError as e:
+        skip("restore test", f"Playwright not installed here: {e}")
+
+    before = len(mem.list_conversations())
+    # Seed one chat first: opening the PWA with zero chats makes the
+    # server create one on load, which would move the count below.
+    if before == 0:
+        mem.create_conversation("restore probe chat")
+        before = 1
+    bad = TMP / "weird-restore.json"
+    bad.write_text(_json.dumps(
+        {"app": "linda", "version": 1, "conversations": "oops"}))
+
+    port = _live_server_port()
+    env = dict(os.environ)
+    env["PORT"] = str(port)
+    proc = subprocess.Popen(
+        [sys.executable, "run.py"], cwd=ROOT, env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        base = f"http://127.0.0.1:{port}"
+        _wait_for_live_server(base)
+
+        async def _run():
+            async with async_playwright() as p:
+                browser = await p.chromium.launch()
+                ctx = await browser.new_context(
+                    service_workers="block",
+                    viewport={"width": 390, "height": 844})
+                page = await ctx.new_page()
+                dialogs = []
+
+                async def _on_dialog(dialog):
+                    dialogs.append(dialog.message)
+                    await dialog.accept()
+
+                page.on("dialog", _on_dialog)
+                await page.goto(base + "/", wait_until="load")
+                await page.wait_for_timeout(1000)
+                if await page.locator("#healthModal:not(.hidden)").count():
+                    await page.locator("#healthClose").click()
+                    await page.wait_for_timeout(300)
+                await page.locator("#settingsBtn").click()
+                await page.wait_for_timeout(500)
+                await page.set_input_files("#backupFileInput", str(bad))
+                await page.wait_for_timeout(1200)
+                msg = await page.locator("#backupMsg").inner_text()
+                await browser.close()
+                assert not dialogs, dialogs
+                assert "isn't a valid backup" in msg, msg
+
+        try:
+            asyncio.run(_run())
+        except Exception as e:  # noqa: BLE001
+            if _skip_if_no_chromium(e):
+                return
+            raise
+        assert len(mem.list_conversations()) == before
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def test_pwa_large_history_renders():
+    """A 200-message chat renders fully without horizontal overflow,
+    and the chat stays scrollable after the render (each bubble used
+    to scroll the chat on insert). Playwright, live server; history
+    seeded straight into the shared test DB."""
+    import asyncio
+    import time as _time
+
+    from backend.app import memory as mem
+
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError as e:
+        skip("large history test", f"Playwright not installed here: {e}")
+
+    cid = mem.create_conversation("Big History")
+    for i in range(200):
+        mem.log_message("user" if i % 2 == 0 else "agent",
+                        f"history message {i} " + "filler text. " * 40,
+                        conversation_id=cid)
+
+    port = _live_server_port()
+    env = dict(os.environ)
+    env["PORT"] = str(port)
+    proc = subprocess.Popen(
+        [sys.executable, "run.py"], cwd=ROOT, env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        base = f"http://127.0.0.1:{port}"
+        _wait_for_live_server(base)
+
+        async def _run():
+            async with async_playwright() as p:
+                browser = await p.chromium.launch()
+                ctx = await browser.new_context(
+                    service_workers="block",
+                    viewport={"width": 390, "height": 844})
+                page = await ctx.new_page()
+                await page.goto(base + "/", wait_until="load")
+                await page.wait_for_timeout(1000)
+                if await page.locator("#healthModal:not(.hidden)").count():
+                    await page.locator("#healthClose").click()
+                    await page.wait_for_timeout(300)
+                t0 = _time.time()
+                await page.locator("#chatsBtn").click()
+                await page.wait_for_timeout(300)
+                await page.locator(".chat-item",
+                                   has_text="Big History").click()
+                await page.wait_for_function(
+                    "document.querySelectorAll('#messages .msg').length"
+                    " >= 201",
+                    timeout=15000)
+                elapsed = _time.time() - t0
+                count = await page.locator("#messages .msg").count()
+                overflow = await page.evaluate(
+                    "document.documentElement.scrollWidth"
+                    " > window.innerWidth")
+                await page.evaluate(
+                    "document.getElementById('messages').scrollTop = 0")
+                top = await page.evaluate(
+                    "document.getElementById('messages').scrollTop")
+                await browser.close()
+                assert count >= 201, count
+                assert not overflow
+                assert top == 0, top
+                assert elapsed < 10, elapsed
+
+        try:
+            asyncio.run(_run())
+        except Exception as e:  # noqa: BLE001
+            if _skip_if_no_chromium(e):
+                return
+            raise
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def test_pwa_long_message_renders():
+    """A very long single message (20,000 unbroken characters)
+    renders inside the viewport — no horizontal overflow — and the
+    copy button still carries the full text. Playwright, live
+    server; message seeded straight into the shared test DB."""
+    import asyncio
+
+    from backend.app import memory as mem
+
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError as e:
+        skip("long message test", f"Playwright not installed here: {e}")
+
+    cid = mem.create_conversation("Long One")
+    mem.log_message("user", "show me the long one", conversation_id=cid)
+    mem.log_message("agent", "x" * 20000, conversation_id=cid)
+
+    port = _live_server_port()
+    env = dict(os.environ)
+    env["PORT"] = str(port)
+    proc = subprocess.Popen(
+        [sys.executable, "run.py"], cwd=ROOT, env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        base = f"http://127.0.0.1:{port}"
+        _wait_for_live_server(base)
+
+        async def _run():
+            async with async_playwright() as p:
+                browser = await p.chromium.launch()
+                ctx = await browser.new_context(
+                    service_workers="block",
+                    viewport={"width": 390, "height": 844})
+                page = await ctx.new_page()
+                await page.goto(base + "/", wait_until="load")
+                await page.wait_for_timeout(1000)
+                if await page.locator("#healthModal:not(.hidden)").count():
+                    await page.locator("#healthClose").click()
+                    await page.wait_for_timeout(300)
+                await page.locator("#chatsBtn").click()
+                await page.wait_for_timeout(300)
+                await page.locator(".chat-item",
+                                   has_text="Long One").click()
+                await page.wait_for_function(
+                    "document.querySelectorAll('#messages .msg').length"
+                    " >= 3",
+                    timeout=10000)
+                info = await page.evaluate("""() => {
+                  const bubbles =
+                    document.querySelectorAll('#messages .bubble');
+                  return {
+                    overflow: document.documentElement.scrollWidth
+                      > window.innerWidth,
+                    width: bubbles[2]
+                      ? bubbles[2].getBoundingClientRect().width : -1,
+                    copyLen: bubbles[2]
+                      ? (bubbles[2].dataset.copyText || '').length : -1 };
+                }""")
+                await browser.close()
+                assert not info["overflow"], info
+                assert info["copyLen"] == 20000, info
+                assert info["width"] <= 390, info
+
+        try:
+            asyncio.run(_run())
+        except Exception as e:  # noqa: BLE001
+            if _skip_if_no_chromium(e):
+                return
+            raise
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def test_pwa_hidden_tab_pauses_polling():
+    """A hidden tab must stop polling: the browser-state poll (1/s)
+    and the health poll (30s) burned ~3,600 state polls an hour for
+    a tab left open in the background. Playwright, live server;
+    document.hidden is stubbed (the handler reads document.hidden,
+    not visibilityState) and visibilitychange is dispatched."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as e:
+        skip("hidden tab test", f"Playwright not installed here: {e}")
+
+    port = _live_server_port()
+    env = dict(os.environ)
+    env["PORT"] = str(port)
+    proc = subprocess.Popen(
+        [sys.executable, "run.py"], cwd=ROOT, env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        base = f"http://127.0.0.1:{port}"
+        _wait_for_live_server(base)
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch()
+                page = browser.new_page(viewport={"width": 390,
+                                                  "height": 844})
+                counts = {"state": 0}
+
+                def on_request(req):
+                    if "/browser/state" in req.url:
+                        counts["state"] += 1
+
+                page.on("request", on_request)
+                page.goto(base + "/", wait_until="load")
+                page.wait_for_timeout(1500)
+                counts["state"] = 0
+                page.wait_for_timeout(6000)
+                visible_n = counts["state"]
+                assert visible_n >= 4, f"visible: {visible_n} polls in 6s"
+                page.evaluate("""() => {
+                  Object.defineProperty(Document.prototype, 'hidden',
+                    { get: () => true, configurable: true });
+                  Object.defineProperty(Document.prototype,
+                    'visibilityState',
+                    { get: () => 'hidden', configurable: true });
+                  document.dispatchEvent(new Event('visibilitychange'));
+                }""")
+                counts["state"] = 0
+                page.wait_for_timeout(6000)
+                assert counts["state"] == 0, (
+                    f"hidden: {counts['state']} polls in 6s")
+                page.evaluate("""() => {
+                  Object.defineProperty(Document.prototype, 'hidden',
+                    { get: () => false, configurable: true });
+                  Object.defineProperty(Document.prototype,
+                    'visibilityState',
+                    { get: () => 'visible', configurable: true });
+                  document.dispatchEvent(new Event('visibilitychange'));
+                }""")
+                page.wait_for_timeout(3000)
+                assert counts["state"] >= 1, (
+                    "polling did not resume on visible")
+                browser.close()
+        except Exception as e:  # noqa: BLE001
+            if _skip_if_no_chromium(e):
+                return
+            raise
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
 # --- v0.9: chat history persists + desktop launcher ---
 def test_chat_history_store():
     """Message store round-trip: save, read back, history comes back
@@ -4048,22 +4830,24 @@ def test_pwa_header_logo():
 
 def test_premium_header():
     """Premium header + polish (approved mockup): the PWA header has a
-    "Gemini • Online" subtitle under the name and a green "● Ready"
-    pill while the server answers; the user bubble is a rich blue
-    gradient with white text; the composer input is 28px round with a
-    48px gradient send button; the browser panel is a larger 18px
-    card. Flutter mirrors it: AppBar subtitle + Ready pill, rich-blue
-    user bubble gradient, white user text."""
+    "<Brain> • Online" subtitle under the name and a green "● Ready"
+    pill while the server answers with a brain key set — and an amber
+    "● No key" pill (subtitle "<Brain> • No key") when the server is
+    up but no key is set, so first run never claims to be ready; the
+    user bubble is a rich blue gradient with white text; the composer
+    input is 28px round with a 48px gradient send button; the browser
+    panel is a larger 18px card. Flutter mirrors it: AppBar subtitle
+    + Ready pill, rich-blue user bubble gradient, white user text."""
     static = ROOT / "backend" / "static"
     html = (static / "index.html").read_text()
-    for want in ('id="brandSub"', "Gemini • Online", 'id="statusPill"'):
+    for want in ('id="brandSub"', "Gemini", 'id="statusPill"'):
         assert want in html, f"index.html missing premium header {want!r}"
     js = (static / "app.js").read_text()
-    assert '● Ready' in js and 'brandSub' in js, \
-        "app.js does not set the Ready pill / subtitle"
+    assert '● Ready' in js and '● No key' in js and 'brandSub' in js, \
+        "app.js does not set the Ready / No-key pill / subtitle"
     css = (static / "style.css").read_text()
     for want in (".brand-sub", ".pill-on { color: #15803d; background: #dcfce7",
-                 "--user-bubble: linear-gradient(135deg, #5b8def",
+                 "--user-bubble: linear-gradient(135deg, #3b6fe0",
                  ".msg.user .bubble {\n  background: var(--user-bubble);\n  color: #fff;",
                  "border-radius: 28px", "width: 48px; height: 48px"):
         assert want in css, f"style.css missing premium {want!r}"
@@ -4839,11 +5623,15 @@ def test_service_worker_never_caches_api():
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
     assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
     for want in ("isShell", "SHELL_FILES.indexOf(url.pathname)",
-                 "event.respondWith(fetch(event.request))"):
+                 "event.respondWith(fetch(event.request))",
+                 'fetch(event.request, { cache: "no-cache" })'):
         assert want in sw, f"sw.js missing {want}"
     # Runtime caching is allowed ONLY for shell code (network-first
-    # refresh), guarded by the isShell check above it.
-    assert "isCode" in sw and sw.index("isShell") < sw.index("cache.put")
+    # refresh), guarded by the isShell check above it. (The install
+    # handler has its own cache.put for the shell list — that one is
+    # install-time, not runtime, so it doesn't count here.)
+    assert "isCode" in sw and sw.index("isShell") < sw.index(
+        "cache.put(event.request, copy)")
     assert 'url.pathname === "/health/detailed"' not in sw, \
         "sw.js still has the old per-path API allowlist"
 
@@ -5193,8 +5981,1546 @@ def test_deep_pwa_accessibility_wiring():
     assert "network first" in sw and "linda-shell-v32" in sw
 
 
+
+def _contrast_ratio(fg, bg):
+    """WCAG relative-luminance contrast ratio between two #rrggbb colours."""
+    def lum(hexs):
+        r, g, b = (int(hexs[i:i + 2], 16) / 255 for i in (1, 3, 5))
+        f = lambda c: c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+        r, g, b = f(r), f(g), f(b)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    la, lb = lum(fg), lum(bg)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+def test_pwa_accessibility_round1():
+    """Accessibility round 1 (Dec 2026): keyboard focus is visible and
+    trapped in modals, Escape closes everything, live regions announce
+    status/approval/find-count, the live browser image is keyboard
+    reachable, and white text/icons on coloured surfaces actually meet
+    contrast (4.5:1 for text, 3:1 for icons) — several of these were
+    below 2.5:1 before (pastel gradient buttons, pale placeholder,
+    light-red stop/mic states, white-on-amber bookmark button)."""
+    import re
+
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    js = (static / "app.js").read_text()
+    css = (static / "style.css").read_text()
+
+    # Focus trap: Tab cycles inside the open modal, never the page
+    # behind it; focus is pulled back if it somehow left the dialog.
+    for want in ("TRAPPABLE_MODALS", "focusables",
+                 "open.contains(document.activeElement)",
+                 "first.focus()", "last.focus()"):
+        assert want in js, f"app.js missing focus-trap piece: {want}"
+    # A visible focus ring on every button/link (inputs already had
+    # a box-shadow ring; buttons had nothing at all).
+    assert "button:focus-visible" in css, "style.css missing :focus-visible rule"
+    assert "outline: 2px solid var(--accent)" in css
+    # Escape closes the phone steps sheet as well as every modal.
+    assert "closeSheet(); // Esc also closes" in js
+    # Live regions / roles.
+    assert 'id="statusPill" class="pill pill-off" role="status" aria-live="polite"' in html,         "status pill has no live region"
+    assert 'id="approvalCard" class="approval hidden" role="alert"' in html,         "approval card has no alert role"
+    assert 'id="findCount" class="find-count" aria-live="polite"' in html,         "find count has no live region"
+    assert 'aria-controls="stepsCol"' in html, "steps button lacks aria-controls"
+    assert 'setAttribute("aria-expanded", "true")' in js, "openSheet lacks aria-expanded"
+    assert 'setAttribute("aria-expanded", "false")' in js, "closeSheet lacks aria-expanded"
+    # Screenshot lightbox: a real dialog that takes and returns focus.
+    assert 'aria-modal="true"' in html, "lightbox lacks aria-modal"
+    assert "openLightbox" in js and "closeLightbox" in js,         "app.js missing lightbox focus helpers"
+    assert "lightboxReturnFocus" in js
+    # Live browser image: keyboard-reachable, Enter/Space enlarges.
+    assert 'tabindex="0" role="button"' in html,         "browser live image is not keyboard-focusable"
+    assert 'browserLiveImg.addEventListener("keydown"' in js
+
+    # Contrast: every surface carrying white text must be >= 4.5:1,
+    # every icon stroke/fill on white glass must be >= 3:1.
+    def gradient_stops(decl):
+        m = re.search(re.escape(decl) + r"[^;]*", css)
+        assert m, f"missing CSS declaration {decl}"
+        stops = re.findall(r"#[0-9a-f]{6}", m.group(0))
+        assert stops, f"no colour stops in {decl}"
+        return stops
+
+    def rule_body(selector):
+        m = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", css)
+        assert m, f"missing CSS rule {selector}"
+        return m.group(1)
+
+    for name, stops, floor in (
+            ("--accent-2 (primary green buttons)",
+             re.findall(r"#[0-9a-f]{6}",
+                        re.search(r"--accent-2:\s*(#[0-9a-f]{6})", css).group(0)),
+             4.5),
+            ("--user-bubble", gradient_stops("--user-bubble"), 4.5),
+            ("--gradient-accent (send / take-control / type-send)",
+             gradient_stops("--gradient-accent"), 4.5),
+            (".btn-bookmark",
+             re.findall(r"#[0-9a-f]{6}", rule_body(".btn-bookmark")), 4.5),
+            (".btn-stop-task",
+             re.findall(r"#[0-9a-f]{6}", rule_body(".btn-stop-task")), 4.5),
+            ("#stopBtn",
+             re.findall(r"#[0-9a-f]{6}", rule_body("#stopBtn")), 4.5),
+            ("#micBtn.listening (white glyph is an icon)",
+             re.findall(r"#[0-9a-f]{6}", rule_body("#micBtn.listening")), 3.0),
+            ("mark.find-hit.find-current",
+             re.findall(r"#[0-9a-f]{6}",
+                        rule_body("mark.find-hit.find-current")), 4.5),
+            (".code-copy-btn.copied",
+             re.findall(r"#[0-9a-f]{6}", rule_body(".code-copy-btn.copied")), 4.5)):
+        for stop in stops:
+            ratio = _contrast_ratio("#ffffff", stop)
+            assert ratio >= floor, \
+                f"{name}: white on {stop} is {ratio:.2f}:1, below {floor}:1"
+    # Composer placeholder, light and dark.
+    assert _contrast_ratio(
+        "#ffffff",
+        re.search(r"#input::placeholder \{ color: (#[0-9a-f]{6})", css).group(1)) >= 4.5, \
+        "light placeholder contrast below 4.5:1"
+    assert _contrast_ratio(
+        "#1e293b",
+        re.search(r'\[data-theme="dark"\] #input::placeholder \{ color: (#[0-9a-f]{6})',
+                   css).group(1)) >= 4.5, \
+        "dark placeholder contrast below 4.5:1"
+    # Shared icon gradient (index.html): strokes on white glass >= 3:1.
+    for stop in re.findall(r'stop-color="(#[0-9a-f]{6})"', html):
+        ratio = _contrast_ratio("#ffffff", stop)
+        assert ratio >= 3.0, f"voiceGrad stop {stop} is {ratio:.2f}:1 vs white, below 3:1"
+
+
+def test_pwa_modal_focus_trap():
+    """Keyboard-only, live in Chromium: Tab from the composer reaches
+    the Settings button with a visible :focus-visible ring, Enter
+    opens Settings, forty Tabs never leave the modal, and Escape
+    closes it and returns focus to the Settings button."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as e:
+        skip("pwa_modal_focus_trap", f"Playwright not installed here: {e}")
+        return
+
+    import socket
+    import urllib.request
+
+    import uvicorn
+
+    from backend.app.main import app
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        deadline = time.time() + 30
+        while True:
+            try:
+                urllib.request.urlopen(base + "/health", timeout=1)
+                break
+            except Exception:  # noqa: BLE001 — server not up yet
+                if time.time() > deadline:
+                    raise AssertionError("test server did not come up")
+                time.sleep(0.5)
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page(viewport={"width": 800, "height": 600})
+            try:
+                page.goto(base + "/", wait_until="networkidle")
+                page.wait_for_timeout(1500)
+                # Dismiss whatever auto-popped (Status panel on the
+                # fake key, first-run tour) until the composer is free.
+                # Skipping the tour marks it done, so it cannot pop
+                # again mid-test.
+                for _ in range(12):
+                    if page.locator("#healthModal:not(.hidden)").count():
+                        page.locator("#healthClose").click()
+                        page.wait_for_timeout(300)
+                    elif page.locator("#tourModal:not(.hidden)").count():
+                        page.locator("#tourSkip").click()
+                        page.wait_for_timeout(300)
+                    else:
+                        break
+                page.wait_for_timeout(1200)
+                for _ in range(4):
+                    if page.locator("#tourModal:not(.hidden)").count():
+                        page.locator("#tourSkip").click()
+                        page.wait_for_timeout(300)
+                assert page.locator("#settingsModal.hidden").count() == 1
+                # Tab from the composer until Settings has keyboard focus.
+                page.locator("#input").click()
+                found = False
+                for _ in range(25):
+                    page.keyboard.press("Tab")
+                    if page.evaluate("() => document.activeElement.id") == "settingsBtn":
+                        found = True
+                        break
+                assert found, "Tab never reached the Settings button"
+                outline = page.evaluate(
+                    "() => { const cs = getComputedStyle(document.activeElement);"
+                    " return cs.outlineStyle + ' ' + cs.outlineWidth; }")
+                assert outline.startswith("solid 2px"), \
+                    f"no :focus-visible ring on Settings button: {outline}"
+                # Enter opens Settings; Tab must stay inside the modal.
+                page.keyboard.press("Enter")
+                page.wait_for_timeout(300)
+                assert page.locator("#settingsModal:not(.hidden)").count() == 1
+                for _ in range(40):
+                    inside = page.evaluate(
+                        "() => document.getElementById('settingsModal')"
+                        ".contains(document.activeElement)")
+                    if not inside:
+                        where = page.evaluate(
+                            "() => document.activeElement.id || document.activeElement.tagName")
+                        raise AssertionError(f"Tab escaped the Settings modal to {where}")
+                    page.keyboard.press("Tab")
+                # Escape closes and returns focus to the opener.
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(300)
+                assert page.locator("#settingsModal.hidden").count() == 1
+                assert page.evaluate("() => document.activeElement.id") == "settingsBtn", \
+                    "focus did not return to Settings button after Escape"
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+
+# --- Deep quality round 1 (Dec 2026): reliability / speed / errors ----
+def test_round1_brain_unknown_provider():
+    """A provider id that isn't in PROVIDERS (stale .env, direct
+    assignment) fails as a clean BrainError — the old code raised a
+    raw KeyError out of _chat_once/_chat_stream_once, which the agent
+    loop only caught as a generic "sudden error"."""
+    from backend.app.config import settings
+    orig = settings.provider
+    settings.provider = "nope-provider"
+    try:
+        try:
+            brain.chat([{"role": "user", "content": "hi"}], timeout=5)
+        except brain.BrainError as e:
+            assert "Unknown provider" in str(e), str(e)
+            assert not e.transient
+        else:
+            raise AssertionError("BrainError not raised for bad provider")
+        try:
+            brain.chat_stream([{"role": "user", "content": "hi"}], timeout=5)
+        except brain.BrainError as e:
+            assert "Unknown provider" in str(e), str(e)
+        else:
+            raise AssertionError("BrainError not raised for bad provider (stream)")
+    finally:
+        settings.provider = orig
+
+
+def test_round1_stream_timeout_no_triple_retry():
+    """The ~271.9s stall chain: stream timeout (90s) + plain attempt
+    (90s) + plain retry (90s) + backoff. After a timed-out stream the
+    plain call IS the retry — one plain attempt, no further retry —
+    so the worst case drops to ~2 timeouts (~181s at real timeouts)
+    while a slow-but-alive reply still gets its full timeout. A
+    non-timeout transient failure (500) still gets the full retry
+    and recovers (next test). Groq stub that sleeps past a 1s timeout."""
+    import json as _json
+    from http.server import BaseHTTPRequestHandler
+
+    from backend.app.config import settings
+
+    hits = {"n": 0}
+
+    class Slow(BaseHTTPRequestHandler):
+        def do_POST(self):
+            hits["n"] += 1
+            time.sleep(3)
+            try:
+                body = _json.dumps({"choices": [{"message": {
+                    "role": "assistant", "content": "hi"}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except BrokenPipeError:
+                pass
+
+        def log_message(self, *a):
+            pass
+
+    server = _start_stub(Slow)
+    orig = (brain.GROQ_API_BASE_URL, settings.provider,
+            settings.groq_api_key)
+    brain.GROQ_API_BASE_URL = f"http://127.0.0.1:{server.server_address[1]}"
+    settings.provider = "groq"
+    settings.groq_api_key = "gsk_test"
+    try:
+        t0 = time.time()
+        try:
+            brain.chat_stream([{"role": "user", "content": "hi"}], timeout=1)
+        except brain.BrainError as e:
+            assert e.transient and e.timed_out, (e.transient, e.timed_out)
+        else:
+            raise AssertionError("BrainError not raised for timed-out stream")
+        # Exactly 2 calls (stream + one plain), not 3 — and ~2s, not ~3s.
+        assert hits["n"] == 2, hits
+        assert time.time() - t0 < 5, "triple retry still happening?"
+    finally:
+        (brain.GROQ_API_BASE_URL, settings.provider,
+         settings.groq_api_key) = orig
+        server.shutdown()
+
+
+def test_round1_stream_transient_still_retries():
+    """Same fallback path, non-timeout failure: stream 500s, plain
+    call 500s, retry succeeds — the timeout shortcut above must not
+    steal the retry from failures that are cheap to retry."""
+    import json as _json
+    from http.server import BaseHTTPRequestHandler
+
+    from backend.app.config import settings
+
+    hits = {"n": 0}
+
+    class Flaky(BaseHTTPRequestHandler):
+        def do_POST(self):
+            hits["n"] += 1
+            length = int(self.headers.get("Content-Length", 0))
+            self.rfile.read(length)
+            if hits["n"] <= 2:
+                self.send_response(500)
+                self.end_headers()
+                self.wfile.write(b"boom")
+                return
+            body = _json.dumps({"choices": [{"message": {
+                "role": "assistant", "content": "recovered"}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = _start_stub(Flaky)
+    orig = (brain.GROQ_API_BASE_URL, settings.provider,
+            settings.groq_api_key)
+    brain.GROQ_API_BASE_URL = f"http://127.0.0.1:{server.server_address[1]}"
+    settings.provider = "groq"
+    settings.groq_api_key = "gsk_test"
+    try:
+        out = brain.chat_stream([{"role": "user", "content": "hi"}],
+                                timeout=10)
+        assert out == "recovered", out
+        assert hits["n"] == 3, hits  # stream + plain + retry
+    finally:
+        (brain.GROQ_API_BASE_URL, settings.provider,
+         settings.groq_api_key) = orig
+        server.shutdown()
+
+
+def test_round1_agent_history_trim():
+    """The brain only ever sees the last 10 exchanges + the system
+    prompt + the original instruction (22 messages), however long the
+    task runs — the old code re-sent the whole history every step
+    (~150k chars by step 50). Helper unit check + a 12-step stub task
+    proving the live loop trims too."""
+    msgs = [{"role": "system", "content": "sys"},
+            {"role": "user", "content": "do the thing"}]
+    for i in range(15):
+        msgs.append({"role": "assistant", "content": f"step {i}"})
+        msgs.append({"role": "user", "content": f"obs {i}"})
+    trimmed = agent._trim_messages(msgs)
+    assert len(trimmed) == 22, len(trimmed)
+    assert trimmed[0]["content"] == "sys"
+    assert trimmed[1]["content"] == "do the thing"  # task never trimmed
+    assert trimmed[-1]["content"] == "obs 14"
+    assert all("obs 0" not in str(m) for m in trimmed)
+
+    seen = {"max": 0, "first_user": set()}
+
+    def stub_chat(messages, temperature=0.2, timeout=180):
+        seen["max"] = max(seen["max"], len(messages))
+        seen["first_user"].add(messages[1]["content"])
+        n = len([m for m in messages if m["role"] == "assistant"])
+        if n >= 11:
+            return ('{"thought": "done", "action": "finish", '
+                    '"answer": "trimmed ok"}')
+        return ('{"thought": "t", "action": "files_write", "args": '
+                '{"path": "trim/x.txt", "content": "x"}}')
+
+    original = brain.chat_stream
+    brain.chat_stream = _as_stream(stub_chat)
+    try:
+        task_id = agent.task_store.create("trim probe")
+        agent.run_task(task_id, "trim probe task")
+        task = agent.task_store.get(task_id)
+        assert task["status"] == "done", task
+        assert seen["max"] <= 22, seen
+        assert seen["first_user"] == {"trim probe task"}, seen
+    finally:
+        brain.chat_stream = original
+
+
+def test_round1_init_db_race():
+    """Two threads initialising an OLD-schema DB at once used to race
+    the migrations: the second ALTER TABLE died with 'duplicate column
+    name'. With the init lock, 16 threads on a pre-migration DB all
+    succeed and the columns land."""
+    import sqlite3
+
+    race_dir = TMP / "race-db"
+    race_dir.mkdir(parents=True, exist_ok=True)
+    db_path = race_dir / "satyam.db"
+    if db_path.exists():
+        db_path.unlink()
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE memories (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)")
+    conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, task TEXT NOT NULL, result TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL)")
+    conn.execute("CREATE TABLE bookmarks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, url TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL)")
+    conn.execute("CREATE TABLE conversations (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL DEFAULT 'New chat', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+    conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL)")
+    conn.commit()
+    conn.close()
+    orig_path, orig_init = memory.DB_PATH, set(memory._INITIALISED)
+    memory.DB_PATH = db_path
+    memory._INITIALISED.discard(str(db_path))
+    errs = []
+
+    def run():
+        try:
+            memory.init_db()
+        except Exception as e:  # noqa: BLE001
+            errs.append(repr(e))
+
+    try:
+        threads = [threading.Thread(target=run) for _ in range(16)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        assert not errs, errs[:3]
+        cols = [r[1] for r in sqlite3.connect(db_path).execute(
+            "PRAGMA table_info(conversations)")]
+        assert "pinned" in cols, cols
+    finally:
+        memory.DB_PATH = orig_path
+        memory._INITIALISED.clear()
+        memory._INITIALISED.update(orig_init)
+
+
+def test_round1_memory_missing_data_dir():
+    """The data dir vanishing mid-run (deleted folder) used to fail
+    every memory call until a restart; _conn() re-creates it now."""
+    gone_dir = TMP / "gone" / "deep"
+    db_path = gone_dir / "satyam.db"
+    orig_path, orig_init = memory.DB_PATH, set(memory._INITIALISED)
+    memory.DB_PATH = db_path
+    memory._INITIALISED.discard(str(db_path))
+    try:
+        assert not gone_dir.exists()
+        memory.remember("heal-probe", "healed")
+        assert memory.recall("heal-probe") == "healed"
+        assert db_path.exists()
+    finally:
+        memory.DB_PATH = orig_path
+        memory._INITIALISED.clear()
+        memory._INITIALISED.update(orig_init)
+
+
+def test_round1_kaggle_timeout():
+    """The kaggle package has no HTTP timeout: a stalled call hung the
+    agent thread forever. _timed() caps every call — a 5s sleep with
+    a 1s cap fails cleanly in ~1s, a fast call still returns."""
+    from backend.app.tools import kaggle_tool
+    orig = kaggle_tool._KAGGLE_CALL_TIMEOUT
+    kaggle_tool._KAGGLE_CALL_TIMEOUT = 1
+    try:
+        t0 = time.time()
+        try:
+            kaggle_tool._timed(lambda: time.sleep(5), "test sleep")
+        except RuntimeError as e:
+            assert "took too long" in str(e), str(e)
+        else:
+            raise AssertionError("slow Kaggle call did not time out")
+        assert time.time() - t0 < 3, "timeout did not bound the call"
+        assert kaggle_tool._timed(lambda: 42, "test fast") == 42
+    finally:
+        kaggle_tool._KAGGLE_CALL_TIMEOUT = orig
+
+
+def test_round1_meta_error_shape():
+    """A Meta error body that isn't {"error": {...}} (a list, a bare
+    string) used to raise AttributeError out of send_text, masking
+    the real HTTP error; a success body without the id now returns ""
+    instead of raising TypeError. The id in the URL path is validated
+    too — a '/' in it would rewrite the URL."""
+    import json as _json
+    from http.server import BaseHTTPRequestHandler
+
+    from backend.app.messaging import instagram, whatsapp
+
+    class ListError(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = _json.dumps(["not", "a", "dict"]).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    server = _start_stub(ListError)
+    orig = (whatsapp.GRAPH_BASE, instagram.GRAPH_BASE)
+    whatsapp.GRAPH_BASE = f"http://127.0.0.1:{server.server_address[1]}"
+    # Instagram binds GRAPH_BASE at import — patch its copy too.
+    instagram.GRAPH_BASE = whatsapp.GRAPH_BASE
+    try:
+        try:
+            whatsapp.send_text("123", "hi", "tok", "456")
+        except whatsapp.MessagingError as e:
+            assert "400" in str(e), str(e)
+        else:
+            raise AssertionError("MessagingError not raised for 400")
+        try:
+            instagram.send_text("123", "hi", "tok", "456")
+        except instagram.MessagingError as e:
+            assert "400" in str(e), str(e)
+        else:
+            raise AssertionError("MessagingError not raised for 400 (IG)")
+    finally:
+        whatsapp.GRAPH_BASE, instagram.GRAPH_BASE = orig
+        server.shutdown()
+    for bad in ("../../messages", "12/34", ""):
+        try:
+            whatsapp.send_text("123", "hi", "tok", bad)
+        except whatsapp.MessagingError:
+            pass
+        else:
+            raise AssertionError(f"bad target id accepted: {bad!r}")
+
+
+def test_round1_webhook_dispatch_bound():
+    """A Meta burst used to spawn one auto-reply thread per message
+    with no bound. With the worker semaphore saturated, a delivery is
+    dropped (Meta redelivers — the message was never marked seen);
+    normally it is handled exactly once."""
+    from backend.app.messaging import autoreply, webhooks
+
+    calls = []
+    orig_handle = autoreply.handle_incoming
+    autoreply.handle_incoming = lambda *a, **k: calls.append(a) or {
+        "action": "replied"}
+    try:
+        msg = {"message_id": "m1", "contact_id": "c1",
+               "text": "hi", "timestamp": time.time()}
+        webhooks._dispatch_and_handle("whatsapp", msg)
+        assert len(calls) == 1, calls
+        # Saturate all 8 workers, then a delivery must be dropped.
+        for _ in range(webhooks._MAX_CONCURRENT_REPLIES):
+            assert webhooks._REPLY_SEMAPHORE.acquire(blocking=False)
+        try:
+            webhooks._dispatch_and_handle(
+                "whatsapp", dict(msg, message_id="m2"))
+            assert len(calls) == 1, calls  # dropped, not handled
+        finally:
+            for _ in range(webhooks._MAX_CONCURRENT_REPLIES):
+                webhooks._REPLY_SEMAPHORE.release()
+    finally:
+        autoreply.handle_incoming = orig_handle
+
+
+def test_round1_gmail_service_timeout():
+    """get_service() builds the Gmail client through an httplib2
+    client with a 30s timeout — the old default client had NO timeout,
+    so a stalled network hung the agent thread forever."""
+    from backend.app.gmail import client as gmail_client
+
+    seen = {}
+    orig_creds = gmail_client.get_credentials
+    gmail_client.get_credentials = lambda: object()
+    import googleapiclient.discovery as discovery
+    orig_build = discovery.build
+
+    def fake_build(*a, **k):
+        seen.update(k)
+        return object()
+
+    discovery.build = fake_build
+    try:
+        gmail_client.get_service()
+        http = seen.get("http")
+        assert http is not None, "no http client passed to build()"
+        assert getattr(http, "timeout", None) == 30, http.timeout
+        assert seen.get("credentials") is not None
+    finally:
+        gmail_client.get_credentials = orig_creds
+        discovery.build = orig_build
+
+
+def test_round1_atomic_writes_and_corrupt_token():
+    """Token/file writes are atomic (temp + rename): content lands
+    whole, no temp leftovers, and a corrupt token.json reads back as
+    'not configured' instead of crashing get_credentials()."""
+    from backend.app.gmail import client as gmail_client
+
+    tmp_path = TMP / "atomic-tok.json"
+    gmail_client._atomic_write_text(tmp_path, '{"a": 1}')
+    assert tmp_path.read_text() == '{"a": 1}'
+    assert not list(TMP.glob("atomic-tok.json.*")), "temp file left behind"
+    # Overwriting a workspace file keeps the new content, no leftovers.
+    files_tool.files_write("atomic/x.txt", "first")
+    files_tool.files_write("atomic/x.txt", "second")
+    assert files_tool.files_read("atomic/x.txt") == "second"
+    assert not list((TMP / "workspace" / "atomic").glob("x.txt.*"))
+    # Corrupt token file -> None (re-auth path), never a raise.
+    orig_token = gmail_client.TOKEN_PATH
+    bad = TMP / "bad-token.json"
+    bad.write_text("{not json")
+    gmail_client.TOKEN_PATH = bad
+    try:
+        assert gmail_client.get_credentials() is None
+    finally:
+        gmail_client.TOKEN_PATH = orig_token
+
+
+def test_round1_browser_snapshot_links_failure():
+    """_snapshot() must not fail an open/click when the link list can't
+    be read (page navigated away mid-read): text comes back, links
+    just drop out."""
+    from backend.app.tools import browser_tool
+
+    class FakePage:
+        def evaluate(self, js):
+            return "page text here"
+
+        def eval_on_selector_all(self, *a):
+            raise RuntimeError("page went away")
+
+    session = browser_tool.BrowserSession()
+    out = session._snapshot(FakePage())
+    assert "page text here" in out, out
+
+
+def test_round1_config_env_heal():
+    """_heal_env_encoding() must never kill startup: a .env that is a
+    directory (or otherwise unreadable) used to raise OSError out of
+    the import."""
+    from backend.app import config as config_mod
+    orig = config_mod.ENV_PATH
+    config_mod.ENV_PATH = TMP  # a directory, not a file
+    try:
+        config_mod._heal_env_encoding()  # must not raise
+    finally:
+        config_mod.ENV_PATH = orig
+
+
+# --- Deep quality round 2 (Dec 2026): backend reliability -----------
+# Regressions for the round-2 audit (each bug reproduced live first):
+#   * backup export built the whole history as one dict (+ a second
+#     serialised copy) — a long history ate 2x its size in RAM — and
+#     restore refused >1000 chats as "damaged" even though export can
+#     produce more; a replace restore of a chat without an id detached
+#     its messages (conversation_id NULL)
+#   * a webhook payload past 20 messages silently lost the rest (acked
+#     200, so Meta never redelivered them); a burst also spawned one
+#     thread per message before hitting the worker semaphore
+#   * approve-after-Stop-cancel reported success (decide() returned
+#     True for an already-cancelled approval) and a decide landing
+#     between the approval timeout and the pop was lost
+#   * a task created but never finished left no DB trace — a server
+#     restart mid-task made it vanish entirely, not even from history
+#   * health said Gmail was "connected" for a corrupt token.json, and
+#     said git was "not configured" for repo-local identity
+#   * one saved chat message was stored unbounded (a 200k-char model
+#     reply landed verbatim in the DB and every backup)
+
+
+def test_round2_backup_streaming_large_history():
+    """Export streams a large synthetic history (40 chats x 200
+    messages x 1 KB) with flat memory — chunk-by-chunk consumption
+    peaks far below the payload — and the streamed document is exactly
+    what export_data() returns (ignoring exported_at)."""
+    import json as _json
+    import sqlite3
+    import tracemalloc
+
+    for c in range(40):
+        cid = memory.create_conversation(f"r2-stream-{c}")
+        conn = sqlite3.connect(memory.DB_PATH)
+        conn.executemany(
+            "INSERT INTO messages(role, text, created_at, conversation_id)"
+            " VALUES('user', ?, '2026-01-01T00:00:00+00:00', ?)",
+            [("y" * 1000, cid)] * 200)
+        conn.commit()
+        conn.close()
+    tracemalloc.start()
+    total = 0
+    for chunk in memory.iter_export_json():
+        total += len(chunk)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert total > 8 * 1024 * 1024, f"history too small: {total}"
+    assert peak < 512 * 1024, f"streaming peak too high: {peak} bytes"
+    streamed = _json.loads("".join(memory.iter_export_json()))
+    whole = memory.export_data()
+    streamed.pop("exported_at")
+    whole.pop("exported_at")
+    assert streamed == whole, "streamed export differs from export_data()"
+    mine = [c for c in streamed["conversations"]
+            if c["title"].startswith("r2-stream-")]
+    assert len(mine) == 40, len(mine)
+    assert all(len(c["messages"]) == 200 for c in mine), mine[0]
+
+
+def test_round2_backup_roundtrip_over_1000_chats():
+    """A backup with >1000 chats restores fine now (the old 1000 cap
+    rejected a file export itself can produce, as 'damaged'), and an
+    absurd file is still refused — with a clear 'too large', not
+    'damaged'. Runs on an isolated temp DB so it can't disturb the
+    shared test DB."""
+    import sqlite3
+
+    tmp_dir = TMP / "r2-backup-db"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_dir / "satyam.db"
+    if db_path.exists():
+        db_path.unlink()
+    orig_path, orig_init = memory.DB_PATH, set(memory._INITIALISED)
+    memory.DB_PATH = db_path
+    memory._INITIALISED.discard(str(db_path))
+    try:
+        client = _client()
+        backup = {"app": "linda", "version": 1, "conversations": [
+            {"title": f"r2-chat-{i}", "messages": []}
+            for i in range(1005)], "memories": [], "tasks": []}
+        resp = client.post("/backup/restore", json={"backup": backup})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["restored"]["conversations"] == 1005, resp.text
+        assert sqlite3.connect(db_path).execute(
+            "SELECT COUNT(*) FROM conversations").fetchone()[0] == 1005
+        huge = {"app": "linda", "version": 1, "conversations": [
+            {"title": f"c{i}", "messages": []} for i in range(10001)],
+            "memories": [], "tasks": []}
+        resp = client.post("/backup/restore", json={"backup": huge})
+        assert resp.status_code == 400, resp.text
+        assert "too large" in resp.json()["detail"], resp.text
+        assert "damaged" not in resp.json()["detail"], resp.text
+    finally:
+        memory.DB_PATH = orig_path
+        memory._INITIALISED.clear()
+        memory._INITIALISED.update(orig_init)
+
+
+def test_round2_restore_replace_missing_id():
+    """A replace restore of a chat without an id must keep its messages
+    attached to the restored chat — the old code inserted the chat
+    (SQLite assigned an id) but stored the messages with
+    conversation_id NULL, detaching them. Isolated temp DB."""
+    import sqlite3
+
+    tmp_dir = TMP / "r2-replace-db"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_dir / "satyam.db"
+    if db_path.exists():
+        db_path.unlink()
+    orig_path, orig_init = memory.DB_PATH, set(memory._INITIALISED)
+    memory.DB_PATH = db_path
+    memory._INITIALISED.discard(str(db_path))
+    try:
+        client = _client()
+        backup = {"app": "linda", "version": 1, "conversations": [
+            {"title": "r2-noid-chat", "messages": [
+                {"role": "user", "text": "r2 hello",
+                 "created_at": "2026-01-01T00:00:00+00:00"}]}],
+            "memories": [], "tasks": []}
+        resp = client.post("/backup/restore", json={
+            "backup": backup, "mode": "replace", "confirm_replace": True})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["restored"]["messages"] == 1, resp.text
+        orphans = sqlite3.connect(db_path).execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id IS NULL"
+        ).fetchone()[0]
+        assert orphans == 0, f"{orphans} orphaned message(s)"
+        found = client.get("/conversations/search",
+                           params={"q": "r2 hello"}).json()["conversations"]
+        assert found and found[0]["title"] == "r2-noid-chat", found
+    finally:
+        memory.DB_PATH = orig_path
+        memory._INITIALISED.clear()
+        memory._INITIALISED.update(orig_init)
+
+
+def test_round2_webhook_all_messages_and_saturation():
+    """A 25-message webhook payload dispatches all 25 (the old [:20]
+    slice silently dropped the rest, acked 200). And when the reply
+    workers are saturated, _dispatch refuses before spawning a thread
+    — the message is never marked seen, so Meta redelivers it."""
+    from backend.app.messaging import store as msg_store
+    from backend.app.messaging import webhooks
+
+    seen = []
+    orig_dispatch = webhooks._dispatch
+    webhooks._dispatch = lambda p, m: seen.append(m["message_id"]) or True
+    try:
+        import hashlib
+        import hmac
+        import json as _json
+
+        from backend.app.config import settings
+
+        client = _client()
+        msgs = [{"from": "91111", "id": f"wamid.r2-{i}",
+                 "timestamp": str(int(time.time())), "type": "text",
+                 "text": {"body": f"msg {i}"}} for i in range(25)]
+        payload = {"object": "whatsapp_business_account", "entry": [
+            {"id": "1", "changes": [{"field": "messages", "value": {
+                "messaging_product": "whatsapp", "messages": msgs}}]}]}
+        raw = _json.dumps(payload).encode()
+        # An earlier test may have left a WhatsApp app secret configured
+        # (secure-box test saves one) — sign when one is set, so this
+        # test works regardless of ambient settings state.
+        headers = {"Content-Type": "application/json"}
+        secret = settings.whatsapp_app_secret
+        if secret:
+            headers["X-Hub-Signature-256"] = "sha256=" + hmac.new(
+                secret.encode(), raw, hashlib.sha256).hexdigest()
+        resp = client.post("/webhook/whatsapp", content=raw, headers=headers)
+        assert resp.status_code == 200, resp.text
+        assert len(seen) == 25, f"only {len(seen)} of 25 dispatched"
+    finally:
+        webhooks._dispatch = orig_dispatch
+    # Saturation: claim every worker slot, then a dispatch must refuse
+    # (False) without spawning anything — and the message must still be
+    # unseen, i.e. mark_message_seen returns True (first sight).
+    for _ in range(webhooks._MAX_CONCURRENT_REPLIES):
+        assert webhooks._REPLY_SEMAPHORE.acquire(blocking=False)
+    try:
+        msg = {"message_id": "wamid.r2-sat", "contact_id": "c1",
+               "text": "hi", "timestamp": time.time()}
+        assert webhooks._dispatch("whatsapp", msg) is False
+        assert msg_store.mark_message_seen("whatsapp", "wamid.r2-sat"), \
+            "saturated drop marked the message seen — Meta won't redeliver"
+    finally:
+        for _ in range(webhooks._MAX_CONCURRENT_REPLIES):
+            webhooks._REPLY_SEMAPHORE.release()
+
+
+def test_round2_approval_decide_after_cancel():
+    """decide() returns False for an already-cancelled approval (Stop)
+    and for one that already timed out — the old code returned True
+    for both, so the API could claim 'approved' for an action the
+    agent had already skipped. A fresh decision still returns True
+    (covered by the ask approve/reject tests)."""
+    mgr = ApprovalManager(mode="ask")
+    result = {}
+
+    def waiter():
+        result["request"] = mgr.request("r2-task", "github_push", "push x",
+                                        timeout=10)
+
+    th = threading.Thread(target=waiter, daemon=True)
+    th.start()
+    try:
+        deadline = time.time() + 5
+        pending = None
+        while time.time() < deadline:
+            pending = mgr.pending_for_task("r2-task")
+            if pending:
+                break
+            time.sleep(0.05)
+        assert pending is not None, "approval never became pending"
+        assert mgr.cancel_for_task("r2-task") == 1
+        assert mgr.decide(pending["id"], True) is False, \
+            "decide() after Stop-cancel must be False"
+        th.join(timeout=12)
+        assert result.get("request") is False, result
+        # After the waiter returned (timeout path), decide is False too.
+        assert mgr.decide(pending["id"], True) is False
+    finally:
+        mgr.cancel_for_task("r2-task")
+        th.join(timeout=12)
+
+    # The endpoint reports the same honestly: no false "approved".
+    from backend.app.approvals import approvals
+
+    orig_mode = approvals.mode
+    approvals.mode = "ask"
+    result2 = {}
+    th2 = threading.Thread(
+        target=lambda: result2.__setitem__(
+            "request", approvals.request("r2-ep-task", "github_push",
+                                         "push y", timeout=30)),
+        daemon=True)
+    th2.start()
+    try:
+        deadline = time.time() + 5
+        while time.time() < deadline and not approvals.pending_for_task(
+                "r2-ep-task"):
+            time.sleep(0.05)
+        assert approvals.pending_for_task("r2-ep-task") is not None
+        approvals.cancel_for_task("r2-ep-task")
+        client = _client()
+        resp = client.post("/tasks/r2-ep-task/approve",
+                           json={"approve": True})
+        assert resp.status_code in (404, 409), resp.text
+        assert resp.status_code != 200 or not resp.json().get("approved"), \
+            "endpoint claimed an approval that was already cancelled"
+    finally:
+        approvals.cancel_for_task("r2-ep-task")
+        th2.join(timeout=12)
+        approvals.mode = orig_mode
+
+
+def test_round2_task_restart_interrupted():
+    """A created task is in the DB log as 'running' immediately (so a
+    restart mid-task leaves a trace); a finished task stays 'done';
+    mark_interrupted_tasks() (what startup runs) flips only the
+    orphaned 'running' rows to 'interrupted' — and startup itself
+    wires that in."""
+    from backend.app import main as main_mod
+
+    tid = agent.task_store.create("r2 restart probe")
+    rows = {r["id"]: r for r in memory.recent_tasks(100)}
+    assert tid in rows and rows[tid]["status"] == "running", rows.get(tid)
+
+    # A task that finishes normally is 'done', never 'interrupted'.
+    def stub(messages, temperature=0.2, timeout=180):
+        return ('{"thought": "done", "action": "finish", '
+                '"answer": "r2 done"}')
+
+    original = brain.chat_stream
+    brain.chat_stream = _as_stream(stub)
+    try:
+        tid2 = agent.task_store.create("r2 finish probe")
+        agent.run_task(tid2, "r2 finish probe")
+    finally:
+        brain.chat_stream = original
+    rows = {r["id"]: r for r in memory.recent_tasks(100)}
+    assert rows[tid2]["status"] == "done", rows.get(tid2)
+
+    assert memory.mark_interrupted_tasks() >= 1
+    rows = {r["id"]: r for r in memory.recent_tasks(100)}
+    assert rows[tid]["status"] == "interrupted", rows.get(tid)
+    assert "did not finish" in (rows[tid]["result"] or ""), rows.get(tid)
+    assert rows[tid2]["status"] == "done", rows.get(tid2)
+
+    # Startup wires the same marking in (a fresh orphan is flipped by
+    # calling the startup hook itself).
+    tid3 = agent.task_store.create("r2 startup probe")
+    main_mod._startup()
+    rows = {r["id"]: r for r in memory.recent_tasks(100)}
+    assert rows[tid3]["status"] == "interrupted", rows.get(tid3)
+
+
+def test_round2_health_gmail_corrupt_token():
+    """A corrupt token.json is a health FAIL (re-run auth), not 'Gmail
+    connected' — the old check only asked whether the file exists,
+    while every Gmail call failed. A token with a refresh token is
+    still 'ok' (it refreshes on use)."""
+    from backend.app import health
+    from backend.app.gmail import client as gmail_client
+
+    token_path = gmail_client.TOKEN_PATH
+    assert not token_path.exists(), "test expects no token.json yet"
+    try:
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        token_path.write_text("this is not json {{{", encoding="utf-8")
+        assert gmail_client.token_is_usable() is False
+        check = health.check_gmail()
+        assert check["status"] == "fail", check
+        assert "auth" in check["hint"], check
+        # Expired access token, no refresh token: not usable either.
+        token_path.write_text(
+            '{"client_id": "x", "client_secret": "y", "token": "t", '
+            '"expiry": "2000-01-01T00:00:00Z"}', encoding="utf-8")
+        assert gmail_client.token_is_usable() is False
+        assert health.check_gmail()["status"] == "fail"
+        # Refresh token present: usable (refresh on use) -> ok.
+        token_path.write_text(
+            '{"client_id": "x", "client_secret": "y", '
+            '"refresh_token": "r"}', encoding="utf-8")
+        assert gmail_client.token_is_usable() is True
+        assert health.check_gmail()["status"] == "ok", health.check_gmail()
+    finally:
+        try:
+            token_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def test_round2_health_git_local_config():
+    """Git identity set per-repo (local config) counts as configured —
+    the old check read --global only and failed a user whose commits
+    work fine. With no identity anywhere it still fails."""
+    import subprocess
+
+    from backend.app import health
+
+    repo = TMP / "r2-gitrepo"
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name",
+                    "Local Only"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email",
+                    "local@x.y"], check=True)
+    empty = TMP / "r2-empty-gitconfig"
+    empty.write_text("", encoding="utf-8")
+    saved = {k: os.environ.get(k) for k in (
+        "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+        "XDG_CONFIG_HOME")}
+    os.environ["GIT_CONFIG_GLOBAL"] = str(empty)
+    os.environ["GIT_CONFIG_SYSTEM"] = str(empty)
+    os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+    os.environ["XDG_CONFIG_HOME"] = str(TMP / "r2-xdg")
+    try:
+        assert health.check_git(repo_dir=repo)["status"] == "ok", \
+            health.check_git(repo_dir=repo)
+        assert health.check_git(repo_dir=TMP)["status"] == "fail", \
+            health.check_git(repo_dir=TMP)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_round2_log_message_cap():
+    """One saved chat message is capped (50k chars, cut marked) — a
+    200k-char model reply used to land verbatim in the DB and every
+    backup."""
+    cid = memory.create_conversation("r2 cap probe")
+    memory.log_message("agent", "y" * 200000, conversation_id=cid)
+    msgs = memory.recent_messages(cid)
+    assert msgs, "message not saved"
+    assert len(msgs[-1]["text"]) <= 50000 + 100, len(msgs[-1]["text"])
+    assert "too long to save" in msgs[-1]["text"], msgs[-1]["text"][-80:]
+
+
+def test_round2_msg_seen_prune_index():
+    """The 30-day dedupe prune deletes by received_at on every inbound
+    message — it needs an index, or it is a full table scan per
+    message."""
+    import sqlite3
+
+    from backend.app.messaging import store as msg_store
+
+    msg_store.init_db()
+    assert msg_store.mark_message_seen("whatsapp", "r2-idx-1")
+    rows = sqlite3.connect(memory.DB_PATH).execute(
+        "SELECT name FROM sqlite_master WHERE type='index' "
+        "AND tbl_name='msg_seen' AND name='idx_msg_seen_received'"
+    ).fetchall()
+    assert rows, "idx_msg_seen_received missing"
+
+
+# --- First-run + robustness audit (Dec 2026) -------------------------------
+# Regressions for the audit that reproduced each bug live first:
+#   * the header pill said "Ready" with no brain key set, and the
+#     Status panel green-checked a brain whose key was missing
+#   * a dead site came back as "the browser didn't start", and the
+#     panel kept showing a stale/blank frame for the error page
+#   * the service worker's network-first shell never refreshed after a
+#     server update (heuristic HTTP cache served the old app.js)
+#   * a long first reply showed only a frozen spinner, no feedback
+
+
+def test_health_key_set_and_header_pill():
+    """/health reports key_set, and the header pill is honest about it:
+    "Ready" only when a key is set, amber "No key" when the server is
+    up but chat can't work yet (first run). The static brand subtitle
+    no longer hard-codes "Online" before any check runs."""
+    from backend.app.config import settings
+
+    client = _client()
+    resp = client.get("/health")
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert "key_set" in data, "GET /health is missing key_set"
+    # The smoke env sets a fake Gemini key, so this is True here.
+    assert data["key_set"] is True, data
+    orig_key = settings.gemini_api_key
+    try:
+        settings.gemini_api_key = ""
+        resp = client.get("/health")
+        assert resp.json()["key_set"] is False, resp.text
+    finally:
+        settings.gemini_api_key = orig_key
+    js = (ROOT / "backend" / "static" / "app.js").read_text()
+    for want in ("brainKeySet", "● No key", "pill-warn",
+                 "brainLabel + \" • No key\""):
+        assert want in js, f"app.js missing {want}"
+    css = (ROOT / "backend" / "static" / "style.css").read_text()
+    assert ".pill-warn" in css, "style.css missing .pill-warn"
+    html = (ROOT / "backend" / "static" / "index.html").read_text()
+    assert "Gemini • Online" not in html, \
+        "index.html still hard-codes 'Gemini • Online' before any check"
+
+
+def test_health_model_row_fails_without_key():
+    """The Status panel's Model row must fail (red cross) when the key
+    is missing — it used to show a green check next to "key: not set",
+    contradicting the failed key check directly below it."""
+    js = (ROOT / "backend" / "static" / "app.js").read_text()
+    assert 'var modelCls = keySet ? "ok" : "fail"' in js, \
+        "renderHealth still hard-codes the Model row as ok"
+    assert "HEALTH_ICONS[modelCls]" in js, \
+        "renderHealth Model row doesn't use the key-dependent icon"
+
+
+def test_browser_open_failure_message():
+    """A dead site is a dead SITE, not a dead browser: POST
+    /browser/open with an unresolvable host (or a refused connection)
+    is a 400 saying the site didn't load, the panel reports no page
+    open (it used to show a chrome-error:// URL with a blank/stale
+    frame), and browser_read says the same in plain words. A bad
+    scheme still returns its own validation message."""
+    from backend.app.tools import browser_tool
+
+    client = _client()
+    try:
+        resp = client.post(
+            "/browser/open",
+            json={"url": "https://nonexistent-domain-xyz123.invalid/"})
+        assert resp.status_code == 400, resp.text
+        detail = resp.json()["detail"]
+        if "didn't start" in detail:
+            skip("browser_open_failure_message",
+                 "Chromium not launchable here — browser never started")
+            return
+        assert "didn't load" in detail, detail
+        assert "nonexistent-domain-xyz123.invalid" in detail, detail
+        resp = client.post("/browser/open",
+                           json={"url": "http://127.0.0.1:9/"})
+        assert resp.status_code == 400, resp.text
+        assert "didn't load" in resp.json()["detail"], resp.text
+        # The panel hides: no page is open after a failed open.
+        state = client.get("/browser/state").json()
+        assert state["open"] is False, state
+        assert not state["url"].startswith("chrome-error://"), state
+        # The agent's read of the dead page is plain English too.
+        assert "didn't load" in browser_tool.browser_read()
+        # Bad scheme: its own validation message, not the generic one.
+        resp = client.post("/browser/open",
+                           json={"url": "gopher://example.com"})
+        assert resp.status_code == 400, resp.text
+        assert "Only http(s)" in resp.json()["detail"], resp.text
+    finally:
+        try:
+            browser_tool.browser_close()
+        except Exception:  # noqa: BLE001 — close is best-effort here
+            pass
+
+
+def test_sw_shell_refresh():
+    """The shell actually refreshes after a server update. The service
+    worker fetches shell code with cache:"no-cache" (a plain fetch was
+    served the old app.js from the browser's heuristic HTTP cache for
+    hours — two reloads after changing app.js on disk still served the
+    old bytes), and the server sends Cache-Control: no-cache on the
+    shell. Verified live: change app.js, reload, the page must see the
+    new bytes. The file is restored in finally (checksum-checked)."""
+    import hashlib
+    import socket
+    import urllib.request
+
+    static = ROOT / "backend" / "static"
+    sw = (static / "sw.js").read_text()
+    assert '{ cache: "no-cache" }' in sw, \
+        "sw.js shell fetch is not no-cache"
+    assert "cache.addAll(" not in sw, \
+        "sw.js install still uses cache.addAll (HTTP-cache stale risk)"
+    client = _client()
+    for path in ("/app.js", "/index.html", "/style.css", "/sw.js"):
+        resp = client.get(path)
+        assert resp.status_code == 200, path
+        assert resp.headers.get("cache-control") == "no-cache", \
+            f"{path} lacks Cache-Control: no-cache: {resp.headers}"
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as e:
+        skip("sw_shell_refresh", f"Playwright not installed here: {e}")
+        return
+
+    app_js = static / "app.js"
+    orig_bytes = app_js.read_bytes()
+    orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+    marker = "\n// __SW_UPDATE_MARKER_SMOKE__\n"
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    env = dict(os.environ)
+    env["PORT"] = str(port)
+    proc = subprocess.Popen(
+        [sys.executable, "run.py"], cwd=ROOT, env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        base = f"http://127.0.0.1:{port}"
+        deadline = time.time() + 30
+        while True:
+            try:
+                urllib.request.urlopen(base + "/health", timeout=1)
+                break
+            except Exception:  # noqa: BLE001 — server not up yet
+                if time.time() > deadline:
+                    raise AssertionError("test server did not come up")
+                time.sleep(0.5)
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page(viewport={"width": 800, "height": 600})
+            try:
+                page.goto(base + "/", wait_until="networkidle")
+                page.wait_for_timeout(2000)
+                assert page.evaluate(
+                    "() => !!navigator.serviceWorker.controller"), \
+                    "service worker is not controlling the page"
+                # Simulate a server update: change app.js on disk.
+                app_js.write_text(orig_bytes.decode("utf-8") + marker)
+                page.reload(wait_until="networkidle")
+                page.wait_for_timeout(1500)
+                seen = page.evaluate(
+                    "() => fetch('/app.js').then(r => r.text())"
+                    ".then(t => t.includes('__SW_UPDATE_MARKER_SMOKE__'))")
+                assert seen, "reload still served the old app.js"
+            finally:
+                browser.close()
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=8)
+        except Exception:  # noqa: BLE001 — already going away
+            proc.kill()
+        app_js.write_bytes(orig_bytes)
+        assert hashlib.sha256(app_js.read_bytes()).hexdigest() == orig_sha, \
+            "app.js was not restored after the SW refresh test"
+
+
+def test_pwa_still_working_indicator():
+    """A long first reply shows feedback, not a frozen spinner: with a
+    brain that takes 24s to answer (and then fails), the step line
+    must read "Still working — the reply is taking a while…" after
+    20s of no steps and no streamed text, and the task must then end
+    with a clean error bubble (no stack trace). Live, in-process
+    server with a stubbed brain."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as e:
+        skip("pwa_still_working_indicator",
+             f"Playwright not installed here: {e}")
+        return
+
+    import socket
+    import urllib.request
+
+    from backend.app import brain
+    from backend.app.main import app
+
+    orig_stream = brain.chat_stream
+
+    def slow_brain(messages, on_text=None, temperature=0.2, timeout=180):
+        time.sleep(24)
+        raise brain.BrainError("Test stall — the fake slow brain gave up.")
+
+    brain.chat_stream = slow_brain
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    import uvicorn
+    config = uvicorn.Config(app, host="127.0.0.1", port=port,
+                            log_level="error")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        deadline = time.time() + 30
+        while True:
+            try:
+                urllib.request.urlopen(base + "/health", timeout=1)
+                break
+            except Exception:  # noqa: BLE001 — server not up yet
+                if time.time() > deadline:
+                    raise AssertionError("test server did not come up")
+                time.sleep(0.5)
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page(viewport={"width": 800, "height": 600})
+            try:
+                page.goto(base + "/", wait_until="networkidle")
+                page.wait_for_timeout(1500)
+                # The fake key fails the health check, so the Status
+                # panel auto-pops — it may arrive a little after load,
+                # so keep dismissing it until the composer is usable.
+                for _ in range(10):
+                    if page.locator("#healthModal:not(.hidden)").count():
+                        page.locator("#healthClose").click()
+                        page.wait_for_timeout(300)
+                    if page.locator("#input").is_enabled():
+                        break
+                    page.wait_for_timeout(500)
+                page.locator("#input").fill("hello slow brain")
+                page.locator("#sendBtn").click()
+                seen = False
+                for _ in range(28):
+                    page.wait_for_timeout(1000)
+                    lines = page.locator(".step-line").all_inner_texts()
+                    if any("Still working" in t for t in lines):
+                        seen = True
+                        break
+                assert seen, "no 'Still working' line after 20s of silence"
+                # The task must then finish with a clean error bubble.
+                done = False
+                for _ in range(30):
+                    page.wait_for_timeout(1000)
+                    if "Test stall" in page.locator("body").inner_text():
+                        done = True
+                        break
+                assert done, "slow task never finished with an error"
+                assert "Traceback" not in page.locator("body").inner_text()
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        brain.chat_stream = orig_stream
+
+
+# --- Deep quality round 3 (Dec 2026): security audit --------------------
+def test_round3_chunked_body_cap():
+    """A chunked (no Content-Length) body must still hit the middleware
+    body caps — 413 over the cap — and a small chunked body must still
+    reach the endpoint intact (the bytes are replayed downstream)."""
+    client = _client()
+
+    def chunks(pieces):
+        for p in pieces:
+            yield p
+
+    big = b"x" * (70 * 1024)  # over the 64 KiB /settings cap
+    resp = client.post("/settings", content=chunks(
+        [b'{"provider": "', big, b'"}']),
+        headers={"Content-Type": "application/json"})
+    assert resp.status_code == 413, (resp.status_code, resp.text[:200])
+    # Same shape, small body: reaches the endpoint (200) — the replay works.
+    resp = client.post("/settings", content=chunks(
+        [b'{"prov', b'ider": "ge', b'mini"}']),
+        headers={"Content-Type": "application/json"})
+    assert resp.status_code == 200, (resp.status_code, resp.text[:200])
+    assert resp.json()["settings"]["provider"] == "gemini", resp.text[:200]
+    # /tasks/* was missing from the caps entirely — a chunked flood to an
+    # approve endpoint must 413 too, without needing a real task.
+    resp = client.post("/tasks/nope/approve", content=chunks([b"x" * 70000]),
+                       headers={"Content-Type": "application/json"})
+    assert resp.status_code == 413, (resp.status_code, resp.text[:200])
+
+
+def test_round3_otp_and_secret_redaction():
+    """Round-3 secret leakage: a find_otp step result must not keep the
+    code; browser_type args and browser_fill_form values must be masked
+    in stored steps; a git URL's password must be masked in stored args."""
+    from backend.app.agent import _redact_args, _redact_step, task_store
+
+    # find_otp's own result carries the code — masked in the stored step.
+    step = _redact_step({"n": 1, "thought": "t", "action": "find_otp",
+                         "args": {},
+                         "result": "OTP found: 482916 (email: 'x' — y)"})
+    assert "482916" not in step["result"], step
+    assert "••••••" in step["result"], step
+    # browser_type: the typed text (often a password) is masked in args,
+    # and the caller's dict is not mutated.
+    args = {"selector": "input[name=password]", "text": "hunter2-secret"}
+    masked = _redact_args("browser_type", args)
+    assert masked["text"] == "••••••", masked
+    assert args["text"] == "hunter2-secret", "caller args were mutated"
+    # browser_fill_form: every field value is masked (labels kept).
+    masked = _redact_args("browser_fill_form", {"url": "https://x",
+        "fields": [{"label": "Password", "value": "p4ssw0rd"},
+                   {"label": "Name", "value": "Satyam"}]})
+    assert masked["fields"][0] == {"label": "Password", "value": "••••••"}
+    assert masked["fields"][1]["value"] == "••••••", masked["fields"]
+    # git URL password masked in stored args (any string arg).
+    masked = _redact_args("github_clone", {
+        "url": "https://user:ghp_TOKEN123@github.com/u/r.git",
+        "path": "r"})
+    assert "ghp_TOKEN123" not in masked["url"], masked
+    assert "github.com/u/r.git" in masked["url"], masked
+
+    # End to end: a stub-brain task that calls find_otp stores the step
+    # with the code masked.
+    orig_fn = agent.TOOLS["find_otp"]["fn"]
+    agent.TOOLS["find_otp"]["fn"] = lambda sender="", minutes=10: (
+        "OTP found: 482916 (email: 'Your code' — noreply@x.com)")
+    script = ['{"thought": "otp dhoondhta hoon", "action": "find_otp", '
+              '"args": {"sender": "Internshala"}}',
+              '{"thought": "mil gaya", "action": "finish", '
+              '"answer": "OTP mil gaya, bhar diya."}']
+    calls = {"n": 0}
+
+    def stub_chat(messages, temperature=0.2, timeout=180):
+        calls["n"] += 1
+        return script[min(calls["n"] - 1, len(script) - 1)]
+
+    original = brain.chat_stream
+    brain.chat_stream = _as_stream(stub_chat)
+    try:
+        task_id = task_store.create("round3 otp check")
+        agent.run_task(task_id, "round3 otp check")
+        task = task_store.get(task_id)
+        assert task["status"] == "done", task
+        assert "482916" not in task["steps"][0]["result"], task["steps"][0]
+        assert "••••••" in task["steps"][0]["result"], task["steps"][0]
+    finally:
+        brain.chat_stream = original
+        agent.TOOLS["find_otp"]["fn"] = orig_fn
+
+
+def test_round3_browser_type_no_echo():
+    """browser_type must not echo the typed text back — it is often a
+    password, and the return string lands in the step log + UI."""
+    from backend.app.tools import browser_tool
+
+    class _FakePage:
+        def fill(self, selector, text, timeout=8000):
+            pass
+
+        def click(self, selector, timeout=8000):
+            pass
+
+        def wait_for_timeout(self, ms):
+            pass
+
+    session = browser_tool.BrowserSession()
+    session._page_impl = _FakePage()
+    out = session.type("input[name=password]", "hunter2-secret-pw")
+    assert "hunter2-secret-pw" not in out, out
+    assert "characters into input[name=password]" in out, out
+
+
+def test_round3_git_url_masking():
+    """A remote URL with embedded credentials must never be echoed back:
+    not in the return value, not in a git error, not via the mask helper."""
+    from backend.app.tools import github_tool
+
+    assert "TOKEN123" not in github_tool.mask_url_credentials(
+        "https://user:TOKEN123@github.com/u/r.git")
+    assert github_tool.mask_url_credentials(
+        "https://github.com/u/r.git") == "https://github.com/u/r.git"
+    repo = TMP / "round3-repo"
+    github_tool.github_init(str(repo))
+    cred = "https://satyam:ghp_SECRET123@github.com/satyam/r.git"
+    out = github_tool.github_remote_add(str(repo), cred)
+    assert "ghp_SECRET123" not in out and "••••" in out, out
+    # The _run_git error path (not a repo) must mask too.
+    (TMP / "round3-notrepo").mkdir(exist_ok=True)
+    try:
+        github_tool.github_remote_add(str(TMP / "round3-notrepo"), cred)
+        raise AssertionError("expected a git error")
+    except RuntimeError as e:
+        assert "ghp_SECRET123" not in str(e), str(e)
+
+
+def test_round3_file_url_denylist():
+    """file:// must not open system files, hidden files/dirs (where
+    credentials live) or the token DB — but a plain local test page in
+    a normal folder still loads (the fill-form tests rely on that)."""
+    from backend.app.tools import browser_tool
+    for bad in (
+            "file:///etc/passwd",
+            "file:///proc/self/environ",
+            "file:///home/user/.bash_history",
+            "file:///home/user/.ssh/id_ed25519",
+            "file:///home/user/%2Essh/id_ed25519",  # encoded dot-segment
+            "file:///home/user/.linda/data/satyam.db",
+            "file:///home/user/.env",
+            "file:///home/user/project/token.json"):
+        try:
+            browser_tool._validate_url(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"file URL was allowed: {bad}")
+    page = TMP / "round3-page.html"
+    page.write_text("<h1>hi</h1>")
+    assert browser_tool._validate_url(page.as_uri()) == page.as_uri()
+    # SSRF note: http(s) to localhost is INTENTIONALLY reachable — local
+    # demos and dev servers run there (known design tension, not a bug
+    # to "fix" by blocking local use).
+    assert browser_tool._validate_url("http://127.0.0.1:8000/health") == \
+        "http://127.0.0.1:8000/health"
+
+
+def test_round3_webhook_rate_limit():
+    """A flood of webhook POSTs from distinct senders must hit a global
+    per-platform rate limit (429) instead of burning one brain call
+    each — the per-contact guard alone can't stop forged senders."""
+    import time as _time
+
+    from backend.app.config import settings
+    from backend.app.messaging import store, webhooks
+
+    client = _client()
+    orig_limit = webhooks._WEBHOOK_RATE_LIMIT_PER_MINUTE
+    orig_enabled = store.get_platform_enabled("whatsapp")
+    # The unsigned-accept path is what the limiter guards: force it by
+    # clearing the app secret (an earlier test persists one to the temp
+    # .env, and a settings refresh resurrects it into memory).
+    orig_secret = settings.whatsapp_app_secret
+    orig_token = settings.whatsapp_token
+    orig_target = settings.whatsapp_phone_number_id
+    settings.whatsapp_app_secret = ""
+    settings.whatsapp_token = ""
+    settings.whatsapp_phone_number_id = ""
+    webhooks._WEBHOOK_RATE_LIMIT_PER_MINUTE = 5
+    webhooks._rate_hits["whatsapp"].clear()
+    store.set_platform_enabled("whatsapp", False)
+    try:
+        statuses = []
+        for i in range(8):
+            payload = {"object": "whatsapp_business_account", "entry": [{
+                "changes": [{"value": {
+                    "messaging_product": "whatsapp",
+                    "messages": [{
+                        "from": f"r3sender{i}", "id": f"wamid.r3-{i}",
+                        "timestamp": str(int(_time.time())),
+                        "type": "text",
+                        "text": {"body": "hello"}}]}}]}]}
+            statuses.append(
+                client.post("/webhook/whatsapp", json=payload).status_code)
+        assert statuses == [200] * 5 + [429] * 3, statuses
+    finally:
+        webhooks._WEBHOOK_RATE_LIMIT_PER_MINUTE = orig_limit
+        webhooks._rate_hits["whatsapp"].clear()
+        settings.whatsapp_app_secret = orig_secret
+        settings.whatsapp_token = orig_token
+        settings.whatsapp_phone_number_id = orig_target
+        store.set_platform_enabled("whatsapp", orig_enabled)
+
+
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--only":
+        # Single-check mode: run ONE check in this process and exit
+        # 0 (pass), 1 (fail), 2 (skip), 3 (unknown name). Used by
+        # check_isolated() — a check that mutates shared global state
+        # (memory.DB_PATH) runs here, in a process with no background
+        # agent threads, instead of inside the full suite.
+        fn_name = sys.argv[2]
+        fn = globals().get(fn_name)
+        if not callable(fn):
+            print(f"unknown check: {fn_name}")
+            sys.exit(3)
+        short = fn_name[5:] if fn_name.startswith("test_") else fn_name
+        check(short, fn)
+        sys.exit(0 if PASSED else (2 if SKIPPED else 1))
     print(f"Temp dir: {TMP}")
     check("memory", test_memory)
     check("memory_endpoints", test_memory_endpoints)
@@ -5282,11 +7608,24 @@ if __name__ == "__main__":
     check("welcome_message_english", test_welcome_message_english)
     check("chat_ui_english_and_clean", test_chat_ui_english_and_clean)
     check("pwa_composer_resets", test_pwa_composer_resets)
+    check("pwa_history_race", test_pwa_history_race)
+    check("pwa_settings_save_keeps_edits",
+          test_pwa_settings_save_keeps_edits)
+    check("pwa_test_key_stale_result_dropped",
+          test_pwa_test_key_stale_result_dropped)
+    check("pwa_chat_http_error_not_offline",
+          test_pwa_chat_http_error_not_offline)
+    check("pwa_restore_rejects_nonarray_conversations",
+          test_pwa_restore_rejects_nonarray_conversations)
+    check("pwa_large_history_renders", test_pwa_large_history_renders)
+    check("pwa_long_message_renders", test_pwa_long_message_renders)
+    check("pwa_hidden_tab_pauses_polling",
+          test_pwa_hidden_tab_pauses_polling)
     check("chat_history_store", test_chat_history_store)
     check("chat_history_endpoint", test_chat_history_endpoint)
     check("chat_history_redaction", test_chat_history_redaction)
     check("conversations_store", test_conversations_store)
-    check("conversations_migration", test_conversations_migration)
+    check_isolated("conversations_migration", test_conversations_migration)
     check("conversations_endpoint", test_conversations_endpoint)
     check("conversations_search", test_conversations_search)
     check("conversations_rename", test_conversations_rename)
@@ -5301,7 +7640,8 @@ if __name__ == "__main__":
     check("agent_tool_discipline", test_agent_tool_discipline)
     check("agent_plan_preview", test_agent_plan_preview)
     check("conversations_pin", test_conversations_pin)
-    check("conversations_pin_migration", test_conversations_pin_migration)
+    check_isolated("conversations_pin_migration",
+                   test_conversations_pin_migration)
     check("conversations_truncate", test_conversations_truncate)
     check("chat_upload", test_chat_upload)
     check("health_uptime", test_health_uptime)
@@ -5319,6 +7659,13 @@ if __name__ == "__main__":
     check("task_history_endpoint", test_task_history_endpoint)
     check("browser_bookmarks", test_browser_bookmarks)
     check("browser_open_validation", test_browser_open_validation)
+    check("health_key_set_and_header_pill",
+          test_health_key_set_and_header_pill)
+    check("health_model_row_fails_without_key",
+          test_health_model_row_fails_without_key)
+    check("browser_open_failure_message", test_browser_open_failure_message)
+    check("sw_shell_refresh", test_sw_shell_refresh)
+    check("pwa_still_working_indicator", test_pwa_still_working_indicator)
     check("pwa_backup", test_pwa_backup)
     check("service_worker_never_caches_api",
           test_service_worker_never_caches_api)
@@ -5334,7 +7681,55 @@ if __name__ == "__main__":
     check("deep_tool_safety", test_deep_tool_safety)
     check("deep_agent_robustness", test_deep_agent_robustness)
     check("deep_config_memory_caps", test_deep_config_and_memory_caps)
+    check("round1_brain_unknown_provider",
+          test_round1_brain_unknown_provider)
+    check("round1_stream_timeout_no_triple_retry",
+          test_round1_stream_timeout_no_triple_retry)
+    check("round1_stream_transient_still_retries",
+          test_round1_stream_transient_still_retries)
+    check("round1_agent_history_trim", test_round1_agent_history_trim)
+    check_isolated("round1_init_db_race", test_round1_init_db_race)
+    check_isolated("round1_memory_missing_data_dir",
+                   test_round1_memory_missing_data_dir)
+    check("round1_kaggle_timeout", test_round1_kaggle_timeout)
+    check("round1_meta_error_shape", test_round1_meta_error_shape)
+    check("round1_webhook_dispatch_bound",
+          test_round1_webhook_dispatch_bound)
+    check("round1_gmail_service_timeout",
+          test_round1_gmail_service_timeout)
+    check("round1_atomic_writes_and_corrupt_token",
+          test_round1_atomic_writes_and_corrupt_token)
+    check("round1_browser_snapshot_links_failure",
+          test_round1_browser_snapshot_links_failure)
+    check("round1_config_env_heal", test_round1_config_env_heal)
+    check("round2_backup_streaming_large",
+          test_round2_backup_streaming_large_history)
+    check_isolated("round2_backup_roundtrip_over_1000",
+                   test_round2_backup_roundtrip_over_1000_chats)
+    check_isolated("round2_restore_replace_missing_id",
+                   test_round2_restore_replace_missing_id)
+    check("round2_webhook_all_messages_saturation",
+          test_round2_webhook_all_messages_and_saturation)
+    check("round2_approval_decide_after_cancel",
+          test_round2_approval_decide_after_cancel)
+    check("round2_task_restart_interrupted",
+          test_round2_task_restart_interrupted)
+    check("round2_health_gmail_corrupt_token",
+          test_round2_health_gmail_corrupt_token)
+    check("round2_health_git_local_config",
+          test_round2_health_git_local_config)
+    check("round2_log_message_cap", test_round2_log_message_cap)
+    check("round2_msg_seen_prune_index", test_round2_msg_seen_prune_index)
     check("deep_pwa_accessibility", test_deep_pwa_accessibility_wiring)
+    check("pwa_accessibility_round1", test_pwa_accessibility_round1)
+    check("pwa_modal_focus_trap", test_pwa_modal_focus_trap)
+    check("round3_chunked_body_cap", test_round3_chunked_body_cap)
+    check("round3_otp_secret_redaction",
+          test_round3_otp_and_secret_redaction)
+    check("round3_browser_type_no_echo", test_round3_browser_type_no_echo)
+    check("round3_git_url_masking", test_round3_git_url_masking)
+    check("round3_file_url_denylist", test_round3_file_url_denylist)
+    check("round3_webhook_rate_limit", test_round3_webhook_rate_limit)
 
     print()
     print(f"PASSED: {len(PASSED)}  FAILED: {len(FAILED)}  SKIPPED: {len(SKIPPED)}")
