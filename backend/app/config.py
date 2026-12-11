@@ -36,6 +36,11 @@ def _heal_env_encoding() -> None:
             ENV_PATH.write_text(text, encoding="utf-8")
         except Exception:  # noqa: BLE001 — startup must not die on this
             pass
+    except OSError:
+        # .env unreadable for another reason (a directory named .env,
+        # missing permissions) — never block startup on this either;
+        # load_dotenv below just finds nothing and defaults apply.
+        pass
 
 
 _heal_env_encoding()

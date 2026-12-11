@@ -8,7 +8,9 @@ Four simple tables, stored in data/satyam.db (git-ignored):
     chat survives closing and reopening the app (v0.9). Capped at the
     newest 200 messages per conversation — old ones are pruned automatically.
 """
+import json
 import sqlite3
+import threading
 from datetime import datetime, timezone
 
 from .config import settings
@@ -24,6 +26,10 @@ def _conn():
     # timeout/busy_timeout: the agent thread, request threads and
     # webhook threads all write here; a writer must wait for a lock
     # instead of failing instantly with "database is locked".
+    # The data dir is re-created if it vanished while the server runs
+    # (deleted folder, moved home dir) — otherwise every memory call
+    # would fail until a restart.
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 30000")
@@ -35,12 +41,24 @@ def _conn():
 # fresh temp files); the exists() check keeps self-healing if the
 # file is deleted while the server runs.
 _INITIALISED = set()
+# Serialises init: without it, two threads starting on an old-schema DB
+# both ran the migrations at once and the second ALTER TABLE died with
+# "duplicate column name" — a startup crash that only showed up when
+# the agent thread and a request thread raced on first use.
+_INIT_LOCK = threading.Lock()
 
 
 def init_db():
     key = str(DB_PATH)
     if key in _INITIALISED and DB_PATH.exists():
         return
+    with _INIT_LOCK:
+        if key in _INITIALISED and DB_PATH.exists():
+            return
+        _init_db_locked(key)
+
+
+def _init_db_locked(key):
     with _conn() as conn:
         conn.execute(
             """CREATE TABLE IF NOT EXISTS memories (
@@ -221,6 +239,25 @@ def log_task(task_id: str, task: str, result: str, status: str):
                    LIMIT -1 OFFSET 5000)""")
 
 
+def mark_interrupted_tasks() -> int:
+    """Mark tasks that were still "running" when the server last stopped
+    as "interrupted". A task is logged as "running" the moment it is
+    created (see agent.TaskStore.create), so a server kill/restart
+    mid-task used to leave NO trace of it at all — not even in the
+    task history. Now the history honestly shows it never finished.
+    Runs at startup, when no task of THIS process can be running yet,
+    so every "running" row is an orphan from a previous process.
+    Returns how many were marked."""
+    init_db()
+    with _conn() as conn:
+        cur = conn.execute(
+            """UPDATE tasks SET status = 'interrupted', result = ?
+               WHERE status = 'running'""",
+            ("The server stopped while this task was running — "
+             "it did not finish.",))
+        return cur.rowcount
+
+
 def recent_tasks(limit: int = 10):
     """Most recent tasks, newest first."""
     try:
@@ -291,47 +328,74 @@ def delete_bookmark(bookmark_id: int) -> bool:
 BACKUP_VERSION = 1
 
 
-def export_data():
-    """The full backup as a plain dict (JSON-safe)."""
+def iter_export_json():
+    """Yield the backup JSON document in small chunks, reading from
+    SQLite row by row — memory stays flat however large the history
+    is. The old export_data() built the whole backup as one dict and
+    FastAPI serialised a second full copy, so a long history (hundreds
+    of chats x 200 messages, 5000 tasks) could eat hundreds of MB of
+    RAM on export. The /backup/export endpoint streams this; the
+    chunks concatenate to exactly the document export_data() returns.
+    """
     init_db()
+    yield '{"app": "linda", "version": %d, "exported_at": %s, "conversations": [' % (
+        BACKUP_VERSION, json.dumps(_now()))
     with _conn() as conn:
-        conversations = []
+        # Both cursors iterate lazily — one row in memory at a time.
+        # (Two live cursors on one connection are fine here: nothing
+        # commits mid-stream, so the outer iteration is never reset by
+        # the inner queries.)
+        first_conv = True
         for conv in conn.execute(
             "SELECT id, title, pinned, created_at, updated_at "
             "FROM conversations ORDER BY id ASC"
         ):
-            messages = [
-                dict(m)
-                for m in conn.execute(
-                    "SELECT role, text, created_at FROM messages "
-                    "WHERE conversation_id = ? ORDER BY id ASC",
-                    (conv["id"],),
-                )
-            ]
-            conversations.append({
-                "id": conv["id"],
-                "title": conv["title"],
-                "pinned": bool(conv["pinned"]),
-                "created_at": conv["created_at"],
-                "updated_at": conv["updated_at"],
-                "messages": messages,
-            })
-        memories = [
-            {"key": r["key"], "value": r["value"]}
-            for r in conn.execute("SELECT key, value FROM memories")
-        ]
-        tasks = [
-            dict(r)
-            for r in conn.execute("SELECT * FROM tasks ORDER BY created_at ASC")
-        ]
-    return {
-        "app": "linda",
-        "version": BACKUP_VERSION,
-        "exported_at": _now(),
-        "conversations": conversations,
-        "memories": memories,
-        "tasks": tasks,
-    }
+            yield "," if not first_conv else ""
+            first_conv = False
+            yield ('{"id": %d, "title": %s, "pinned": %s, '
+                   '"created_at": %s, "updated_at": %s, "messages": ['
+                   % (conv["id"], json.dumps(conv["title"]),
+                      "true" if conv["pinned"] else "false",
+                      json.dumps(conv["created_at"]),
+                      json.dumps(conv["updated_at"])))
+            # The cursor iterates lazily — one message row in memory
+            # at a time, never the whole transcript.
+            first_msg = True
+            for msg in conn.execute(
+                "SELECT role, text, created_at FROM messages "
+                "WHERE conversation_id = ? ORDER BY id ASC",
+                (conv["id"],),
+            ):
+                yield "," if not first_msg else ""
+                first_msg = False
+                yield json.dumps(
+                    {"role": msg["role"], "text": msg["text"],
+                     "created_at": msg["created_at"]},
+                    ensure_ascii=False)
+            yield "]}"
+        yield '], "memories": ['
+        first_mem = True
+        for row in conn.execute("SELECT key, value FROM memories"):
+            yield "," if not first_mem else ""
+            first_mem = False
+            yield json.dumps({"key": row["key"], "value": row["value"]},
+                             ensure_ascii=False)
+        yield '], "tasks": ['
+        first_task = True
+        for row in conn.execute(
+                "SELECT * FROM tasks ORDER BY created_at ASC"):
+            yield "," if not first_task else ""
+            first_task = False
+            yield json.dumps(dict(row), ensure_ascii=False)
+        yield "]}"
+
+
+def export_data():
+    """The full backup as a plain dict (JSON-safe). Prefer the
+    streaming endpoint (iter_export_json) for large histories — this
+    joins the whole document into memory, exactly like the old
+    implementation did."""
+    return json.loads("".join(iter_export_json()))
 
 
 def _validate_backup(backup):
@@ -341,9 +405,22 @@ def _validate_backup(backup):
 
     Every field type and size is checked: a hand-edited or corrupted
     backup (numeric title, duplicate chat ids, a megabyte-long fact)
-    must be a clean 400, never a 500 halfway through the restore."""
+    must be a clean 400, never a 500 halfway through the restore.
+
+    The size caps must accept anything export can produce, or a backup
+    Linda itself wrote would fail to restore: export is unbounded in
+    chats and saved facts (only messages-per-chat and tasks are
+    pruned), so the caps are 10,000 chats / 10,000 facts / 10,000 tasks
+    and 500,000 messages in total — the 25 MB request-body cap bounds
+    what can actually arrive, so these caps bound the restore work
+    without rejecting a real, large history. A file over a cap is a
+    clear "too large", never "damaged"."""
     def bad():
         raise ValueError("The backup file is damaged.")
+
+    def too_large(what):
+        raise ValueError(
+            f"The backup file is too large — it has more than {what}.")
 
     def opt_str(value, cap):
         return value is None or (isinstance(value, str) and len(value) <= cap)
@@ -355,17 +432,31 @@ def _validate_backup(backup):
     conversations = backup.get("conversations")
     memories = backup.get("memories", [])
     tasks = backup.get("tasks", [])
-    if not isinstance(conversations, list) or len(conversations) > 1000:
+    if not isinstance(conversations, list):
         raise ValueError("The backup file is damaged — no chats in it.")
-    if not isinstance(memories, list) or len(memories) > 1000:
+    if len(conversations) > 10000:
+        too_large("10,000 chats")
+    if not isinstance(memories, list) or len(memories) > 10000:
+        if isinstance(memories, list) and len(memories) > 10000:
+            too_large("10,000 saved facts")
         bad()
     if not isinstance(tasks, list) or len(tasks) > 10000:
+        if isinstance(tasks, list) and len(tasks) > 10000:
+            too_large("10,000 tasks")
         bad()
+    total_messages = 0
     seen_ids = set()
     for conv in conversations:
         if not isinstance(conv, dict) or not isinstance(
-                conv.get("messages"), list) or len(conv["messages"]) > 10000:
+                conv.get("messages"), list):
             raise ValueError("The backup file is damaged — a chat is incomplete.")
+        if len(conv["messages"]) > 10000:
+            raise ValueError(
+                "The backup file is too large — a chat has more than "
+                "10,000 messages.")
+        total_messages += len(conv["messages"])
+        if total_messages > 500000:
+            too_large("500,000 messages in total")
         if not opt_str(conv.get("title"), 500):
             bad()
         if conv.get("pinned") not in (None, True, False, 0, 1):
@@ -453,13 +544,19 @@ def restore_data(backup, mode: str):
                 cid = cur.lastrowid
             else:
                 cid = conv.get("id")
-                conn.execute(
+                cur = conn.execute(
                     """INSERT INTO conversations(id, title, pinned,
                            created_at, updated_at) VALUES(?,?,?,?,?)""",
                     (cid, title, 1 if conv.get("pinned") else 0,
                      conv.get("created_at") or _now(),
                      conv.get("updated_at") or _now()),
                 )
+                if cid is None:
+                    # A backup chat without an id gets a fresh one from
+                    # SQLite — but the messages below must use THAT id,
+                    # not None, or they land as orphans (conversation_id
+                    # NULL) detached from their chat.
+                    cid = cur.lastrowid
             counts["conversations"] += 1
             kept = conv["messages"][-MAX_CHAT_MESSAGES:]
             for msg in kept:
@@ -662,6 +759,14 @@ def resolve_conversation(conversation_id=None) -> int:
     return create_conversation()
 
 
+# The transcript copy of one message never exceeds this — a runaway
+# model reply (or a pasted wall of text) must not bloat the database
+# and every backup forever. The live reply the user sees is untouched;
+# only what is SAVED is cut, and the cut is marked so a reloaded chat
+# doesn't silently lose its ending.
+MAX_SAVED_MESSAGE_CHARS = 50000
+
+
 def log_message(role: str, text: str, conversation_id=None):
     """Save one chat message (role: "user" or "agent") to the transcript.
 
@@ -673,6 +778,10 @@ def log_message(role: str, text: str, conversation_id=None):
     (per conversation), so the table stays small forever. The first user
     message in a chat also becomes its title (unless renamed already)."""
     init_db()
+    text = str(text or "")
+    if len(text) > MAX_SAVED_MESSAGE_CHARS:
+        text = (text[:MAX_SAVED_MESSAGE_CHARS]
+                + "\n… (message cut off here — it was too long to save)")
     cid = resolve_conversation(conversation_id)
     with _conn() as conn:
         conn.execute(
