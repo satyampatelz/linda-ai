@@ -8,7 +8,7 @@ Linda now runs from an icon on your laptop's Desktop — just like any other app
 
 1. First do the normal setup (if you haven't yet): run `setup.bat` — the steps are in the README.
 2. In the `desktop` folder, **double-click `create-shortcut.bat`**.
-3. Done — a **Linda** icon (the 3D teal-glass L + gold rings logo) will appear on your Desktop.
+3. Done — a **Linda** icon (the 3D teal-glass L + gold filigree logo) will appear on your Desktop.
 
 That's it. From now on, **double-click the icon** every day — if the server is stopped, it starts by itself (the first time takes 10–20 seconds), then the chat opens in its own app window. You won't see browser tabs or an address bar — it feels just like an app.
 
@@ -16,7 +16,7 @@ That's it. From now on, **double-click the icon** every day — if the server is
 
 - **Icon → `desktop\Linda.bat`** — this is the launcher. It first checks whether the server is running (a `/health` check). If it is stopped, it starts it in its own minimized window, then opens Chrome (or Edge, if Chrome is not there) in `--app` mode.
 - **The server window** (named "Linda Server", minimized) keeps running in the background — this is normal. Closing the chat window does not stop the work: the server keeps running, and the task keeps finishing. To stop the server, close that window (or press `Ctrl+C`).
-- **Chat history** — every message + the agent's reply is saved on the laptop in `data/satyam.db` (only the latest 200 messages). No OTP code is ever saved — a code sent in chat is forgotten once it has been filled in.
+- **Chat history** — every message + the agent's reply is saved on the laptop (only the latest 200 messages) in the per-user data folder (`~/.linda/data/satyam.db` — on Windows, `C:\Users\<you>\.linda\data\satyam.db`; older installs keep using the app folder's `data/satyam.db`). No OTP code is ever saved — a code sent in chat is forgotten once it has been filled in.
 
 ## Running from a cloud server (work keeps going even with the laptop off)
 
@@ -62,4 +62,4 @@ To turn it off: `Win + R` → `shell:startup` → delete `Linda.lnk`.
 | `server.txt` | Server URL (laptop by default, or the cloud VM's URL) |
 | `create-shortcut.ps1` | Creates the desktop shortcut (with the L logo icon) |
 | `create-shortcut.bat` | Double-click wrapper for the script above |
-| `linda.ico` | Desktop icon (3D teal-glass L + gold rings logo, 16–256px sizes) |
+| `linda.ico` | Desktop icon (3D teal-glass L + gold filigree logo, 16–256px sizes) |
