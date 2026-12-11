@@ -112,6 +112,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _memoryMessage;
   bool _memoryIsError = false;
 
+  /// Bumped on every USER edit in this form (typing, dropdown picks).
+  /// Programmatic .text sets never fire onChanged, so they never bump
+  /// it. A load or save that resolves after the user edited meanwhile
+  /// must not rewrite the fields — see _load() and _save().
+  int _editGen = 0;
+
+  void _markEdited() {
+    _editGen++;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -245,12 +255,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   /// Show one provider's saved key/model state in the fields.
-  void _showProvider(String provider) {
+  /// [keepKey] is true when the switch was triggered by pasting a
+  /// key whose prefix names another provider: the pasted text must
+  /// survive the switch (clearing it here used to wipe the key the
+  /// user had just pasted, so it had to be pasted a second time).
+  void _showProvider(String provider, {bool keepKey = false}) {
     final s = _settings;
     final meta = _providers[provider] ?? _providers['gemini']!;
+    _markEdited();
     setState(() {
       _provider = provider;
-      _keyCtrl.clear();
+      if (!keepKey) _keyCtrl.clear();
       _keySet = s?.providerKeySet[provider] ?? false;
       _keyMasked = s?.providerKeyMasked[provider] ?? '';
       final savedModel = s?.providerModels[provider] ?? '';
@@ -260,18 +275,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _load() async {
+    final genAtLoad = _editGen;
     try {
       final s = await widget.api.getSettings();
       if (!mounted) return;
       setState(() {
         _settings = s;
-        _provider = _providers.containsKey(s.provider) ? s.provider : 'gemini';
-        _keySet = s.keySet;
-        _keyMasked = s.keyMasked;
-        _modelCtrl.text = s.model;
-        _approval = s.approvalMode;
-        _browser = s.browserHeadless ? 'headless' : 'visible';
-        _maxStepsCtrl.text = s.maxAgentSteps.toString();
+        if (_editGen == genAtLoad) {
+          // Nothing typed/picked while the load was in flight: fill
+          // the form from the server. Otherwise the fields keep the
+          // user's newer edits — a slow load used to wipe them with
+          // the saved values.
+          _provider =
+              _providers.containsKey(s.provider) ? s.provider : 'gemini';
+          _keySet = s.keySet;
+          _keyMasked = s.keyMasked;
+          _modelCtrl.text = s.model;
+          _approval = s.approvalMode;
+          _browser = s.browserHeadless ? 'headless' : 'visible';
+          _maxStepsCtrl.text = s.maxAgentSteps.toString();
+        } else {
+          // Only the key hint refreshes — it is display-only and
+          // belongs to whichever provider is selected now.
+          _keySet = s.providerKeySet[_provider] ?? false;
+          _keyMasked = s.providerKeyMasked[_provider] ?? '';
+        }
         _loading = false;
       });
     } catch (e) {
@@ -287,13 +315,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// "Test key": one tiny call with the SAVED key of the selected
   /// provider. A rejected key is a test result, shown inline.
   Future<void> _testKey() async {
+    final provider = _provider;
     setState(() {
       _testing = true;
       _testMessage = null;
     });
     try {
-      final (ok, message) = await widget.api.testProvider(_provider);
+      final (ok, message) = await widget.api.testProvider(provider);
       if (!mounted) return;
+      if (_provider != provider) {
+        // The user switched provider while the test ran — a Gemini
+        // result shown under the Groq fields is a stale answer.
+        // Drop it (but stop the spinner either way).
+        setState(() => _testing = false);
+        return;
+      }
       setState(() {
         _testing = false;
         _testMessage = message;
@@ -301,6 +337,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
       });
     } catch (e) {
       if (!mounted) return;
+      if (_provider != provider) {
+        setState(() => _testing = false);
+        return;
+      }
       setState(() {
         _testing = false;
         _testMessage = e.toString();
@@ -349,16 +389,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (_keyCtrl.text.trim().isNotEmpty) {
       payload['${_provider}_api_key'] = _keyCtrl.text.trim();
     }
+    // Edits made while the save is in flight survive it: the reload
+    // after Save used to wipe the model field and clear a just-typed
+    // key with the saved values.
+    final genAtSave = _editGen;
     try {
       await widget.api.updateSettings(payload);
       if (!mounted) return;
+      final editedDuringSave = _editGen != genAtSave;
       setState(() {
         _saving = false;
         _message = 'Settings saved — applied without a restart.';
         _messageIsError = false;
-        _keyCtrl.clear();
+        if (!editedDuringSave) _keyCtrl.clear();
       });
-      await _load();
+      if (!editedDuringSave) await _load();
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -495,9 +540,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             alignment: Alignment.centerLeft,
             child: OutlinedButton(
               onPressed: () => _showConnectDialog(c),
-              child: Text(
-                c.status == 'connected' ? 'Manage' : 'Connect',
-              ),
+              child: Text(c.status == 'connected' ? 'Manage' : 'Connect'),
             ),
           ),
         ],
@@ -514,13 +557,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     ];
     if (c.id == 'gmail') {
-      body = 'One-time setup: in the project folder (venv active) run:\n\n'
+      body =
+          'One-time setup: in the project folder (venv active) run:\n\n'
           'python -m backend.app.gmail.auth\n\n'
           "Google's consent screen opens — click Allow once. "
           'Full steps are in GMAIL_SETUP.md.';
     } else {
       final String platform = c.id == 'whatsapp' ? 'WhatsApp' : 'Instagram';
-      body = "In chat, tell Linda: 'watch my $platform messages' — "
+      body =
+          "In chat, tell Linda: 'watch my $platform messages' — "
           "she'll open the secure box for the token. Auto-reply "
           'starts as soon as you save it.';
       actions.insert(
@@ -555,10 +600,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         Text(
           'Change everything here — no need to edit any file. '
           'Applies as soon as you save, no restart needed.',
-          style: TextStyle(
-            color: LindaTheme.mutedFor(context),
-            fontSize: 13,
-          ),
+          style: TextStyle(color: LindaTheme.mutedFor(context), fontSize: 13),
         ),
         _section('Appearance'),
         SwitchListTile(
@@ -568,10 +610,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           subtitle: Text(
             'Dark background for night use. Saved on this phone only, applies right away.',
-            style: TextStyle(
-              color: LindaTheme.mutedFor(context),
-              fontSize: 12,
-            ),
+            style: TextStyle(color: LindaTheme.mutedFor(context), fontSize: 12),
           ),
           value: widget.darkMode,
           activeThumbColor: LindaTheme.accent,
@@ -587,10 +626,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           decoration: const InputDecoration(),
           items: const [
             DropdownMenuItem(value: 'small', child: Text('Small')),
-            DropdownMenuItem(
-              value: 'medium',
-              child: Text('Medium (default)'),
-            ),
+            DropdownMenuItem(value: 'medium', child: Text('Medium (default)')),
             DropdownMenuItem(value: 'large', child: Text('Large')),
           ],
           onChanged: (v) {
@@ -607,10 +643,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         Text(
           'A quick walk through the chat, the browser panel, connections and settings.',
-          style: TextStyle(
-            color: LindaTheme.mutedFor(context),
-            fontSize: 12,
-          ),
+          style: TextStyle(color: LindaTheme.mutedFor(context), fontSize: 12),
         ),
         _section('Server connection'),
         _fieldLabel(
@@ -621,6 +654,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           controller: _urlCtrl,
           keyboardType: TextInputType.url,
           autocorrect: false,
+          onChanged: (_) => _markEdited(),
           decoration: const InputDecoration(hintText: 'http://127.0.0.1:8000'),
         ),
         _fieldLabel(
@@ -631,6 +665,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           controller: _tokenCtrl,
           obscureText: true,
           autocorrect: false,
+          onChanged: (_) => _markEdited(),
           decoration: const InputDecoration(
             hintText: 'Not needed for a laptop server',
           ),
@@ -648,10 +683,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               value: 'gemini',
               child: Text('Gemini — free (default)'),
             ),
-            DropdownMenuItem(
-              value: 'groq',
-              child: Text('Groq — free'),
-            ),
+            DropdownMenuItem(value: 'groq', child: Text('Groq — free')),
             DropdownMenuItem(
               value: 'openrouter',
               child: Text('OpenRouter — free models'),
@@ -674,14 +706,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _providers[_provider]?.hint,
         ),
         TextField(
+          key: const Key('providerApiKeyField'),
           controller: _keyCtrl,
           obscureText: true,
           autocorrect: false,
           onChanged: (v) {
+            _markEdited();
             // Pasting a key pre-fills the provider from its prefix
             // (a bare "sk-..." key is ambiguous and never auto-picks).
+            // Keep the pasted text: switching providers must not
+            // wipe the key that triggered the switch.
             final hint = _detectProviderHint(v.trim());
-            if (hint != null && hint != _provider) _showProvider(hint);
+            if (hint != null && hint != _provider) {
+              _showProvider(hint, keepKey: true);
+            }
           },
           decoration: InputDecoration(
             hintText: _keySet ? 'Key set: $_keyMasked' : 'No key set yet',
@@ -701,29 +739,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: Text(
               _testMessage!,
               style: TextStyle(
-                color: _testIsError
-                    ? LindaTheme.danger
-                    : LindaTheme.green,
+                color: _testIsError ? LindaTheme.danger : LindaTheme.green,
                 fontSize: 12,
               ),
             ),
           ),
         Text(
           'Checks the saved key with one tiny call to the provider. Just pasted a new key? Tap Save settings first, then Test key.',
-          style: TextStyle(
-            color: LindaTheme.mutedFor(context),
-            fontSize: 12,
-          ),
+          style: TextStyle(color: LindaTheme.mutedFor(context), fontSize: 12),
         ),
         _fieldLabel('${_providers[_provider]?.label ?? 'Gemini'} model name'),
-        TextField(controller: _modelCtrl, autocorrect: false),
+        TextField(
+          key: const Key('providerModelField'),
+          controller: _modelCtrl,
+          autocorrect: false,
+          onChanged: (_) => _markEdited(),
+        ),
         _section('Connections'),
         Text(
           'WhatsApp and Instagram auto-reply, and Gmail reading — what is connected right now. Tokens are never shown here.',
-          style: TextStyle(
-            color: LindaTheme.mutedFor(context),
-            fontSize: 13,
-          ),
+          style: TextStyle(color: LindaTheme.mutedFor(context), fontSize: 13),
         ),
         const SizedBox(height: 10),
         if (_connectionsLoading)
@@ -731,20 +766,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
         else if (_connections.isEmpty)
           Text(
             "Couldn't load connections — is the server running?",
-            style: TextStyle(
-              color: LindaTheme.mutedFor(context),
-              fontSize: 13,
-            ),
+            style: TextStyle(color: LindaTheme.mutedFor(context), fontSize: 13),
           )
         else
           ..._connections.map(_connectionRow),
         _section('What Linda remembers about you'),
         Text(
           'Facts Linda saved about you — she uses them in every chat. Add or delete them here anytime. Nothing is saved without you telling her.',
-          style: TextStyle(
-            color: LindaTheme.mutedFor(context),
-            fontSize: 13,
-          ),
+          style: TextStyle(color: LindaTheme.mutedFor(context), fontSize: 13),
         ),
         const SizedBox(height: 10),
         if (_memoriesLoading)
@@ -752,10 +781,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         else if (_memories.isEmpty)
           Text(
             'Nothing saved yet — tell Linda "mera naam … hai, yaad rakh lo" in chat, or add a fact below.',
-            style: TextStyle(
-              color: LindaTheme.mutedFor(context),
-              fontSize: 13,
-            ),
+            style: TextStyle(color: LindaTheme.mutedFor(context), fontSize: 13),
           )
         else
           ..._memories.map(
@@ -773,9 +799,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         children: [
                           TextSpan(
                             text: fact.key,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w700,
-                            ),
+                            style: const TextStyle(fontWeight: FontWeight.w700),
                           ),
                           TextSpan(text: ': ${fact.value}'),
                         ],
@@ -796,17 +820,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
         TextField(
           controller: _memoryKeyCtrl,
           autocorrect: false,
-          decoration: const InputDecoration(
-            hintText: 'Key (e.g. name)',
-          ),
+          decoration: const InputDecoration(hintText: 'Key (e.g. name)'),
         ),
         const SizedBox(height: 8),
         TextField(
           controller: _memoryValueCtrl,
           autocorrect: false,
-          decoration: const InputDecoration(
-            hintText: 'Fact (e.g. Alex)',
-          ),
+          decoration: const InputDecoration(hintText: 'Fact (e.g. Alex)'),
         ),
         const SizedBox(height: 10),
         Align(
@@ -822,9 +842,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: Text(
               _memoryMessage!,
               style: TextStyle(
-                color: _memoryIsError
-                    ? LindaTheme.danger
-                    : LindaTheme.green,
+                color: _memoryIsError ? LindaTheme.danger : LindaTheme.green,
                 fontSize: 12,
               ),
             ),
@@ -844,7 +862,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
               child: Text('Ask — asks before push/submit'),
             ),
           ],
-          onChanged: (v) => setState(() => _approval = v ?? 'auto'),
+          onChanged: (v) => setState(() {
+            _markEdited();
+            _approval = v ?? 'auto';
+          }),
         ),
         _fieldLabel('Browser'),
         DropdownButtonFormField<String>(
@@ -860,7 +881,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
               child: Text('Headless — runs in the background'),
             ),
           ],
-          onChanged: (v) => setState(() => _browser = v ?? 'visible'),
+          onChanged: (v) => setState(() {
+            _markEdited();
+            _browser = v ?? 'visible';
+          }),
         ),
         _fieldLabel(
           'Max steps per task (1–50)',
@@ -869,6 +893,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         TextField(
           controller: _maxStepsCtrl,
           keyboardType: TextInputType.number,
+          onChanged: (_) => _markEdited(),
         ),
         _section('Voice — hear the replies?'),
         SwitchListTile(
@@ -878,10 +903,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           subtitle: Text(
             'Reads every agent reply aloud automatically. Even with it off, you can still listen anytime with the speaker button on any agent message. This setting is saved on this phone only.',
-            style: TextStyle(
-              color: LindaTheme.mutedFor(context),
-              fontSize: 12,
-            ),
+            style: TextStyle(color: LindaTheme.mutedFor(context), fontSize: 12),
           ),
           value: _autoSpeak,
           activeThumbColor: LindaTheme.accent,
