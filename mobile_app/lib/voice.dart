@@ -20,11 +20,18 @@ class VoiceService {
   final FlutterTts _tts = FlutterTts();
 
   bool _sttReady = false;
-  Future<bool>? _sttInitFuture;
+  bool _sttTriedInit = false;
   bool _ttsReady = false;
   bool _speaking = false;
-  int _speechGeneration = 0;
-  bool _disposed = false;
+
+  /// Generation counter for speak(): every speak()/stopSpeaking()
+  /// bumps it, so a speak loop that was superseded by a newer one
+  /// (tap another message while one is reading) stops instead of
+  /// interleaving its remaining chunks over the new reply. The
+  /// generation is captured synchronously at the top of speak() —
+  /// before any await — so the LAST speak call always wins, even if
+  /// an earlier one resumes from an await afterwards.
+  int _speakGen = 0;
 
   /// Current listener-error handler (set by startListening; the
   /// recognizer reports errors through initialize's callback only).
@@ -64,23 +71,23 @@ class VoiceService {
 
   /// Initialise speech recognition (asks for mic permission on first
   /// use). Returns true when listening is possible on this device.
-  Future<bool> initSpeech() {
-    if (_sttReady) return Future.value(true);
-    // Share one in-flight init, but do not latch a failure forever:
-    // granting mic permission later must work without an app restart.
-    return _sttInitFuture ??= () async {
-      try {
-        _sttReady = await _stt.initialize(
-          onError: _handleSttError,
-          onStatus: (_) {},
-        );
-      } catch (_) {
-        _sttReady = false;
-      } finally {
-        _sttInitFuture = null;
-      }
-      return _sttReady;
-    }();
+  /// A failed init is NOT latched: the user may grant the mic
+  /// permission in system Settings and tap again (previously the
+  /// first failure blocked the mic until the app was restarted).
+  Future<bool> initSpeech() async {
+    if (_sttReady) return true;
+    if (_sttTriedInit) return false;
+    _sttTriedInit = true;
+    try {
+      _sttReady = await _stt.initialize(
+        onError: _handleSttError,
+        onStatus: (_) {},
+      );
+    } catch (_) {
+      _sttReady = false;
+    }
+    if (!_sttReady) _sttTriedInit = false;
+    return _sttReady;
   }
 
   void _handleSttError(SpeechRecognitionError e) {
@@ -102,7 +109,6 @@ class VoiceService {
     required void Function(String text, bool isFinal) onTranscript,
     required void Function(String message) onError,
   }) async {
-    if (_disposed) return;
     await stopSpeaking(); // don't talk over the user
     _onSttError = onError;
     final available = await initSpeech();
@@ -172,19 +178,16 @@ class VoiceService {
   /// Read [text] aloud. Code blocks are skipped (nobody wants code
   /// read aloud); long replies are chunked into sentences so Stop
   /// works promptly. [onDone] fires when speaking finishes or stops.
+  /// A superseded speak (a newer speak/stop bumped [_speakGen] while
+  /// this one was awaiting a chunk) ends silently: its finally block
+  /// must not clear the new reply's speaking state or fire its
+  /// [onDone] early.
   Future<void> speak(String text, {void Function()? onDone}) async {
-    if (_disposed) {
-      onDone?.call();
-      return;
-    }
-    await stopSpeaking();
-    final generation = ++_speechGeneration;
+    final gen = ++_speakGen;
+    await _stopTts();
     await _initTts();
-    if (_disposed || generation != _speechGeneration) {
-      onDone?.call();
-      return;
-    }
     final clean = cleanForSpeech(text);
+    if (gen != _speakGen) return; // superseded while setting up
     if (clean.isEmpty) {
       onDone?.call();
       return;
@@ -192,25 +195,32 @@ class VoiceService {
     _speaking = true;
     try {
       for (final chunk in _chunks(clean)) {
-        if (generation != _speechGeneration) break;
+        if (gen != _speakGen) break;
         await _tts.speak(chunk);
       }
     } catch (_) {
       // A failed utterance just ends the speech; nothing breaks.
     } finally {
-      if (generation == _speechGeneration) _speaking = false;
-      onDone?.call();
+      if (gen == _speakGen) {
+        _speaking = false;
+        onDone?.call();
+      }
     }
   }
 
-  Future<void> stopSpeaking() async {
-    // Invalidate any utterance still initializing, and always tell
-    // the engine to stop — _speaking is false during init.
-    _speechGeneration++;
-    _speaking = false;
+  /// Stop the underlying TTS engine without bumping the generation
+  /// (speak() calls this after capturing its own generation).
+  Future<void> _stopTts() async {
+    if (!_speaking) return;
     try {
       await _tts.stop();
     } catch (_) {}
+    _speaking = false;
+  }
+
+  Future<void> stopSpeaking() async {
+    _speakGen++;
+    await _stopTts();
   }
 
   /// Strip markdown/code/URLs so replies sound natural when spoken.
@@ -246,9 +256,6 @@ class VoiceService {
   }
 
   Future<void> dispose() async {
-    _disposed = true;
-    _speechGeneration++;
-    _speaking = false;
     try {
       await _stt.cancel();
     } catch (_) {}
