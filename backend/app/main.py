@@ -74,10 +74,11 @@ from urllib.parse import urlsplit
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import ClientDisconnect
 
 from . import brain, health, memory
 from .agent import redact_otp_text, run_task, task_store
@@ -141,23 +142,46 @@ class _ApiTokenMiddleware(BaseHTTPMiddleware):
         ("/messaging", 64 * 1024),
         ("/browser", 64 * 1024),
         ("/conversations", 64 * 1024),
+        ("/tasks", 64 * 1024),
     )
 
     async def dispatch(self, request, call_next):
         path = request.url.path
-        length = request.headers.get("content-length")
-        if length:
-            try:
-                size = int(length)
-            except ValueError:
-                size = -1
-            for prefix, cap in self._BODY_CAPS:
-                if path.startswith(prefix):
-                    if size > cap:
-                        return JSONResponse(
-                            status_code=413,
-                            content={"detail": "That request is too large."})
-                    break  # most specific prefix first (upload < chat)
+        cap = None
+        for prefix, c in self._BODY_CAPS:
+            if path.startswith(prefix):
+                cap = c  # most specific prefix first (upload < chat)
+                break
+        if cap is not None and request.method in ("POST", "PUT", "PATCH"):
+            length = request.headers.get("content-length")
+            if length is not None:
+                try:
+                    size = int(length)
+                except ValueError:
+                    size = -1
+                if size > cap:
+                    return JSONResponse(
+                        status_code=413,
+                        content={"detail": "That request is too large."})
+            else:
+                # No Content-Length (chunked transfer): the cap above
+                # can't see the size, so count the body as it streams
+                # in and stop over the cap. The bytes are cached on the
+                # request (Starlette replays request._body downstream),
+                # so the endpoint still sees the full body.
+                body = bytearray()
+                try:
+                    async for chunk in request.stream():
+                        body += chunk
+                        if len(body) > cap:
+                            return JSONResponse(
+                                status_code=413,
+                                content={"detail": "That request is too large."})
+                except ClientDisconnect:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"detail": "The request was interrupted."})
+                request._body = bytes(body)
         token = settings.api_token
         if token and any(path.startswith(p) for p in _PROTECTED_PREFIXES):
             auth = request.headers.get("Authorization", "")
@@ -178,6 +202,16 @@ class _ApiTokenMiddleware(BaseHTTPMiddleware):
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault(
             "Content-Security-Policy", "frame-ancestors 'none'")
+        # The app shell must never be served stale from the browser's
+        # HTTP cache: with no Cache-Control, an old Last-Modified makes
+        # the browser treat the shell as fresh for hours by heuristic,
+        # and the service worker's network-first fetch would get the
+        # stale copy too (reloads kept the old app.js after the server
+        # file changed). no-cache still allows cheap ETag revalidation
+        # (304 when nothing changed).
+        if path in ("/", "/index.html", "/style.css", "/app.js",
+                    "/manifest.json", "/sw.js"):
+            response.headers["Cache-Control"] = "no-cache"
         return response
 
 
@@ -424,6 +458,17 @@ class MessagingCredentialsRequest(BaseModel):
 def _startup():
     memory.init_db()
     messaging_store.init_db()
+    # Tasks that were "running" when the server last stopped never
+    # finished — mark them honestly instead of leaving them looking
+    # live in the history forever.
+    try:
+        interrupted = memory.mark_interrupted_tasks()
+    except Exception:  # noqa: BLE001 — startup must not die on this
+        logger.warning("Could not mark interrupted tasks", exc_info=True)
+    else:
+        if interrupted:
+            logger.info("Marked %d task(s) as interrupted (server "
+                        "stopped while they were running)", interrupted)
 
 
 @app.get("/health")
@@ -435,6 +480,11 @@ def health_basic():
         "provider": settings.provider,
         "provider_label": settings.provider_label(),
         "model": settings.active_model(),
+        # The header pill shows "Ready" only when a key is actually
+        # set — without it the server is up but chat can't work, and
+        # "Ready" on first run is a lie (the Status panel already
+        # knew, the header didn't).
+        "key_set": bool(settings.active_key()),
         "brain": brain.describe(),
         "approval_mode": settings.approval_mode,
         "browser_headless": settings.browser_headless,
@@ -813,15 +863,26 @@ def open_browser_url(req: BrowserOpenRequest):
     """Open a URL in the agent browser (bookmark "reopen") — the page
     shows live in the chat panel, same as when the agent opens a page.
     The browser must actually launch, so a failure comes back as a
-    plain-English 400 instead of a crash."""
+    plain-English 400 instead of a crash — and the message says what
+    actually failed: a bad URL, a browser that wouldn't start, or a
+    site that didn't load (those are three different fixes)."""
     try:
         result = browser_tool.browser_open(url=req.url)
+    except ValueError as exc:
+        # Plain-English validation from the tool itself (bad scheme,
+        # credentials in the URL, ...) — the message is the answer.
+        raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:  # noqa: BLE001 — browser launch can fail many ways
         logger.warning("Browser open failed for %s", req.url, exc_info=True)
-        raise HTTPException(
-            status_code=400,
-            detail="Couldn't open that page — the browser didn't start.",
-        )
+        msg = str(exc)
+        if "Could not launch Chromium" in msg:
+            detail = "Couldn't open that page — the browser didn't start."
+        elif msg.startswith("Couldn't open "):
+            detail = msg  # plain-English navigation failure from the tool
+        else:
+            detail = ("Couldn't open that page — the site didn't load. "
+                      "Check the address and your connection.")
+        raise HTTPException(status_code=400, detail=detail)
     state = browser_tool.live_state()
     return {"ok": True, "result": result, "state": state}
 
@@ -890,7 +951,11 @@ def list_tasks():
 # NOT in the backup, so the file is safe to keep or move around.
 @app.get("/backup/export")
 def export_backup():
-    return memory.export_data()
+    # Streamed, not built in memory: a long history (hundreds of chats
+    # x 200 messages, 5000 tasks) used to be materialised twice over
+    # (dict + serialised JSON) before the first byte left the server.
+    return StreamingResponse(memory.iter_export_json(),
+                             media_type="application/json")
 
 
 @app.post("/backup/restore")
@@ -925,7 +990,15 @@ def approve_task(task_id: str, req: ApproveRequest):
         raise HTTPException(
             status_code=404, detail="There is no pending approval for this task."
         )
-    approvals.decide(pending["id"], req.approve)
+    if not approvals.decide(pending["id"], req.approve):
+        # The approval was already decided or cancelled (Stop, timeout)
+        # between the check above and this call — say so honestly
+        # instead of claiming the click approved something.
+        raise HTTPException(
+            status_code=409,
+            detail="That approval was already decided or cancelled — "
+                   "the task has moved on.",
+        )
     return {"ok": True, "approved": req.approve}
 
 
