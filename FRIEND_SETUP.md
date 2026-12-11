@@ -60,7 +60,7 @@ own key — it stays on your laptop and is never shared.
 1. Go to [aistudio.google.com](https://aistudio.google.com) → sign in
    with your Google account → **Get API key** → create a key.
 2. In Linda, tap the **⚙️ Settings** button (top right).
-3. **Brain provider** = *Google Gemini (free)* (already the default),
+3. **Brain provider** = *Gemini — free (default)* (already the default),
    paste the key in **Gemini API key**, then **Save settings**.
 4. Tap **Test key** — it should say the key works.
 

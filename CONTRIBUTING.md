@@ -57,8 +57,11 @@ it by deleting tests.
   `.gitignore` and that it is needed at runtime or for docs.
 - Do not bump the version for small fixes. Version bumps
   (`backend/app/config.py`, `backend/__init__.py`,
-  `mobile_app/pubspec.yaml`, `backend/static/sw.js` cache, README)
-  are only for real user-facing releases.
+  `mobile_app/pubspec.yaml`, README)
+  are only for real user-facing releases. Exception: the
+  service-worker cache name in `backend/static/sw.js` is bumped with
+  every shell change (so installed PWAs pick up the new files) even
+  when the version stays the same.
 
 ## Never commit credentials or runtime data
 
