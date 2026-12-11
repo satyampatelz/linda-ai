@@ -51,11 +51,11 @@ class _ChatMsg {
 
 class _ChatScreenState extends State<ChatScreen> {
   static _ChatMsg _welcome() => _ChatMsg(
-        role: 'agent',
-        text:
-            'Hey! I\'m Linda — your personal AI agent.\n\n'
-            'Just tell me what you need, and I\'ll get it done.',
-      );
+    role: 'agent',
+    text:
+        'Hey! I\'m Linda — your personal AI agent.\n\n'
+        'Just tell me what you need, and I\'ll get it done.',
+  );
 
   final List<_ChatMsg> _messages = [_welcome()];
   final TextEditingController _input = TextEditingController();
@@ -63,18 +63,19 @@ class _ChatScreenState extends State<ChatScreen> {
 
   String? _taskId;
   Timer? _pollTimer;
+  // One task poll at a time: on a slow connection a poll can take
+  // longer than the 900ms tick, and overlapping polls resolve out of
+  // order — flashing an older partial reply over a newer one — while
+  // piling up requests. A skipped tick is covered by the next one.
+  bool _polling = false;
   List<TaskStep> _steps = [];
-  final ValueNotifier<List<TaskStep>> _stepsNotifier = ValueNotifier([]);
   PendingApproval? _pendingApproval;
   bool _sending = false;
-  bool _pollInFlight = false;
 
   // Side chats: the conversation currently open + all conversations
   // (most recently active first), mirroring the PWA's Chats list.
   int? _conversationId;
   List<Conversation> _conversations = [];
-  final ValueNotifier<List<Conversation>> _conversationsNotifier =
-      ValueNotifier([]);
 
   // Editing an earlier message: the history index being replaced
   // (null when composing a fresh message).
@@ -82,8 +83,6 @@ class _ChatScreenState extends State<ChatScreen> {
 
   // Composer draft: saved per open chat (debounced) as the user types.
   Timer? _draftTimer;
-  bool _suppressDraftSave = false;
-  int _historyLoadSeq = 0;
 
   // Secure credential box (v0.7): pending token/ID requests, shown as
   // masked input cards in the chat. Dismissed ones stay hidden for
@@ -94,8 +93,6 @@ class _ChatScreenState extends State<ChatScreen> {
   // Voice: mic input + spoken replies (fully on-device, free).
   final VoiceService _voice = VoiceService();
   bool _listening = false;
-  bool _listenStarting = false;
-  bool _listenStopRequested = false;
   int _speakingIndex = -1;
   String _listenBaseText = '';
   Timer? _listenWatchdog;
@@ -136,28 +133,29 @@ class _ChatScreenState extends State<ChatScreen> {
   Future<void> _loadConversations() async {
     try {
       final convs = await widget.api.getConversations();
-      if (mounted) {
-        setState(() => _conversations = convs);
-        _conversationsNotifier.value = convs;
-      }
+      if (mounted) setState(() => _conversations = convs);
     } catch (_) {
       // server down — keep the list we have
     }
   }
 
+  // Guards the history race: switching chats fast can leave two
+  // loads in flight, and a slow response for the chat the user
+  // already left must not overwrite the new chat's transcript (the
+  // PWA had the same bug — a stale load mixed both transcripts).
+  int _historyLoadGen = 0;
+
   /// Restore one side chat's saved transcript (v0.9) below the welcome
   /// bubble. With no id, the server resolves (or creates) the chat.
   Future<void> _loadChatHistory(int? conversationId) async {
-    final seq = ++_historyLoadSeq;
+    final gen = ++_historyLoadGen;
     (List<ChatHistoryMessage>, int?) result;
     try {
-      result = await widget.api.getChatHistory(
-        conversationId: conversationId,
-      );
+      result = await widget.api.getChatHistory(conversationId: conversationId);
     } catch (_) {
       return; // server down — try again next time the app opens
     }
-    if (!mounted || seq != _historyLoadSeq) return;
+    if (!mounted || gen != _historyLoadGen) return;
     final (history, resolvedId) = result;
     setState(() {
       if (resolvedId != null) _conversationId = resolvedId;
@@ -180,7 +178,7 @@ class _ChatScreenState extends State<ChatScreen> {
     _scrollToBottom();
     // Restore this chat's unsent draft, if the composer is empty.
     final draft = await DraftPrefs.loadDraft(resolvedId);
-    if (!mounted || seq != _historyLoadSeq) return;
+    if (!mounted || gen != _historyLoadGen) return;
     if (draft != null && _input.text.isEmpty) {
       setState(() => _input.text = draft);
     }
@@ -189,13 +187,8 @@ class _ChatScreenState extends State<ChatScreen> {
   /// Composer draft auto-save: every keystroke restarts a 400ms
   /// timer; when it fires, the draft is saved for the open chat.
   void _onInputChanged() {
-    if (_suppressDraftSave) return;
     _draftTimer?.cancel();
-    final conversationId = _conversationId;
-    final text = _input.text;
-    _draftTimer = Timer(const Duration(milliseconds: 400), () {
-      unawaited(DraftPrefs.saveDraft(conversationId, text));
-    });
+    _draftTimer = Timer(const Duration(milliseconds: 400), _saveDraftNow);
   }
 
   void _saveDraftNow() {
@@ -245,13 +238,10 @@ class _ChatScreenState extends State<ChatScreen> {
     // Keep the old chat's unsent draft, clear the composer for the
     // new chat (its own draft is restored by _loadChatHistory).
     _flushDraft();
-    _suppressDraftSave = true;
     _input.clear();
-    _suppressDraftSave = false;
     if (mounted) setState(() => _editingHistoryIndex = null);
     _conversationId = id;
     _steps = [];
-    _stepsNotifier.value = [];
     _pendingApproval = null;
     await _loadChatHistory(id);
   }
@@ -279,9 +269,7 @@ class _ChatScreenState extends State<ChatScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Delete chat?'),
-        content: Text(
-          'Delete chat "${c.title}"? Its messages will be gone.',
-        ),
+        content: Text('Delete chat "${c.title}"? Its messages will be gone.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -334,8 +322,18 @@ class _ChatScreenState extends State<ChatScreen> {
     final d = DateTime.tryParse(iso)?.toLocal();
     if (d == null) return '';
     const months = [
-      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
     ];
     final hour = d.hour % 12 == 0 ? 12 : d.hour % 12;
     final ampm = d.hour < 12 ? 'AM' : 'PM';
@@ -371,9 +369,7 @@ class _ChatScreenState extends State<ChatScreen> {
   void dispose() {
     _pollTimer?.cancel();
     _listenWatchdog?.cancel();
-    _flushDraft();
-    _stepsNotifier.dispose();
-    _conversationsNotifier.dispose();
+    _draftTimer?.cancel();
     unawaited(_voice.dispose());
     _input.dispose();
     _findCtrl.dispose();
@@ -511,11 +507,8 @@ class _ChatScreenState extends State<ChatScreen> {
     unawaited(DraftPrefs.clearDraft(_conversationId));
     setState(() {
       _messages.add(_ChatMsg(role: 'user', text: text));
-      _messages.add(
-        _ChatMsg(role: 'agent', text: 'Working…', isWorking: true),
-      );
+      _messages.add(_ChatMsg(role: 'agent', text: 'Working…', isWorking: true));
       _steps = [];
-      _stepsNotifier.value = [];
       _pendingApproval = null;
       _sending = true;
     });
@@ -554,60 +547,43 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _pollOnce() async {
     final taskId = _taskId;
-    if (taskId == null || _pollInFlight) return;
-    _pollInFlight = true;
-    LindaTask task;
+    if (taskId == null || _polling) return;
+    _polling = true;
     try {
-      task = await widget.api.getTask(taskId);
-    } on ApiException catch (e) {
-      _pollInFlight = false;
+      LindaTask task;
+      try {
+        task = await widget.api.getTask(taskId);
+      } catch (_) {
+        return; // transient hiccup — keep polling
+      }
       if (!mounted || _taskId != taskId) return;
-      if (e.statusCode == 404 || e.statusCode == 401) {
-        _finishTask(LindaTask(
-          id: taskId,
-          message: '',
-          status: 'error',
-          steps: const [],
-          result: null,
-          createdAt: '',
-          pendingApproval: null,
-          error: e.statusCode == 404
-              ? 'This task is no longer on the server (it may have restarted). Send the message again.'
-              : 'The server rejected the API token. Check it in Settings.',
-        ));
-      }
-      return; // other failures are transient — keep polling
-    } catch (_) {
-      _pollInFlight = false;
-      return; // transient hiccup — keep polling
-    }
-    _pollInFlight = false;
-    if (!mounted || _taskId != taskId) return;
-    setState(() {
-      _steps = task.steps;
-      _stepsNotifier.value = task.steps;
-      _pendingApproval = task.pendingApproval;
-      final bubble = _messages.lastWhere(
-        (m) => m.role == 'agent' && m.isWorking,
-        orElse: () => _messages.last,
-      );
-      if (bubble.isWorking) {
-        // Streaming: an "answer" partial fills the bubble as the
-        // reply is generated; a "thought" partial is the plan line.
-        if (task.partialKind == 'answer' &&
-            (task.partialText ?? '').isNotEmpty) {
-          bubble.partialText = task.partialText;
-        } else if (task.partialKind == 'thought' &&
-            (task.partialText ?? '').isNotEmpty) {
-          bubble.stepLine = task.partialText;
-        } else if (task.steps.isNotEmpty) {
-          final last = task.steps.last;
-          bubble.stepLine = 'Step ${last.n}: ${last.action}';
+      setState(() {
+        _steps = task.steps;
+        _pendingApproval = task.pendingApproval;
+        final bubble = _messages.lastWhere(
+          (m) => m.role == 'agent' && m.isWorking,
+          orElse: () => _messages.last,
+        );
+        if (bubble.isWorking) {
+          // Streaming: an "answer" partial fills the bubble as the
+          // reply is generated; a "thought" partial is the plan line.
+          if (task.partialKind == 'answer' &&
+              (task.partialText ?? '').isNotEmpty) {
+            bubble.partialText = task.partialText;
+          } else if (task.partialKind == 'thought' &&
+              (task.partialText ?? '').isNotEmpty) {
+            bubble.stepLine = task.partialText;
+          } else if (task.steps.isNotEmpty) {
+            final last = task.steps.last;
+            bubble.stepLine = 'Step ${last.n}: ${last.action}';
+          }
         }
+      });
+      if (task.isFinished) {
+        _finishTask(task);
       }
-    });
-    if (task.isFinished) {
-      _finishTask(task);
+    } finally {
+      _polling = false;
     }
   }
 
@@ -673,14 +649,12 @@ class _ChatScreenState extends State<ChatScreen> {
   /// transcript lands in the composer for editing — never auto-sent.
   Future<void> _toggleMic() async {
     if (_listening) {
-      if (_listenStarting) _listenStopRequested = true;
       await _voice.stopListening();
       return; // the watchdog clears the listening UI
     }
     _listenBaseText = _input.text.trim();
-    _listenStarting = true;
-    _listenStopRequested = false;
     setState(() => _listening = true);
+    _startListenWatchdog();
     await _voice.startListening(
       onTranscript: (text, isFinal) {
         if (!mounted || text.isEmpty) return;
@@ -695,19 +669,8 @@ class _ChatScreenState extends State<ChatScreen> {
         _showError(message);
       },
     );
-    _listenStarting = false;
-    if (_listenStopRequested) {
-      _listenStopRequested = false;
-      await _voice.stopListening();
-    }
-    if (!mounted) return;
-    if (!_voice.isListening) {
-      setState(() => _listening = false);
-      return;
-    }
-    // Start the watchdog only once the recognizer is actually live;
-    // starting it during async init cleared the UI while mic was on.
-    _startListenWatchdog();
+    // If listening failed fast (no permission etc.), the watchdog
+    // sees isListening == false and clears the UI on its next tick.
   }
 
   /// The recognizer stops on its own when the user pauses; poll its
@@ -792,15 +755,15 @@ class _ChatScreenState extends State<ChatScreen> {
                     ),
                   ),
                   Expanded(
-                    child: ValueListenableBuilder<List<TaskStep>>(
-                      valueListenable: _stepsNotifier,
-                      builder: (context, steps, _) => steps.isEmpty
+                    child: _steps.isEmpty
                         ? Center(
                             child: Padding(
                               padding: EdgeInsets.all(24),
                               child: Text(
                                 'Your agent\'s steps will appear here live.',
-                                style: TextStyle(color: LindaTheme.mutedFor(context)),
+                                style: TextStyle(
+                                  color: LindaTheme.mutedFor(context),
+                                ),
                                 textAlign: TextAlign.center,
                               ),
                             ),
@@ -811,13 +774,12 @@ class _ChatScreenState extends State<ChatScreen> {
                               horizontal: 12,
                               vertical: 4,
                             ),
-                            itemCount: steps.length,
+                            itemCount: _steps.length,
                             itemBuilder: (context, i) {
-                              final s = steps[i];
+                              final s = _steps[i];
                               return _StepCard(step: s, api: widget.api);
                             },
                           ),
-                    ),
                   ),
                 ],
               ),
@@ -890,10 +852,7 @@ class _ChatScreenState extends State<ChatScreen> {
                         ),
                       ),
                       Expanded(
-                        child: ValueListenableBuilder<List<Conversation>>(
-                          valueListenable: _conversationsNotifier,
-                          builder: (context, conversations, _) =>
-                              conversations.isEmpty
+                        child: _conversations.isEmpty
                             ? Center(
                                 child: Padding(
                                   padding: EdgeInsets.all(24),
@@ -912,16 +871,16 @@ class _ChatScreenState extends State<ChatScreen> {
                                   horizontal: 12,
                                   vertical: 4,
                                 ),
-                                itemCount: conversations.length,
+                                itemCount: _conversations.length,
                                 itemBuilder: (context, i) {
-                                  final c = conversations[i];
+                                  final c = _conversations[i];
                                   final active = c.id == _conversationId;
                                   return Card(
                                     margin: const EdgeInsets.only(bottom: 8),
                                     color: active
                                         ? (LindaTheme.isDark(context)
-                                            ? const Color(0xFF0A2E22)
-                                            : const Color(0xFFDFF3E6))
+                                              ? const Color(0xFF2A3358)
+                                              : const Color(0xFFEEF2FF))
                                         : null,
                                     child: ListTile(
                                       title: Row(
@@ -975,9 +934,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                                 : 'Pin chat',
                                             onPressed: () async {
                                               await _togglePin(c);
-                                              if (sheetContext.mounted) {
-                                                setSheetState(() {});
-                                              }
+                                              setSheetState(() {});
                                             },
                                           ),
                                           IconButton(
@@ -988,9 +945,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                             tooltip: 'Delete chat',
                                             onPressed: () async {
                                               await _deleteConversation(c);
-                                              if (sheetContext.mounted) {
-                                                setSheetState(() {});
-                                              }
+                                              setSheetState(() {});
                                             },
                                           ),
                                         ],
@@ -1003,7 +958,6 @@ class _ChatScreenState extends State<ChatScreen> {
                                   );
                                 },
                               ),
-                        ),
                       ),
                     ],
                   ),
@@ -1112,7 +1066,8 @@ class _ChatScreenState extends State<ChatScreen> {
               // The current find match inside this bubble (its start
               // offset), or null when the current match is elsewhere.
               int? currentStart;
-              if (_findOpen && _findCurrent >= 0 &&
+              if (_findOpen &&
+                  _findCurrent >= 0 &&
                   _findCurrent < _findMatches.length &&
                   _findMatches[_findCurrent].msg == i) {
                 currentStart = _findMatches[_findCurrent].start;
@@ -1140,7 +1095,6 @@ class _ChatScreenState extends State<ChatScreen> {
           _ApprovalCard(approval: _pendingApproval!, onDecide: _decideApproval),
         for (final p in _pendingCredentials)
           _SecureCredentialCard(
-            key: ValueKey('credential-${p.platform}'),
             api: widget.api,
             pending: p,
             onSaved: _checkMessagingPending,
@@ -1154,9 +1108,7 @@ class _ChatScreenState extends State<ChatScreen> {
               alignment: Alignment.centerLeft,
               child: ActionChip(
                 avatar: const LindaIcon('list', size: 18),
-                label: Text(
-                  'Live steps (${_steps.length}) — tap to view',
-                ),
+                label: Text('Live steps (${_steps.length}) — tap to view'),
                 onPressed: _openStepsSheet,
                 backgroundColor: LindaTheme.glassStrongFor(context),
               ),
@@ -1196,10 +1148,7 @@ class _ChatScreenState extends State<ChatScreen> {
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
             child: Container(
-              padding: const EdgeInsets.symmetric(
-                horizontal: 12,
-                vertical: 7,
-              ),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
               decoration: BoxDecoration(
                 color: LindaTheme.glassStrongFor(context),
                 borderRadius: BorderRadius.circular(999),
@@ -1280,15 +1229,17 @@ class _MessageBubble extends StatelessWidget {
         spans.add(TextSpan(text: text.substring(pos, idx), style: base));
       }
       final isCurrent = currentMatchStart != null && idx == currentMatchStart;
-      spans.add(TextSpan(
-        text: text.substring(idx, idx + q.length),
-        style: base.copyWith(
-          backgroundColor: isCurrent
-              ? const Color(0xFFF59E0B)
-              : const Color(0x73FBBF24),
-          color: isCurrent ? Colors.white : base.color,
+      spans.add(
+        TextSpan(
+          text: text.substring(idx, idx + q.length),
+          style: base.copyWith(
+            backgroundColor: isCurrent
+                ? const Color(0xFFF59E0B)
+                : const Color(0x73FBBF24),
+            color: isCurrent ? Colors.white : base.color,
+          ),
         ),
-      ));
+      );
       pos = idx + q.length;
       idx = lower.indexOf(q, pos);
     }
@@ -1322,9 +1273,8 @@ class _MessageBubble extends StatelessWidget {
                       vertical: 10,
                     ),
                     decoration: BoxDecoration(
-                      gradient: isUser
-                          ? LindaTheme.userBubbleGradientFor(context)
-                          : LindaTheme.agentBubbleGradientFor(context),
+                      gradient: isUser ? LindaTheme.userBubbleGradient : null,
+                      color: isUser ? null : LindaTheme.agentBubbleFor(context),
                       borderRadius: BorderRadius.only(
                         topLeft: const Radius.circular(18),
                         topRight: const Radius.circular(18),
@@ -1337,12 +1287,12 @@ class _MessageBubble extends StatelessWidget {
                       ),
                       boxShadow: const [
                         BoxShadow(
-                          color: Color(0x14064E3B),
+                          color: Color(0x145A6EA0),
                           blurRadius: 2,
                           offset: Offset(0, 1),
                         ),
                         BoxShadow(
-                          color: Color(0x26064E3B),
+                          color: Color(0x265A6EA0),
                           blurRadius: 20,
                           offset: Offset(0, 6),
                         ),
@@ -1351,8 +1301,7 @@ class _MessageBubble extends StatelessWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        if (msg.isWorking &&
-                            (msg.partialText ?? '').isNotEmpty)
+                        if (msg.isWorking && (msg.partialText ?? '').isNotEmpty)
                           // The reply is streaming in — show it as it
                           // is generated, with a small spinner below.
                           Column(
@@ -1361,8 +1310,7 @@ class _MessageBubble extends StatelessWidget {
                               Text(
                                 msg.partialText!,
                                 style: TextStyle(
-                                  fontSize:
-                                      LindaTheme.chatFontSize(fontSize),
+                                  fontSize: LindaTheme.chatFontSize(fontSize),
                                   color: LindaTheme.textFor(context),
                                 ),
                               ),
@@ -1397,13 +1345,12 @@ class _MessageBubble extends StatelessWidget {
                               children: _highlightSpans(
                                 msg.text,
                                 TextStyle(
-                                  fontSize:
-                                      LindaTheme.chatFontSize(fontSize),
+                                  fontSize: LindaTheme.chatFontSize(fontSize),
                                   color: isUser
-                                      ? LindaTheme.textFor(context)
+                                      ? Colors.white
                                       : (msg.isError
-                                          ? LindaTheme.danger
-                                          : LindaTheme.textFor(context)),
+                                            ? LindaTheme.danger
+                                            : LindaTheme.textFor(context)),
                                 ),
                               ),
                             ),
@@ -1432,9 +1379,7 @@ class _MessageBubble extends StatelessWidget {
                         width: 30,
                         height: 30,
                         decoration: BoxDecoration(
-                          gradient: speaking
-                              ? LindaTheme.accentGradient
-                              : null,
+                          gradient: speaking ? LindaTheme.accentGradient : null,
                           color: speaking
                               ? null
                               : LindaTheme.glassStrongFor(context),
@@ -1445,7 +1390,7 @@ class _MessageBubble extends StatelessWidget {
                           ),
                           boxShadow: const [
                             BoxShadow(
-                              color: Color(0x33064E3B),
+                              color: Color(0x335A6EA0),
                               blurRadius: 12,
                               offset: Offset(0, 4),
                             ),
@@ -1486,7 +1431,7 @@ class _MessageBubble extends StatelessWidget {
                           ),
                           boxShadow: const [
                             BoxShadow(
-                              color: Color(0x33064E3B),
+                              color: Color(0x335A6EA0),
                               blurRadius: 12,
                               offset: Offset(0, 4),
                             ),
@@ -1539,10 +1484,7 @@ class _ApprovalCard extends StatelessWidget {
           const SizedBox(height: 4),
           Text(
             '${approval.action} — ${approval.detail}',
-            style: TextStyle(
-              color: LindaTheme.mutedFor(context),
-              fontSize: 13,
-            ),
+            style: TextStyle(color: LindaTheme.mutedFor(context), fontSize: 13),
           ),
           const SizedBox(height: 10),
           Row(
@@ -1580,7 +1522,6 @@ class _ApprovalCard extends StatelessWidget {
 /// chat message. Values are never logged or shown back.
 class _SecureCredentialCard extends StatefulWidget {
   const _SecureCredentialCard({
-    super.key,
     required this.api,
     required this.pending,
     required this.onSaved,
@@ -1652,19 +1593,6 @@ class _SecureCredentialCardState extends State<_SecureCredentialCard> {
   }
 
   @override
-  void didUpdateWidget(covariant _SecureCredentialCard oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.pending.platform != widget.pending.platform ||
-        oldWidget.pending.fields.join(',') != widget.pending.fields.join(',')) {
-      _doneMessage = null;
-      _error = null;
-      for (final field in _orderedFields) {
-        _controllers.putIfAbsent(field, TextEditingController.new);
-      }
-    }
-  }
-
-  @override
   void dispose() {
     for (final c in _controllers.values) {
       c.dispose();
@@ -1672,9 +1600,8 @@ class _SecureCredentialCardState extends State<_SecureCredentialCard> {
     super.dispose();
   }
 
-  List<String> get _orderedFields => _order
-      .where((f) => widget.pending.fields.contains(f))
-      .toList();
+  List<String> get _orderedFields =>
+      _order.where((f) => widget.pending.fields.contains(f)).toList();
 
   String get _name =>
       widget.pending.platform == 'whatsapp' ? 'WhatsApp' : 'Instagram';
@@ -1728,10 +1655,10 @@ class _SecureCredentialCardState extends State<_SecureCredentialCard> {
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
           colors: LindaTheme.isDark(context)
-              ? [Color(0xFF0A2E22), Color(0xFF173D2C), Color(0xFF2A2410)]
-              : [Color(0xFFECFDF5), Color(0xFFFFF8E6), Color(0xFFFEF3C7)],
+              ? [Color(0xFF1B2340), Color(0xFF2A2140), Color(0xFF3A2F10)]
+              : [Color(0xFFEEF2FF), Color(0xFFFDF4FF), Color(0xFFFFF7ED)],
         ),
-        border: Border.all(color: LindaTheme.borderFor(context)),
+        border: Border.all(color: const Color(0xFFC7D2FE)),
         borderRadius: BorderRadius.circular(18),
       ),
       child: Column(
@@ -1813,9 +1740,7 @@ class _SecureCredentialCardState extends State<_SecureCredentialCard> {
                 style: FilledButton.styleFrom(
                   backgroundColor: LindaTheme.green,
                 ),
-                child: Text(
-                  _saving ? 'Saving…' : 'Save — turn on auto-reply',
-                ),
+                child: Text(_saving ? 'Saving…' : 'Save — turn on auto-reply'),
               ),
             ),
           ],
@@ -1856,10 +1781,7 @@ class _Composer extends StatelessWidget {
       decoration: BoxDecoration(
         color: LindaTheme.glassFor(context),
         border: Border(
-          top: BorderSide(
-            color: LindaTheme.borderFor(context),
-            width: 0.75,
-          ),
+          top: BorderSide(color: LindaTheme.borderFor(context), width: 0.75),
         ),
       ),
       child: Row(
@@ -1874,7 +1796,7 @@ class _Composer extends StatelessWidget {
               onSubmitted: (_) => onSend(),
               decoration: InputDecoration(
                 hintText: 'Tell Linda what to do…',
-                hintStyle: TextStyle(color: LindaTheme.mutedFor(context)),
+                hintStyle: const TextStyle(color: Color(0xFF94A3C8)),
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(28),
                 ),
@@ -1901,8 +1823,8 @@ class _Composer extends StatelessWidget {
                       begin: Alignment.topLeft,
                       end: Alignment.bottomRight,
                       colors: LindaTheme.isDark(context)
-                          ? [Color(0xF50A2E22), Color(0xEB06231A)]
-                          : [Color(0xF5FFFDF5), Color(0xEBDCF2E4)],
+                          ? [Color(0xF51E2748), Color(0xEB2A3358)]
+                          : [Color(0xF5FFFFFF), Color(0xEBE9E2FD)],
                     ),
               shape: BoxShape.circle,
               border: Border.all(
@@ -1995,9 +1917,14 @@ class _BrowserPanelState extends State<_BrowserPanel> {
   Uint8List? _frame;
   Timer? _stateTimer;
   Timer? _frameTimer;
+  // One state poll / one frame fetch at a time: on a slow connection
+  // either can outlast its tick (1s / 700ms), and overlapping calls
+  // resolve out of order — flashing an older frame over a newer one
+  // — while piling up requests. A skipped tick is covered by the
+  // next one (same guard as the PWA's frame fetch).
+  bool _pollingState = false;
+  bool _fetchingFrame = false;
   bool _stopping = false;
-  bool _statePollInFlight = false;
-  bool _frameFetchInFlight = false;
   final TextEditingController _typeController = TextEditingController();
 
   // Saved browser pages (GET /browser/bookmarks) — loaded once at
@@ -2016,12 +1943,9 @@ class _BrowserPanelState extends State<_BrowserPanel> {
       const Duration(seconds: 1),
       (_) => unawaited(_pollState()),
     );
-    _frameTimer = Timer.periodic(
-      const Duration(milliseconds: 700),
-      (_) {
-        if (_open) unawaited(_fetchFrame());
-      },
-    );
+    _frameTimer = Timer.periodic(const Duration(milliseconds: 700), (_) {
+      if (_open) unawaited(_fetchFrame());
+    });
   }
 
   @override
@@ -2033,21 +1957,21 @@ class _BrowserPanelState extends State<_BrowserPanel> {
   }
 
   Future<void> _pollState() async {
-    if (_statePollInFlight) return;
-    _statePollInFlight = true;
+    if (_pollingState) return;
+    _pollingState = true;
     try {
       final s = await widget.api.browserState();
       if (!mounted || s == null) return;
       setState(() => _state = s);
       if (s.open && _frame == null) unawaited(_fetchFrame());
     } finally {
-      _statePollInFlight = false;
+      _pollingState = false;
     }
   }
 
   Future<void> _fetchFrame() async {
-    if (_frameFetchInFlight) return;
-    _frameFetchInFlight = true;
+    if (_fetchingFrame) return;
+    _fetchingFrame = true;
     try {
       final bytes = await widget.api.fetchShot(
         '/browser/shot?t=${DateTime.now().millisecondsSinceEpoch}',
@@ -2055,7 +1979,7 @@ class _BrowserPanelState extends State<_BrowserPanel> {
       if (!mounted || bytes == null) return;
       setState(() => _frame = bytes);
     } finally {
-      _frameFetchInFlight = false;
+      _fetchingFrame = false;
     }
   }
 
@@ -2095,9 +2019,9 @@ class _BrowserPanelState extends State<_BrowserPanel> {
     try {
       await widget.api.saveBookmark(url, title);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Bookmarked')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Bookmarked')));
       await _loadBookmarks();
     } catch (e) {
       if (!mounted) return;
@@ -2117,9 +2041,9 @@ class _BrowserPanelState extends State<_BrowserPanel> {
     if (!mounted) return;
     if (s != null) {
       _applyState(s);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Opened ${b.title}')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Opened ${b.title}')));
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -2157,7 +2081,8 @@ class _BrowserPanelState extends State<_BrowserPanel> {
     final res = await widget.api.browserStop();
     if (!mounted) return;
     setState(() => _stopping = false);
-    final message = (res?['message'] as String?) ??
+    final message =
+        (res?['message'] as String?) ??
         "The stop request didn't reach the server — try again.";
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -2173,15 +2098,15 @@ class _BrowserPanelState extends State<_BrowserPanel> {
     if (!mounted) return;
     final frame = _frame;
     if (frame == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Loading the live view…')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Loading the live view…')));
       return;
     }
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => Dialog.fullscreen(
-        backgroundColor: const Color(0xD103130E),
+        backgroundColor: const Color(0xD10F1223),
         child: GestureDetector(
           onTap: () => Navigator.of(dialogContext).pop(),
           child: Center(
@@ -2205,10 +2130,14 @@ class _BrowserPanelState extends State<_BrowserPanel> {
 
   void _onTap(TapDownDetails details, Size size) {
     if (!_controlled || size.width == 0 || size.height == 0) return;
-    final x = (details.localPosition.dx / size.width * _viewportW)
-        .clamp(0.0, _viewportW);
-    final y = (details.localPosition.dy / size.height * _viewportH)
-        .clamp(0.0, _viewportH);
+    final x = (details.localPosition.dx / size.width * _viewportW).clamp(
+      0.0,
+      _viewportW,
+    );
+    final y = (details.localPosition.dy / size.height * _viewportH).clamp(
+      0.0,
+      _viewportH,
+    );
     unawaited(_sendInput({'type': 'click', 'x': x, 'y': y}));
   }
 
@@ -2230,16 +2159,14 @@ class _BrowserPanelState extends State<_BrowserPanel> {
         color: LindaTheme.glassStrongFor(context),
         borderRadius: BorderRadius.circular(14),
         border: Border.all(
-          color: controlled
-              ? LindaTheme.accent
-              : LindaTheme.borderFor(context),
+          color: controlled ? LindaTheme.accent : LindaTheme.borderFor(context),
           width: controlled ? 1.5 : 0.75,
         ),
         boxShadow: [
           BoxShadow(
             color: controlled
                 ? LindaTheme.accent.withValues(alpha: 0.35)
-                : const Color(0x23064E3B),
+                : const Color(0x235A6EA0),
             blurRadius: controlled ? 16 : 8,
             offset: const Offset(0, 3),
           ),
@@ -2289,8 +2216,8 @@ class _BrowserPanelState extends State<_BrowserPanel> {
             padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
             decoration: BoxDecoration(
               color: LindaTheme.isDark(context)
-                  ? const Color(0x8C03130E)
-                  : const Color(0x8CFFFDF5),
+                  ? const Color(0x8C1B2340)
+                  : const Color(0x8CFFFFFF),
               border: Border(
                 top: BorderSide(
                   color: LindaTheme.borderFor(context),
@@ -2346,8 +2273,7 @@ class _BrowserPanelState extends State<_BrowserPanel> {
                 const SizedBox(width: 7),
                 Expanded(
                   child: FilledButton(
-                    onPressed:
-                        _stopping ? null : () => unawaited(_stopTask()),
+                    onPressed: _stopping ? null : () => unawaited(_stopTask()),
                     style: FilledButton.styleFrom(
                       backgroundColor: LindaTheme.danger,
                       padding: const EdgeInsets.symmetric(
@@ -2366,8 +2292,9 @@ class _BrowserPanelState extends State<_BrowserPanel> {
                   child: FilledButton(
                     onPressed: () => unawaited(_toggleControl()),
                     style: FilledButton.styleFrom(
-                      backgroundColor:
-                          controlled ? LindaTheme.green : LindaTheme.accent,
+                      backgroundColor: controlled
+                          ? LindaTheme.green
+                          : LindaTheme.accent,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 4,
                         vertical: 10,
@@ -2467,15 +2394,11 @@ class _BrowserPanelState extends State<_BrowserPanel> {
                     ),
                   ),
                   const SizedBox(width: 7),
-                  FilledButton(
-                    onPressed: _sendType,
-                    child: const Text('Send'),
-                  ),
+                  FilledButton(onPressed: _sendType, child: const Text('Send')),
                   const SizedBox(width: 7),
                   OutlinedButton(
-                    onPressed: () => unawaited(
-                      _sendInput({'type': 'key', 'key': 'Enter'}),
-                    ),
+                    onPressed: () =>
+                        unawaited(_sendInput({'type': 'key', 'key': 'Enter'})),
                     child: const Text('Enter'),
                   ),
                 ],
@@ -2524,13 +2447,13 @@ class _StepCard extends StatelessWidget {
                 padding: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
                   color: LindaTheme.isDark(context)
-                      ? const Color(0xFF06231A)
-                      : const Color(0xFFEEF8F1),
+                      ? const Color(0xFF1B2340)
+                      : const Color(0xFFF1F5FF),
                   borderRadius: BorderRadius.circular(8),
                   border: Border.all(
                     color: LindaTheme.isDark(context)
                         ? LindaTheme.darkBorder
-                        : const Color(0xFFCFE3D4),
+                        : const Color(0xFFE0E7FF),
                   ),
                 ),
                 child: Text(step.result, style: const TextStyle(fontSize: 12)),
@@ -2540,7 +2463,10 @@ class _StepCard extends StatelessWidget {
             if (shot != null && shot.isNotEmpty) ...[
               const SizedBox(height: 8),
               FutureBuilder<Uint8List?>(
-                future: _shotFutures.putIfAbsent(shot, () => api.fetchShot(shot)),
+                future: _shotFutures.putIfAbsent(
+                  shot,
+                  () => api.fetchShot(shot),
+                ),
                 builder: (context, snap) {
                   final bytes = snap.data;
                   if (bytes == null) return const SizedBox.shrink();
