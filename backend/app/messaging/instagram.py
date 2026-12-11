@@ -12,7 +12,8 @@ import logging
 
 import httpx
 
-from .whatsapp import GRAPH_BASE, GRAPH_VERSION, MessagingError
+from .whatsapp import (GRAPH_BASE, GRAPH_VERSION, MessagingError,
+                       _check_target_id, _error_detail)
 
 logger = logging.getLogger("linda.messaging.instagram")
 
@@ -82,6 +83,7 @@ def send_text(recipient_id: str, text: str, token: str, page_id: str,
     body = (text or "").strip()
     if len(body) > MAX_TEXT_LEN:
         body = body[: MAX_TEXT_LEN - 3].rstrip() + "..."
+    page_id = _check_target_id(page_id, "page ID")
     url = f"{GRAPH_BASE}/{GRAPH_VERSION}/{page_id}/messages"
     try:
         # trust_env=False: ignore proxy env vars — a malformed NO_PROXY
@@ -102,17 +104,12 @@ def send_text(recipient_id: str, text: str, token: str, page_id: str,
     except httpx.HTTPError as e:
         raise MessagingError(f"Instagram send failed (network): {e}") from e
     if resp.status_code >= 400:
-        detail = ""
-        try:
-            err = resp.json().get("error", {})
-            detail = f" — {err.get('message', '')} (code {err.get('code', '?')})"
-        except ValueError:
-            detail = f" — {resp.text[:200]}"
         raise MessagingError(
-            f"Instagram send rejected (HTTP {resp.status_code}){detail}")
+            f"Instagram send rejected (HTTP {resp.status_code})"
+            f"{_error_detail(resp)}")
     try:
         return resp.json()["message_id"]
-    except (KeyError, ValueError):
+    except (KeyError, TypeError, ValueError):
         logger.warning("Instagram send: unparseable success response: %s",
                        resp.text[:300])
         return ""

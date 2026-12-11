@@ -18,7 +18,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent.parent))
 
 from backend.app.gmail.client import (  # noqa: E402
-    CLIENT_SECRET_PATHS, SCOPES, TOKEN_PATH, _find_client_secret)
+    CLIENT_SECRET_PATHS, SCOPES, TOKEN_PATH, _atomic_write_text,
+    _find_client_secret)
 
 
 def main() -> int:
@@ -40,12 +41,9 @@ def main() -> int:
     print("(Sign in, then click Allow — the token will be saved to data/token.json.)")
     flow = InstalledAppFlow.from_client_secrets_file(str(secret), SCOPES)
     creds = flow.run_local_server(port=0)
-    TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
-    TOKEN_PATH.write_text(creds.to_json())
-    try:
-        TOKEN_PATH.chmod(0o600)  # token is a credential — owner-only
-    except OSError:
-        pass  # best effort (e.g. Windows ACLs differ)
+    # Atomic write (same helper as the refresh path): a kill mid-write
+    # must never leave a truncated token.json behind.
+    _atomic_write_text(TOKEN_PATH, creds.to_json())
     print()
     print(f"Done! Token saved: {TOKEN_PATH}")
     print("Now ask Linda in chat: 'what's new in my Gmail?'")

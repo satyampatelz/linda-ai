@@ -232,14 +232,38 @@ def redact_otp_text(text: str) -> str:
 
 
 def _redact_args(action: str, args: dict) -> dict:
-    """Mask one-time codes in tool args before they are stored or
-    logged. Only browser_fill_otp ever carries a code."""
-    if action == "browser_fill_otp" and isinstance(args, dict) \
-            and "code" in args:
-        masked = dict(args)
+    """Mask one-time codes and secrets in tool args before they are stored
+    or logged. Only a few tools ever carry a secret: browser_fill_otp (the
+    code), browser_type (typed text — often a password), browser_fill_form
+    (field values — often passwords), and the git tools (a remote URL may
+    embed credentials, https://user:token@...). Anything else passes
+    through untouched."""
+    if not isinstance(args, dict):
+        return args
+    masked = dict(args)
+    if action == "browser_fill_otp" and "code" in masked:
         masked["code"] = _CODE_MASK
-        return masked
-    return args
+    if action == "browser_type":
+        for key in ("text", "value"):
+            if key in masked:
+                masked[key] = _CODE_MASK
+    if action == "browser_fill_form" and isinstance(
+            masked.get("fields"), list):
+        masked["fields"] = [
+            {**f, "value": _CODE_MASK}
+            if isinstance(f, dict) and "value" in f else f
+            for f in masked["fields"]
+        ]
+    # A credential-bearing URL in any string arg (git remote/clone) —
+    # mask the password part, keep the rest (it identifies the repo).
+    for key, value in list(masked.items()):
+        if isinstance(value, str) and "://" in value:
+            masked[key] = github_tool.mask_url_credentials(value)
+    return masked
+
+
+# "OTP found: 482916 ..." — find_otp's own result carries the code.
+_OTP_FOUND_RE = re.compile(r"(OTP found: )\d{4,8}")
 
 
 def _redact_step(step: dict) -> dict:
@@ -249,6 +273,12 @@ def _redact_step(step: dict) -> dict:
     step["args"] = _redact_args(step.get("action", ""), step.get("args") or {})
     if step.get("action") == "finish":
         step["result"] = redact_otp_text(step.get("result") or "")
+    if step.get("action") == "find_otp":
+        # The tool's result itself carries the code ("OTP found:
+        # 482916 ...") — the model needs it in the live observation,
+        # but the stored step must not keep it.
+        step["result"] = _OTP_FOUND_RE.sub(
+            r"\1" + _CODE_MASK, step.get("result") or "")
     return step
 
 
@@ -292,6 +322,20 @@ class TaskStore:
                 "partial": None,
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
+        # Record the task in the SQLite log NOW, as "running" — the
+        # finish/error paths overwrite this row when the task ends, but
+        # a server kill mid-task used to leave no trace of it at all:
+        # the in-memory task vanished and the history had nothing. On
+        # the next startup the orphaned "running" row is marked
+        # "interrupted" (memory.mark_interrupted_tasks), so the history
+        # honestly shows the task never finished. Best-effort: a DB
+        # failure here must never break starting the task.
+        try:
+            memory.log_task(task_id, redact_otp_text(message), "",
+                            "running")
+        except Exception:  # noqa: BLE001 — the task itself matters more
+            logger.warning("Could not log new task %s to history",
+                           task_id, exc_info=True)
         return task_id
 
     def request_stop(self, task_id: str) -> bool:
@@ -616,6 +660,25 @@ _MAX_MEMORY_FACTS = 50
 _MAX_MEMORY_VALUE_CHARS = 200
 _MAX_MEMORY_BLOCK_CHARS = 4000
 
+# Cap on the conversation sent to the brain each step: the system
+# prompt + the original user message + the last 10 exchanges (20
+# messages). Without this, every brain call re-sent the whole history
+# — at 50 steps × up to 3000 chars of observation per step, the last
+# calls carried ~150k chars (~40k tokens) of mostly stale tool output,
+# making each step slower and pricier while the model drowned in old
+# results. The task itself is never trimmed away (messages[1] is the
+# original instruction), only middle turns the model has already acted
+# on. Applied fresh before every brain call, so the live list keeps
+# growing for the transcript while the brain only ever sees the cap.
+_MAX_BRAIN_MESSAGES = 22
+
+
+def _trim_messages(messages: list) -> list:
+    """The brain-bound slice of the task history (see _MAX_BRAIN_MESSAGES)."""
+    if len(messages) <= _MAX_BRAIN_MESSAGES:
+        return messages
+    return messages[:2] + messages[-(_MAX_BRAIN_MESSAGES - 2):]
+
 
 def _memory_context() -> str:
     """The saved-facts block appended to the system prompt for every
@@ -671,7 +734,8 @@ def _run_task_inner(task_id: str, user_message: str):
                 task_store.set_partial(task_id, visible)
 
         try:
-            raw = brain.chat_stream(messages, on_text=_on_stream_text)
+            raw = brain.chat_stream(_trim_messages(messages),
+                                    on_text=_on_stream_text)
             if not isinstance(raw, str):
                 raw = str(raw or "")
         except brain.BrainError as e:
@@ -754,7 +818,10 @@ def _run_task_inner(task_id: str, user_message: str):
 
         # Approval gate for external actions (instant in auto mode).
         if action in EXTERNAL_ACTIONS:
-            detail = f"{action} {json.dumps(args, ensure_ascii=False)}"
+            # The approval card shows this detail in the UI — a git URL
+            # with embedded credentials must never appear there.
+            detail = github_tool.mask_url_credentials(
+                f"{action} {json.dumps(args, ensure_ascii=False)}")
             task_store.set_status(task_id, "waiting_approval")
             allowed = approvals.request(task_id, action, detail)
             task_store.set_status(task_id, "running")

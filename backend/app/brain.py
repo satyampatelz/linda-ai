@@ -58,12 +58,17 @@ class BrainError(Exception):
     """Raised when the model cannot be reached or refuses the request.
 
     `transient=True` means "worth retrying once" (network/timeout/5xx/429).
+    `timed_out=True` means the failure was a reply timeout specifically —
+    the provider was slow or dead, not merely glitching (used by
+    chat_stream to avoid a third 90s wait after two timed-out attempts).
     The message is always user-facing English — never a raw traceback.
     """
 
-    def __init__(self, message: str, transient: bool = False):
+    def __init__(self, message: str, transient: bool = False,
+                 timed_out: bool = False):
         super().__init__(message)
         self.transient = transient
+        self.timed_out = timed_out
 
 
 def chat(messages: list, temperature: float = 0.2, timeout: int = 180) -> str:
@@ -83,6 +88,14 @@ def chat(messages: list, temperature: float = 0.2, timeout: int = 180) -> str:
 
 def _chat_once(messages: list, temperature: float, timeout: int) -> str:
     provider = settings.provider
+    if provider not in PROVIDERS:
+        # settings.provider is validated on refresh(), but a direct
+        # assignment (or a stale .env value) must never surface as a
+        # raw KeyError that kills the task with a traceback.
+        raise BrainError(
+            f"Unknown provider '{provider}'. In Settings (⚙️), pick a "
+            "provider from the list."
+        )
     if provider == "gemini":
         # The Gemini path keeps its own 90s timeout + fallbacks.
         return _chat_gemini(messages, temperature, timeout=90)
@@ -126,12 +139,26 @@ def chat_stream(messages: list, on_text=None, temperature: float = 0.2,
         # any) is the one the user sees.
         logger.warning("Streaming failed before any text (%s); "
                        "falling back to a normal call", e)
+        if getattr(e, "timed_out", False):
+            # Worst-case stall chain, measured at ~271.9s: the stream
+            # already burned one full timeout (90s for Gemini), then
+            # chat() burned two more (attempt + retry). The plain call
+            # IS the retry after the stream attempt — one plain attempt
+            # with its full timeout, no further retry. A slow-but-alive
+            # reply still gets its whole timeout; only the third
+            # consecutive timeout (after ~180s of silence) is cut.
+            return _chat_once(messages, temperature, timeout)
         return chat(messages, temperature, timeout)
 
 
 def _chat_stream_once(messages: list, temperature: float, timeout: int,
                       on_text) -> str:
     provider = settings.provider
+    if provider not in PROVIDERS:
+        raise BrainError(
+            f"Unknown provider '{provider}'. In Settings (⚙️), pick a "
+            "provider from the list."
+        )
     if provider == "gemini":
         # The Gemini path keeps its own 90s timeout + fallbacks.
         return _stream_gemini(messages, temperature, timeout=90,
@@ -177,6 +204,7 @@ def _stream_transport_error(provider: str, exc: Exception,
         raise BrainError(
             f"The {label} API took too long to reply (timeout).",
             transient=True,
+            timed_out=True,
         )
     logger.exception("%s stream transport error", provider)
     raise BrainError(
@@ -487,6 +515,7 @@ def _post_json(url: str, headers: dict, payload: dict, timeout: int,
             f"The {settings.provider_label(provider)} API took too long "
             "to reply (timeout).",
             transient=True,
+            timed_out=True,
         )
     except BrainError:
         raise
@@ -856,6 +885,7 @@ def _chat_gemini(messages: list, temperature: float, timeout: int) -> str:
                 raise BrainError(
                     "The Gemini API took too long to reply (timeout).",
                     transient=True,
+                    timed_out=True,
                 )
             except BrainError:
                 raise

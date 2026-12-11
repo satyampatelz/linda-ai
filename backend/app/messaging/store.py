@@ -11,6 +11,7 @@ Same database as the rest of Linda (data/satyam.db), four tables:
                    auto-replying when the user says so in chat.
 """
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 
 from .. import memory as _memory
@@ -22,6 +23,8 @@ HISTORY_KEEP = 50       # turns kept per contact before pruning
 def _conn():
     # Resolve the path live (memory.DB_PATH) so both stores always
     # share one database file; busy_timeout for concurrent writers.
+    # Re-create the data dir if it vanished while the server runs.
+    _memory.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(_memory.DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 30000")
@@ -29,12 +32,22 @@ def _conn():
 
 
 _INITIALISED = set()
+# Same race as memory.init_db: concurrent first-use inits on an
+# old-schema DB both ran the msg_seen rebuild and one died mid-way.
+_INIT_LOCK = threading.Lock()
 
 
 def init_db():
     key = str(_memory.DB_PATH)
     if key in _INITIALISED and _memory.DB_PATH.exists():
         return
+    with _INIT_LOCK:
+        if key in _INITIALISED and _memory.DB_PATH.exists():
+            return
+        _init_db_locked(key)
+
+
+def _init_db_locked(key):
     with _conn() as conn:
         conn.execute(
             """CREATE TABLE IF NOT EXISTS msg_seen (
@@ -94,6 +107,12 @@ def init_db():
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_msg_history_contact "
             "ON msg_history(platform, contact_id, id)")
+        # The 30-day dedupe prune in mark_message_seen() deletes by
+        # received_at on EVERY inbound message — without this index
+        # that is a full table scan per message.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_msg_seen_received "
+            "ON msg_seen(received_at)")
     _INITIALISED.add(key)
 
 

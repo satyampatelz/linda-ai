@@ -15,7 +15,9 @@ into a chat reply — the user then runs the one-time auth himself.
 import base64
 import html as html_lib
 import logging
+import os
 import re
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,6 +27,40 @@ logger = logging.getLogger("linda.gmail")
 
 # Read-only: list + read messages. No send, no delete, no modify.
 SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
+
+# Every Gmail API call (discovery fetch + list/get) goes through one
+# httplib2 client with this timeout. The default client had NO timeout
+# at all — a stalled network left get_service()/search_messages()
+# hanging forever, and the agent task with it (Stop is only honoured
+# between steps). 30s per call is generous for Gmail; a timeout
+# surfaces as a clean "Gmail search failed" message, not a hang.
+GMAIL_HTTP_TIMEOUT = 30
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write a file atomically (temp file in the same dir + rename),
+    so a crash or kill mid-write can never leave a half-written
+    token.json behind — a truncated token file used to read back as
+    "corrupt token", forcing the user through the whole one-time
+    auth again. The temp file is owner-only, like the token itself."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 CLIENT_SECRET_PATHS = [
     BASE_DIR / "client_secret.json",
@@ -54,8 +90,33 @@ def _find_client_secret() -> Path | None:
 
 def is_configured() -> bool:
     """True when a token exists (auth already done once). Used by the
-    Status panel check — never touches the network."""
+    Status panel check — never touches the network. Note: existence
+    alone says nothing about whether the token still works — see
+    token_is_usable()."""
     return TOKEN_PATH.is_file()
+
+
+def token_is_usable() -> bool:
+    """True when token.json parses as credentials AND could actually
+    authorise a call: a still-valid access token, or an expired one
+    with a refresh token (get_credentials refreshes it on use). A
+    file that is corrupt, empty of credentials, or holds only an
+    expired token with no refresh token is NOT usable — the health
+    check must not call that "connected". Never touches the network
+    and never raises."""
+    if not TOKEN_PATH.is_file():
+        return False
+    try:
+        from google.oauth2.credentials import Credentials
+
+        creds = Credentials.from_authorized_user_file(
+            str(TOKEN_PATH), SCOPES)
+    except Exception as e:  # noqa: BLE001 — corrupt file / missing lib
+        logger.warning("token.json is not usable: %s", e)
+        return False
+    if creds is None:
+        return False
+    return bool(creds.valid or creds.refresh_token)
 
 
 def has_client_secret() -> bool:
@@ -80,15 +141,14 @@ def get_credentials():
         return creds
     if creds.expired and creds.refresh_token:
         try:
+            # google-auth's Request defaults to a 120s timeout, so a
+            # stalled refresh is bounded (unlike the API calls below,
+            # which needed an explicit client — see get_service).
             creds.refresh(Request())
         except Exception as e:  # noqa: BLE001 — refresh can fail
             logger.warning("Gmail token refresh failed: %s", e)
             return None
-        TOKEN_PATH.write_text(creds.to_json(), encoding="utf-8")
-        try:
-            TOKEN_PATH.chmod(0o600)
-        except OSError:
-            pass
+        _atomic_write_text(TOKEN_PATH, creds.to_json())
         return creds
     return None
 
@@ -96,12 +156,21 @@ def get_credentials():
 def get_service():
     """Build the Gmail API service. Raises GmailNotConfigured when the
     one-time auth has not been done yet."""
+    import httplib2
+
     from googleapiclient.discovery import build
 
     creds = get_credentials()
     if creds is None:
         raise GmailNotConfigured(SETUP_HINT)
-    return build("gmail", "v1", credentials=creds)
+    # An explicit httplib2 client with a timeout: build() with no http
+    # uses a default client with NO timeout, so the discovery fetch
+    # (first call) and every API call could hang forever on a stalled
+    # network. googleapiclient honours the passed http for both the
+    # discovery fetch and the API calls, and authorises it with the
+    # given credentials.
+    return build("gmail", "v1", credentials=creds,
+                 http=httplib2.Http(timeout=GMAIL_HTTP_TIMEOUT))
 
 
 # ---------------------------------------------------------------------------
