@@ -23,6 +23,18 @@ def _git_env():
 
 _SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 
+# A credential-bearing URL: scheme://user:password@host/... — the
+# password part, masked wherever a URL is echoed (return values, git
+# error output, approval cards). The username stays: it identifies
+# the account, and only the secret is sensitive.
+_CREDENTIAL_URL_RE = re.compile(r"(://[^/\s:@]+:)([^/\s@]+)(@)")
+
+
+def mask_url_credentials(text: str) -> str:
+    """Mask the password in a credential-bearing URL so the text can be
+    echoed into logs, observations and approval cards safely."""
+    return _CREDENTIAL_URL_RE.sub(r"\1••••\3", str(text or ""))
+
 
 def _check_ref(value, what):
     """Remote/branch names must never look like git options — a value
@@ -60,7 +72,11 @@ def _run_git(repo_path, args, timeout=180):
     )
     out = (result.stdout + result.stderr).strip()[-4000:]
     if result.returncode != 0:
-        raise RuntimeError(f"git {' '.join(args)} failed:\n{out}")
+        # The command line can carry a remote URL (remote set-url) and
+        # git's own stderr can echo it back — mask any credentials
+        # before the message reaches a log or the agent's observation.
+        raise RuntimeError(mask_url_credentials(
+            f"git {' '.join(args)} failed:\n{out}"))
     return out or "(no output)"
 
 
@@ -93,8 +109,8 @@ def github_remote_add(path: str, url: str, name: str = "origin") -> str:
     if result.returncode != 0:
         # Remote already exists — just update its URL.
         _run_git(path, ["remote", "set-url", name, url])
-        return f"Updated remote '{name}' URL: {url}"
-    return f"Added remote '{name}': {url}"
+        return f"Updated remote '{name}' URL: {mask_url_credentials(url)}"
+    return f"Added remote '{name}': {mask_url_credentials(url)}"
 
 
 def github_add_commit(path: str, message: str) -> str:
@@ -144,5 +160,7 @@ def github_clone(url: str, path: str) -> str:
     )
     out = (result.stdout + result.stderr).strip()[-4000:]
     if result.returncode != 0:
-        raise RuntimeError(f"git clone failed:\n{out}")
-    return f"Cloned: {url} -> {dest}\n{out}"
+        raise RuntimeError(mask_url_credentials(
+            f"git clone failed:\n{out}"))
+    return (f"Cloned: {mask_url_credentials(url)} -> {dest}\n"
+            f"{mask_url_credentials(out)}")
