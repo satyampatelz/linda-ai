@@ -65,11 +65,25 @@ def _validate_url(url: str) -> str:
     if lowered.startswith("data:"):
         return url
     if lowered.startswith("file://"):
-        path = urlsplit(url).path.lower()
-        name = path.rsplit("/", 1)[-1]
-        if (name in (".env", "token.json", "client_secret.json",
-                     "kaggle.json", "id_rsa", "id_ed25519")
+        # Local pages are how test/demo pages load — but file:// used
+        # to open ANY local file (/etc/passwd, ~/.bash_history, the
+        # token database...), readable through browser_read. Block
+        # system files, hidden files/dirs (where credentials live:
+        # .ssh, .kaggle, .linda, .env, ...) and known credential
+        # filenames, whatever the path. Plain project/demo pages in a
+        # normal folder still load.
+        from urllib.parse import unquote
+
+        path = unquote(urlsplit(url).path).lower().replace("\\", "/")
+        parts = [p for p in path.split("/") if p]
+        name = parts[-1] if parts else ""
+        if (path.startswith(("/etc/", "/proc/", "/sys/", "/dev/",
+                             "/root/", "/var/log/"))
                 or "/.ssh/" in path or "/.kaggle/" in path
+                or "/.linda/" in path
+                or any(p.startswith(".") for p in parts)
+                or name in (".env", "token.json", "client_secret.json",
+                            "kaggle.json", "id_rsa", "id_ed25519")
                 or "browser-profile" in path):
             raise ValueError("Credential files can't be opened.")
         return url
@@ -478,10 +492,15 @@ class BrowserSession:
             text = page.inner_text("body", timeout=5000)
         if not isinstance(text, str):
             text = str(text or "")
-        links = page.eval_on_selector_all(
-            "a[href]",
-            "els => els.slice(0, 30).map(a => (a.innerText.trim() || a.href).slice(0, 80) + ' -> ' + a.href)",
-        )
+        try:
+            links = page.eval_on_selector_all(
+                "a[href]",
+                "els => els.slice(0, 30).map(a => (a.innerText.trim() || a.href).slice(0, 80) + ' -> ' + a.href)",
+            )
+        except Exception:  # noqa: BLE001 — links are a bonus; a page
+            # whose link list can't be read (navigated away mid-read,
+            # closed page) must not fail an otherwise good open/click.
+            links = []
         out = text[:MAX_TEXT_CHARS]
         if links:
             out += "\n\nLinks (first 30):\n" + "\n".join(links)
@@ -491,7 +510,30 @@ class BrowserSession:
     def open(self, url: str) -> str:
         url = _validate_url(url)
         page = self._ensure_page()
-        page.goto(url, timeout=30000)
+        try:
+            page.goto(url, timeout=30000)
+        except Exception as e:  # noqa: BLE001 — navigation can fail many ways
+            # Drop the stale panel frame: the browser is now on Chrome's
+            # error page, whose screenshot comes out blank in headless
+            # Chromium — showing a blank (or the previous page's) frame
+            # as "live" would be worse than showing nothing. The panel
+            # hides (live_state reports a chrome-error page as not open)
+            # and the clear error below is what the user/agent sees.
+            self._clear_live_shot()
+            # Plain English, and honest about what failed: the browser
+            # launched fine, the SITE didn't load. (The old message
+            # reached the agent/UI as a raw Playwright error, and the
+            # /browser/open endpoint reported "the browser didn't
+            # start" for a dead site.)
+            if "Timeout" in type(e).__name__:
+                raise RuntimeError(
+                    f"Couldn't open {url} — the site took too long to "
+                    "load. Check your connection and try again."
+                )
+            raise RuntimeError(
+                f"Couldn't open {url} — the site didn't load. Check the "
+                "address and your connection, then try again."
+            )
         page.wait_for_timeout(1200)
         # Refresh the panel frame right away: a direct open (bookmark
         # "reopen", /browser/open) used to leave live.png unwritten, so
@@ -505,6 +547,12 @@ class BrowserSession:
     @_on_browser_thread
     def read(self) -> str:
         page = self._ensure_page()
+        if (page.url or "").startswith("chrome-error://"):
+            # The last page didn't load — say so plainly instead of
+            # returning an empty page the model can't act on.
+            return ("The browser is showing an error page — the last "
+                    "page didn't load. Open a working URL with "
+                    "browser_open.")
         return f"Page: {page.title()} ({page.url})\n\n{self._snapshot(page)}"
 
     @_on_browser_thread
@@ -527,7 +575,9 @@ class BrowserSession:
             # If fill doesn't work (non-input element), click + type instead.
             page.click(selector, timeout=8000)
             page.keyboard.type(text)
-        return f"Typed '{text[:60]}' into {selector}"
+        # The typed text is never echoed back: it is often a password
+        # (or a code), and this string lands in the step log + UI.
+        return f"Typed {len(text)} characters into {selector}"
 
     @_on_browser_thread
     def press(self, key: str) -> str:
@@ -607,7 +657,9 @@ class BrowserSession:
         Never raises — the panel polls this every second. A dead page
         reports open=False (it used to report open=True on a stale
         handle, so the panel kept polling a shot that would never
-        refresh)."""
+        refresh); a chrome-error page (last open failed) also reports
+        open=False, so the panel hides instead of showing a
+        "chrome-error://..." URL bar with a blank frame."""
         state = {
             "open": False,
             "url": "",
@@ -617,9 +669,16 @@ class BrowserSession:
         if self._page_impl is not None:
             try:
                 if not _page_is_closed(self._page_impl):
-                    state["open"] = True
-                    state["url"] = self._page_impl.url or ""
-                    state["title"] = self._page_impl.title() or ""
+                    url = self._page_impl.url or ""
+                    # A chrome-error page is not a page: the last open
+                    # failed, and the panel must hide instead of showing
+                    # a "chrome-error://chromewebdata/" URL bar with a
+                    # blank/stale frame. The browser itself stays alive
+                    # for the next open.
+                    if not url.startswith("chrome-error://"):
+                        state["open"] = True
+                        state["url"] = url
+                        state["title"] = self._page_impl.title() or ""
             except Exception:  # noqa: BLE001 — page may be mid-navigation
                 pass
         self._last_state = dict(state)
@@ -727,18 +786,21 @@ class BrowserSession:
             ftype = (field.get("type") or "").strip().lower()
             value = field["value"]
             try:
+                # Explicit 8s timeouts (not Playwright's 30s default):
+                # up to 50 fields × a hung field must never stall the
+                # agent loop for 25 minutes on one form.
                 if ftype == "select":
                     try:
-                        loc.select_option(value=str(value))
+                        loc.select_option(value=str(value), timeout=8000)
                     except Exception:
-                        loc.select_option(label=str(value))
+                        loc.select_option(label=str(value), timeout=8000)
                 elif ftype == "checkbox":
                     if value in (True, "true", "yes", "1", 1):
-                        loc.check()
+                        loc.check(timeout=8000)
                     else:
-                        loc.uncheck()
+                        loc.uncheck(timeout=8000)
                 else:
-                    loc.fill(str(value))
+                    loc.fill(str(value), timeout=8000)
                 filled.append(ident)
                 last_loc = loc
             except Exception as e:
@@ -839,9 +901,11 @@ class BrowserSession:
             if kind == "boxes":
                 digits = list(code)[: loc.count()]
                 for i, digit in enumerate(digits):
-                    loc.nth(i).fill(digit)
+                    # Explicit timeout (not Playwright's 30s default):
+                    # 8 boxes × a hung box must not stall the loop.
+                    loc.nth(i).fill(digit, timeout=8000)
             else:
-                loc.fill(code)
+                loc.fill(code, timeout=8000)
         except Exception as e:
             return f"Could not fill the code into the OTP field: {e}"
         return (f"OTP filled ({len(code)}-digit code, {source}). Now "
