@@ -22,6 +22,8 @@ import json
 import logging
 import secrets
 import threading
+import time
+from collections import deque
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -44,18 +46,91 @@ def _app_secret(platform: str) -> str:
             else settings.instagram_app_secret)
 
 
+def _dispatch_and_handle(platform: str, message: dict,
+                         _slot_held: bool = False):
+    """One inbound message, handled on its worker thread. The semaphore
+    caps concurrent auto-reply workers: each worker calls the brain
+    (slow), and a Meta burst/redelivery storm used to spawn one thread
+    per message with no bound at all. When saturated, this delivery is
+    dropped — the message was NOT marked seen yet (dedupe happens
+    inside handle_incoming), so Meta's redelivery brings it back
+    instead of the server drowning in threads. Returns True when the
+    message was handled, False when it was dropped for saturation.
+
+    `_slot_held` is set by _dispatch, which claims the semaphore slot
+    BEFORE spawning the thread (see below) — the worker then only
+    releases it. Direct callers (tests) leave it False and the slot
+    is claimed here, as before."""
+    if not _slot_held and not _REPLY_SEMAPHORE.acquire(blocking=False):
+        logger.warning(
+            "%s webhook: reply workers saturated, dropping message %s "
+            "(Meta will redeliver it)", platform, message["message_id"])
+        return False
+    try:
+        autoreply.handle_incoming(
+            platform, message["message_id"], message["contact_id"],
+            message["text"], message["timestamp"])
+    finally:
+        _REPLY_SEMAPHORE.release()
+    return True
+
+
 def _dispatch(platform: str, message: dict):
     """Hand one inbound message to the auto-reply engine on a thread.
 
     A module-level function (not inlined) so tests can replace it with
     a synchronous version and observe the full webhook -> reply path.
+
+    The semaphore slot is claimed HERE, in the request thread, before
+    the worker thread is spawned: claiming it inside the worker meant
+    a burst payload spawned one thread per message (each mostly
+    blocked on the semaphore) with no bound at all — and anyone can
+    POST to this endpoint when no app secret is configured. Returns
+    True when a worker was started (a monkeypatched test double
+    returning None counts as started); False when saturated, in which
+    case the message was never marked seen and Meta redelivers it.
     """
+    if not _REPLY_SEMAPHORE.acquire(blocking=False):
+        return False
     threading.Thread(
-        target=autoreply.handle_incoming,
-        args=(platform, message["message_id"], message["contact_id"],
-              message["text"], message["timestamp"]),
+        target=_dispatch_and_handle,
+        args=(platform, message),
+        kwargs={"_slot_held": True},
         daemon=True,
     ).start()
+    return True
+
+
+# Cap on concurrent auto-reply workers (see _dispatch_and_handle).
+_MAX_CONCURRENT_REPLIES = 8
+_REPLY_SEMAPHORE = threading.Semaphore(_MAX_CONCURRENT_REPLIES)
+
+# Global flood guard, per platform: at most this many webhook POSTs per
+# minute, across ALL senders. The per-contact loop guard (30 replies/hour)
+# stops one contact flooding; this stops a flood of forged senders from
+# burning brain quota when no app secret is configured (unsigned webhooks
+# are accepted then, by design, with a warning). Real Meta traffic for a
+# personal account is a handful of messages a minute — 120 is generous,
+# and Meta retries a 429 later, so a real burst is delayed, never lost.
+_WEBHOOK_RATE_LIMIT_PER_MINUTE = 120
+_WEBHOOK_RATE_WINDOW_S = 60.0
+_rate_lock = threading.Lock()
+_rate_hits = {"whatsapp": deque(), "instagram": deque()}
+
+
+def _webhook_rate_limited(platform: str) -> bool:
+    """True when this platform already saw too many webhook POSTs in
+    the last minute. Counts the delivery, so a caller must check the
+    return before doing any work for it."""
+    now = time.monotonic()
+    with _rate_lock:
+        hits = _rate_hits[platform]
+        while hits and hits[0] <= now - _WEBHOOK_RATE_WINDOW_S:
+            hits.popleft()
+        if len(hits) >= _WEBHOOK_RATE_LIMIT_PER_MINUTE:
+            return True
+        hits.append(now)
+        return False
 
 
 async def _verify(request: Request, platform: str):
@@ -91,6 +166,16 @@ async def _receive(request: Request, platform: str):
         logger.warning(
             "%s webhook: no app secret configured, skipping signature "
             "check — set it in .env for safety.", platform)
+    # Flood guard AFTER the signature check: a forged flood against a
+    # configured secret is rejected 403 above and never touches the
+    # budget, so it can't crowd out real Meta deliveries.
+    if _webhook_rate_limited(platform):
+        logger.warning("%s webhook: rate limit hit, dropping delivery "
+                       "(Meta will retry it)", platform)
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Too many webhook deliveries — "
+                               "try again shortly."})
     try:
         payload = json.loads(raw.decode("utf-8") or "{}")
     except (ValueError, UnicodeDecodeError):
@@ -105,8 +190,20 @@ async def _receive(request: Request, platform: str):
     except Exception:  # noqa: BLE001 — a parser surprise must not 500
         logger.exception("%s webhook parse failed", platform)
         return {"ok": True}
-    for message in messages[:20]:
-        _dispatch(platform, message)
+    # Every message gets a dispatch attempt — there used to be a
+    # [:20] slice here, so a burst payload silently lost every message
+    # past the 20th (acked 200, so Meta never redelivered them). Now
+    # the only drop is semaphore saturation, which is redeliverable
+    # (the message was never marked seen) and logged once per payload
+    # instead of once per message.
+    dropped = 0
+    for message in messages:
+        if _dispatch(platform, message) is False:
+            dropped += 1
+    if dropped:
+        logger.warning(
+            "%s webhook: %d message(s) dropped, reply workers saturated "
+            "(Meta will redeliver them)", platform, dropped)
     return {"ok": True}
 
 

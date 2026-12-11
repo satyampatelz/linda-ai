@@ -22,6 +22,39 @@ class MessagingError(Exception):
     """Raised when Meta rejects a send (or the network fails)."""
 
 
+def _check_target_id(target_id: str, what: str) -> str:
+    """A phone-number/page id goes straight into the request URL path,
+    so it must be a plain id — a value with "/" or ".." in it (from a
+    mistyped .env line, or a poisoned setting) would rewrite the URL
+    Meta gets called on. Meta ids are numeric; letters/_/- are allowed
+    for safety, nothing else."""
+    target_id = str(target_id or "").strip()
+    if not target_id or any(
+            ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+            "0123456789_-" for ch in target_id):
+        raise MessagingError(
+            f"The {what} doesn't look like an id — check it in .env.")
+    return target_id
+
+
+def _error_detail(resp) -> str:
+    """The human-readable bit of a Meta error response, or "". Meta's
+    error body is a dict {"error": {"message", "code"}} — but a proxy
+    or outage can return a bare list/string instead, and .get() on
+    that used to raise AttributeError out of the send (masking the
+    real HTTP error)."""
+    try:
+        data = resp.json()
+    except ValueError:
+        return f" — {resp.text[:200]}"
+    if isinstance(data, dict):
+        err = data.get("error", {})
+        if isinstance(err, dict):
+            return (f" — {err.get('message', '')} "
+                    f"(code {err.get('code', '?')})")
+    return f" — {resp.text[:200]}"
+
+
 def parse_webhook(payload: dict):
     """Pull inbound TEXT messages out of a WhatsApp webhook payload.
 
@@ -88,6 +121,7 @@ def send_text(to: str, text: str, token: str, phone_number_id: str,
     body = (text or "").strip()
     if len(body) > MAX_TEXT_LEN:
         body = body[: MAX_TEXT_LEN - 3].rstrip() + "..."
+    phone_number_id = _check_target_id(phone_number_id, "phone number ID")
     url = f"{GRAPH_BASE}/{GRAPH_VERSION}/{phone_number_id}/messages"
     try:
         # trust_env=False: ignore proxy env vars — a malformed NO_PROXY
@@ -110,17 +144,12 @@ def send_text(to: str, text: str, token: str, phone_number_id: str,
     except httpx.HTTPError as e:
         raise MessagingError(f"WhatsApp send failed (network): {e}") from e
     if resp.status_code >= 400:
-        detail = ""
-        try:
-            err = resp.json().get("error", {})
-            detail = f" — {err.get('message', '')} (code {err.get('code', '?')})"
-        except ValueError:
-            detail = f" — {resp.text[:200]}"
         raise MessagingError(
-            f"WhatsApp send rejected (HTTP {resp.status_code}){detail}")
+            f"WhatsApp send rejected (HTTP {resp.status_code})"
+            f"{_error_detail(resp)}")
     try:
         return resp.json()["messages"][0]["id"]
-    except (KeyError, IndexError, ValueError):
+    except (KeyError, IndexError, TypeError, ValueError):
         logger.warning("WhatsApp send: unparseable success response: %s",
                        resp.text[:300])
         return ""
