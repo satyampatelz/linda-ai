@@ -20,7 +20,15 @@ var SHELL_FILES = [
 self.addEventListener("install", function (event) {
   event.waitUntil(
     caches.open(CACHE_NAME).then(function (cache) {
-      return cache.addAll(SHELL_FILES);
+      // No-cache fetches: a plain cache.addAll can be served a stale
+      // file from the browser's HTTP cache (the server sends no
+      // Cache-Control, and an old Last-Modified makes the browser
+      // treat the shell as fresh for hours by heuristic), so a new
+      // app version would install with the OLD shell cached.
+      return Promise.all(SHELL_FILES.map(function (url) {
+        return fetch(new Request(url, { cache: "no-cache" })).then(
+          function (resp) { return cache.put(url, resp); });
+      }));
     })
   );
   self.skipWaiting();
@@ -54,11 +62,17 @@ self.addEventListener("fetch", function (event) {
   // Shell code (html/js/css/manifest): network first so an updated
   // server is never masked by a stale cached shell, cache as the
   // offline fallback. Icons: cache first (they rarely change).
+  // The fetch is no-cache, not a plain fetch: with no Cache-Control
+  // from the server, the browser's HTTP cache can serve a stale shell
+  // for hours by heuristic (old Last-Modified), which used to defeat
+  // this network-first branch entirely — reloads kept the old app.js
+  // even after the server file changed. no-cache still revalidates
+  // cheaply (ETag → 304 when nothing changed).
   var isCode = /\.(html|js|css|json)$/.test(url.pathname) ||
     url.pathname === "/";
   if (isCode) {
     event.respondWith(
-      fetch(event.request).then(function (resp) {
+      fetch(event.request, { cache: "no-cache" }).then(function (resp) {
         var copy = resp.clone();
         caches.open(CACHE_NAME).then(function (cache) {
           cache.put(event.request, copy);

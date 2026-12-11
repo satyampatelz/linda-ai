@@ -149,6 +149,9 @@
   }
 
   var currentTaskId = null;
+  var taskStartedAt = 0; // when the current task was sent (for the
+  // "still working" line — a long first reply shows nothing new, and
+  // a frozen spinner alone looks like the app died)
   var pollTimer = null;
   var renderedSteps = 0;
   var lastShotUrl = "";
@@ -161,6 +164,7 @@
   // of init) so it never stacks over the Status warning.
   var healthSettledOk = false;
   var currentConversationId = null; // side chat currently open
+  var chatHistoryGen = 0; // guards the history race (see loadChatHistory)
   var conversations = []; // all side chats, most recently active first
   var lastUserText = ""; // last message the user sent (for the retry button)
   var chatSearchQuery = ""; // chats-modal search text ("" = show all)
@@ -771,10 +775,20 @@
   }
 
   // Premium header: green "Ready" pill + "<Brain> • Online" under the
-  // name while the server answers; grey "Offline" when it does not.
+  // name while the server answers AND a brain key is set; amber "No
+  // key" when the server is up but chat can't work yet (first run with
+  // no key — "Ready" there was a lie the Status panel contradicted);
+  // grey "Offline" when the server does not answer at all.
   var brandSub = document.getElementById("brandSub");
   var brainLabel = "Gemini"; // last provider label from /health
+  var brainKeySet = false; // last key_set from /health (false until told)
   function setStatus(online) {
+    if (online && !brainKeySet) {
+      statusPill.textContent = "● No key";
+      statusPill.className = "pill pill-warn";
+      if (brandSub) brandSub.textContent = brainLabel + " • No key";
+      return;
+    }
     statusPill.textContent = online ? "● Ready" : "● Offline";
     statusPill.className = "pill " + (online ? "pill-on" : "pill-off");
     if (brandSub) brandSub.textContent = online ? (brainLabel + " • Online") : "Offline";
@@ -812,8 +826,25 @@
   // the banner then, not at the next 30s health poll.
   window.addEventListener("offline", markOffline);
   window.addEventListener("online", function () { refreshHealth(); });
+  // Pause polling while the tab is hidden: the browser-state poll
+  // (1/s) and the health poll (30s) exist so the panel appears
+  // promptly when Linda opens a page — but a tab left open in the
+  // background burned ~3,600 state polls an hour for nothing. While
+  // hidden, stop both (plus the frame poll and the offline retry
+  // loop); on return, refresh immediately so nothing is stale.
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) {
+      stopBrowserPolling();
+      stopHealthPolling();
+      return;
+    }
+    startBrowserPolling();
+    startHealthPolling();
+    if (isOfflineShown()) scheduleOfflineRetry();
+  });
   function scheduleOfflineRetry() {
     if (offlineRetryTimer) return;
+    if (document.hidden) return; // resume on visibilitychange instead
     var delay = OFFLINE_BACKOFF[Math.min(offlineRetryStep, OFFLINE_BACKOFF.length - 1)];
     offlineRetryTimer = setTimeout(function () {
       offlineRetryTimer = null;
@@ -828,16 +859,31 @@
   }
 
   // ---- Health / status line ----
+  // The 30s /health poll (paused while the tab is hidden — see the
+  // visibilitychange handler below).
+  var healthTimer = null;
   function refreshHealth() {
     apiFetch("/health")
       .then(function (r) { return r.json(); })
       .then(function (h) {
         if (h && h.provider_label) brainLabel = h.provider_label;
+        if (h && typeof h.key_set === "boolean") brainKeySet = h.key_set;
         markOnline();
       })
       .catch(function () {
         markOffline();
       });
+  }
+
+  function startHealthPolling() {
+    if (healthTimer) return;
+    refreshHealth();
+    healthTimer = setInterval(refreshHealth, 30000);
+  }
+
+  function stopHealthPolling() {
+    if (healthTimer) clearInterval(healthTimer);
+    healthTimer = null;
   }
 
   // ---- Modals ----
@@ -864,7 +910,7 @@
     closeModal(healthModal);
     closeModal(chatsModal);
     closeModal(activityModal);
-    if (shotLightbox) shotLightbox.classList.add("hidden");
+    if (shotLightbox) closeLightbox();
     if (tourModal && !tourModal.classList.contains("hidden")) closeTour();
     if (findBar && !findBar.classList.contains("hidden")) closeFind();
   }
@@ -878,9 +924,45 @@
       if (e.target === tourModal) closeTour();
     });
   }
+  // Focus trap: while a modal is open, Tab / Shift+Tab cycles within
+  // it. Without this, Tab walked out of the dialog into the page
+  // behind it (openModal moves focus in, but nothing kept it there).
+  var TRAPPABLE_MODALS = [settingsModal, healthModal, chatsModal,
+    activityModal, tourModal];
+  document.addEventListener("keydown", function (e) {
+    if (e.key !== "Tab") return;
+    var open = null;
+    for (var i = 0; i < TRAPPABLE_MODALS.length; i++) {
+      var m = TRAPPABLE_MODALS[i];
+      if (m && !m.classList.contains("hidden")) { open = m; break; }
+    }
+    if (!open) return;
+    var focusables = open.querySelectorAll(
+      "button:not([disabled]), input:not([type=file]):not([disabled]), " +
+      "select:not([disabled]), textarea:not([disabled]), " +
+      "a[href], [tabindex]:not([tabindex='-1'])");
+    if (!focusables.length) return;
+    var first = focusables[0];
+    var last = focusables[focusables.length - 1];
+    if (!open.contains(document.activeElement)) {
+      // Focus somehow left the dialog (e.g. the opener was removed):
+      // pull it back instead of letting Tab wander the page behind.
+      e.preventDefault();
+      first.focus();
+      return;
+    }
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  });
   document.addEventListener("keydown", function (e) {
     if (e.key === "Escape") {
       closeAllModals();
+      closeSheet(); // Esc also closes the phone steps sheet, if open
       if (editingMsg) cancelEdit(); // Esc cancels an in-progress edit
     }
     // Ctrl+K (Cmd+K on Mac) = new chat, from anywhere in the app.
@@ -948,6 +1030,12 @@
   // dropdown fast, Save — and the late fetch would silently put the
   // OLD provider back, so the save wrote the wrong brain).
   var settingsDirty = false;
+  // Generation counter for the same race in the other direction: a
+  // Save response must not rewrite fields the user edited while the
+  // save was in flight (see saveSettings). Bumped on every user edit
+  // in the modal — programmatic .value sets fire no events, so they
+  // never bump it.
+  var settingsEditGen = 0;
 
   function loadSettings() {
     settingsMsg.classList.add("hidden");
@@ -1166,6 +1254,13 @@
     // stored key stays untouched.
     var newKey = setProviderKey.value.trim();
     if (newKey) payload[provider + "_api_key"] = newKey;
+    // A save response must not clobber edits made while it was in
+    // flight (switch provider, type a model/key, and the late reply
+    // used to wipe both with the just-saved values). The generation
+    // check below skips the field rewrite when the form changed
+    // after the save started — the user's newer edits stay, and
+    // they Save again to apply them.
+    var genAtSave = settingsEditGen;
 
     settingsSave.disabled = true;
     settingsSave.textContent = "Saving…";
@@ -1179,10 +1274,14 @@
         if (!res.ok) throw new Error((res.d && res.d.detail) || "Couldn't save.");
         settingsMsg.textContent = res.d.message || "Settings saved.";
         settingsMsg.className = "form-msg ok";
-        setProviderKey.value = "";
-        if (res.d.settings) {
+        if (settingsEditGen === genAtSave) {
+          setProviderKey.value = "";
+          if (res.d.settings) {
+            lastSettings = res.d.settings;
+            updateProviderFields();
+          }
+        } else if (res.d.settings) {
           lastSettings = res.d.settings;
-          updateProviderFields();
         }
         refreshHealth();
         showToast("Settings saved — applied without a restart.");
@@ -1208,8 +1307,14 @@
   // Any edit marks the form dirty, so the in-flight /settings fetch
   // (see loadSettings) can no longer overwrite what the user typed.
   if (settingsModal) {
-    settingsModal.addEventListener("input", function () { settingsDirty = true; });
-    settingsModal.addEventListener("change", function () { settingsDirty = true; });
+    settingsModal.addEventListener("input", function () {
+      settingsDirty = true;
+      settingsEditGen++;
+    });
+    settingsModal.addEventListener("change", function () {
+      settingsDirty = true;
+      settingsEditGen++;
+    });
   }
   settingsClose.addEventListener("click", function () { closeModal(settingsModal); });
   settingsSave.addEventListener("click", saveSettings);
@@ -1230,10 +1335,15 @@
     })
       .then(function (r) { return r.json(); })
       .then(function (d) {
+        // The user may have switched provider while the test ran —
+        // a Gemini result shown under the Groq fields is a stale
+        // answer to a question nobody asked. Drop it.
+        if ((setProvider && setProvider.value) !== provider) return;
         testProviderMsg.textContent = (d && d.message) || "Test finished.";
         testProviderMsg.className = "field-hint test-key-msg " + (d && d.ok ? "ok" : "error");
       })
       .catch(function () {
+        if ((setProvider && setProvider.value) !== provider) return;
         testProviderMsg.textContent = "Couldn't run the test — is the server running?";
         testProviderMsg.className = "field-hint test-key-msg error";
       })
@@ -1365,10 +1475,14 @@
       var keySet = (data.provider_key_set !== undefined)
         ? data.provider_key_set : data.gemini_key_set;
       var keyLine = brainLabel + " key: " + (keySet ? "set" : "not set");
+      // A missing key is a failure, not an "ok" — the row used to show
+      // a green check next to "key: not set", contradicting the failed
+      // key check directly below it.
+      var modelCls = keySet ? "ok" : "fail";
       html += "<div class='health-section'>Model</div>" +
-        "<div class='health-row ok'>" +
+        "<div class='health-row " + modelCls + "'>" +
         "<div class='health-head'><span class='health-icon'>" +
-        HEALTH_ICONS.ok + "</span>" + escapeHtml(brainLine) + "</div>" +
+        HEALTH_ICONS[modelCls] + "</span>" + escapeHtml(brainLine) + "</div>" +
         "<div class='health-detail'>" + escapeHtml(keyLine) + "</div></div>";
     }
     // Connections summary (WhatsApp / Instagram / Gmail).
@@ -1481,11 +1595,19 @@
     startBrowserFramePolling();
   }
 
+  // One frame fetch at a time: on a slow connection a frame can
+  // take longer than the 700ms poll, and overlapping fetches resolve
+  // out of order — flashing an older frame over a newer one — while
+  // piling up requests. A skipped tick is re-fetched on the next one.
+  var browserFrameInFlight = false;
   function fetchBrowserFrame(url) {
+    if (browserFrameInFlight) return;
+    browserFrameInFlight = true;
     apiFetch(url)
       .then(function (r) { if (!r.ok) throw new Error("shot"); return r.blob(); })
       .then(showBrowserFrame)
-      .catch(function () { /* live view is best-effort */ });
+      .catch(function () { /* live view is best-effort */ })
+      .then(function () { browserFrameInFlight = false; });
   }
 
   function refreshBrowserFrame() {
@@ -1546,6 +1668,12 @@
     browserStateTimer = setInterval(pollBrowserState, 1000);
   }
 
+  function stopBrowserPolling() {
+    if (browserStateTimer) clearInterval(browserStateTimer);
+    browserStateTimer = null;
+    stopBrowserFramePolling();
+  }
+
   function sendBrowserInput(payload) {
     return apiFetch("/browser/input", {
       method: "POST",
@@ -1583,8 +1711,7 @@
       showToast("Loading the live view…");
       return;
     }
-    shotLightboxImg.src = liveShotObjectUrl;
-    shotLightbox.classList.remove("hidden");
+    openLightbox();
   });
 
   // "Stop task": stops the running task from the panel (the panel
@@ -1645,8 +1772,17 @@
       return;
     }
     if (!liveShotObjectUrl) return;
-    shotLightboxImg.src = liveShotObjectUrl;
-    shotLightbox.classList.remove("hidden");
+    openLightbox();
+  });
+
+  // Keyboard access to the live image: it is a tap target (watch
+  // mode: tap enlarges; control mode: tap clicks in the page), and a
+  // keyboard has no tap coordinate — so Enter/Space enlarges it,
+  // the same lightbox as tapping in watch mode.
+  browserLiveImg.addEventListener("keydown", function (e) {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    e.preventDefault();
+    openLightbox();
   });
 
   // Control mode: wheel over the image scrolls the page (debounced).
@@ -1677,8 +1813,27 @@
     sendBrowserInput({ type: "key", key: "Enter" });
   });
 
-  shotLightbox.addEventListener("click", function () {
+  // The lightbox takes focus when it opens and returns focus to
+  // whoever opened it when it closes (click, or Escape via
+  // closeAllModals), so keyboard users are never stranded.
+  var lightboxReturnFocus = null;
+  function openLightbox() {
+    if (!liveShotObjectUrl) return;
+    lightboxReturnFocus = document.activeElement;
+    shotLightboxImg.src = liveShotObjectUrl;
+    shotLightbox.classList.remove("hidden");
+    shotLightbox.focus();
+  }
+  function closeLightbox() {
+    if (shotLightbox.classList.contains("hidden")) return;
     shotLightbox.classList.add("hidden");
+    if (lightboxReturnFocus && lightboxReturnFocus.focus) {
+      lightboxReturnFocus.focus();
+      lightboxReturnFocus = null;
+    }
+  }
+  shotLightbox.addEventListener("click", function () {
+    closeLightbox();
   });
 
   startBrowserPolling();
@@ -1815,6 +1970,15 @@
         if (task.status === "done" || task.status === "error" || task.status === "stopped") {
           finishTaskUI(task);
         } else {
+          // A long first reply shows no steps and no streamed text yet
+          // — after 20s of that, say so instead of leaving a frozen
+          // spinner (a stalled stream can sit like that for minutes
+          // before the server gives up and errors).
+          if (agentStepLine && task.steps.length === 0 && !task.partial
+              && Date.now() - taskStartedAt > 20000) {
+            agentStepLine.textContent =
+              "Still working — the reply is taking a while…";
+          }
           // Poll faster while a reply is streaming in, so the text
           // grows smoothly; back to the calm pace otherwise.
           schedulePoll(task.partial ? 350 : 900);
@@ -1865,10 +2029,39 @@
   });
 
   // ---- Send a message ----
+  // A failed send shows the error in the agent bubble. Only a
+  // NETWORK failure means "offline" — an HTTP error from a server
+  // that answered (400, 401, 500) is not offline, and saying so
+  // hides the real reason: a wrong API token used to show the
+  // Offline banner even though the server was up and the bubble
+  // already said the token was wrong.
+  function failSend(errText, offline) {
+    stopPolling();
+    currentTaskId = null;
+    syncBrowserStopBtn();
+    if (offline) markOffline(); // the /chat call never reached the server
+    if (agentBubble) {
+      agentBubble.innerHTML = renderMessageHtml(errText);
+      agentBubble.classList.add("error");
+      agentBubble.dataset.speakText = errText;
+      agentBubble.dataset.copyText = errText;
+      var errSpeakBtn = agentBubble.parentElement.querySelector(".speak-btn");
+      if (errSpeakBtn) errSpeakBtn.classList.remove("hidden");
+      var errCopyBtn = agentBubble.parentElement.querySelector(".copy-btn");
+      if (errCopyBtn) errCopyBtn.classList.remove("hidden");
+      var errRetryBtn = agentBubble.parentElement.querySelector(".retry-btn");
+      if (errRetryBtn) errRetryBtn.classList.remove("hidden");
+    }
+    agentBubble = null;
+    sendBtn.disabled = false;
+    stopBtn.classList.add("hidden");
+  }
+
   function sendMessage(text) {
     text = (text || "").trim();
     if (!text || currentTaskId) return;
     lastUserText = text; // the retry button re-sends this
+    taskStartedAt = Date.now();
     stopSpeaking(); // a new message silences the previous reply
 
     var userBubble = addBubble("user", renderMessageHtml(text));
@@ -1896,7 +2089,9 @@
       .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
       .then(function (res) {
         if (!res.ok || !res.d.task_id) {
-          throw new Error((res.d && res.d.detail) || "Couldn't start the task.");
+          // The server answered — show its reason, don't cry offline.
+          failSend("Error: " + ((res.d && res.d.detail) || "Couldn't start the task."), false);
+          return;
         }
         if (res.d.conversation_id) currentConversationId = res.d.conversation_id;
         currentTaskId = res.d.task_id;
@@ -1904,26 +2099,9 @@
         startPolling();
       })
       .catch(function (err) {
-        stopPolling();
-        currentTaskId = null;
-        syncBrowserStopBtn();
-        markOffline(); // the /chat call itself failed to reach the server
-        if (agentBubble) {
-          var errText = "Error: " + (err.message || "couldn't reach the server. Is it running?");
-          agentBubble.innerHTML = renderMessageHtml(errText);
-          agentBubble.classList.add("error");
-          agentBubble.dataset.speakText = errText;
-          agentBubble.dataset.copyText = errText;
-          var errSpeakBtn = agentBubble.parentElement.querySelector(".speak-btn");
-          if (errSpeakBtn) errSpeakBtn.classList.remove("hidden");
-          var errCopyBtn = agentBubble.parentElement.querySelector(".copy-btn");
-          if (errCopyBtn) errCopyBtn.classList.remove("hidden");
-          var errRetryBtn = agentBubble.parentElement.querySelector(".retry-btn");
-          if (errRetryBtn) errRetryBtn.classList.remove("hidden");
-        }
-        agentBubble = null;
-        sendBtn.disabled = false;
-        stopBtn.classList.add("hidden");
+        // fetch itself failed (or the reply wasn't JSON): the server
+        // was not reached, so offline is the honest diagnosis.
+        failSend("Error: " + (err.message || "couldn't reach the server. Is it running?"), true);
       });
   }
 
@@ -2121,12 +2299,19 @@
     scrollChat();
   }
 
+  // A slow /chat/history response for a chat the user already left
+  // used to render into the new chat (switching chats fast mixed
+  // both transcripts — and the retry button then re-sent the WRONG
+  // chat's last message). The generation check drops any response
+  // that is no longer for the open chat.
   function loadChatHistory(conversationId) {
+    var gen = ++chatHistoryGen;
     var url = "/chat/history" +
       (conversationId ? "?conversation_id=" + conversationId : "");
     return apiFetch(url)
       .then(function (r) { return r.json(); })
       .then(function (d) {
+        if (gen !== chatHistoryGen) return; // user switched chats meanwhile
         if (d && d.conversation_id) currentConversationId = d.conversation_id;
         renderHistoryMessages((d && d.messages) || []);
         restoreDraft(); // the open chat's unsent draft comes back
@@ -2647,10 +2832,12 @@
   function openSheet() {
     stepsCol.classList.add("open");
     backdrop.classList.remove("hidden");
+    stepsBtn.setAttribute("aria-expanded", "true");
   }
   function closeSheet() {
     stepsCol.classList.remove("open");
     backdrop.classList.add("hidden");
+    stepsBtn.setAttribute("aria-expanded", "false");
   }
   stepsBtn.addEventListener("click", openSheet);
   stepsClose.addEventListener("click", closeSheet);
@@ -2835,7 +3022,15 @@
         backupMsg("That file isn't a Linda backup.", true);
         return;
       }
-      var count = (backup.conversations || []).length;
+      // The confirm names the chat count, so it must be a real count:
+      // a string counted its characters ("4 chat(s)") and a number
+      // showed "undefined chat(s)" before the server rejected the
+      // file anyway. Reject non-array chats here, before any confirm.
+      if (!Array.isArray(backup.conversations)) {
+        backupMsg("That file isn't a valid backup — it has no chats in it.", true);
+        return;
+      }
+      var count = backup.conversations.length;
       if (!window.confirm("Add this backup's " + count + " chat(s) alongside your current ones?\n\nOK = merge (nothing current is deleted).\nCancel = do nothing.")) {
         if (!window.confirm("Replace EVERYTHING with this backup instead?\n\nThis wipes all current chats, tasks and saved facts first. Only continue if you really mean it.")) {
           return;
@@ -3035,8 +3230,7 @@
 
   loadDarkMode(); // apply the saved theme before first paint settles
   loadFontSize(); // apply the saved text size (same, no flash)
-  refreshHealth();
-  setInterval(refreshHealth, 30000);
+  startHealthPolling();
   loadHealth(true); // Auto-show the Status panel on first run if broken.
   initConversations(); // side chats: open the most recent chat + its history.
   checkMessagingPending(); // Show the secure box if a setup is waiting.
