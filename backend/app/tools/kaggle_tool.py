@@ -7,9 +7,38 @@ No API key is ever asked for or stored by this code.
 
 Covers: list competitions/datasets, download files, submit to a competition.
 """
+import concurrent.futures
 import os
 import re
 from pathlib import Path
+
+# The kaggle package makes its HTTP calls with NO timeout — a stalled
+# network used to hang the agent thread forever (Stop is only honoured
+# between steps, so the task sat "running" until the server restarted).
+# Every API call below runs in a worker thread with this cap; on
+# timeout the agent gets a clean error and the stray thread is left to
+# finish alone (daemon) instead of blocking the task.
+_KAGGLE_CALL_TIMEOUT = 120
+
+
+def _timed(call, what: str):
+    """Run one Kaggle API call with a timeout. Returns its result, or
+    raises a plain RuntimeError on timeout (the agent loop turns that
+    into an observation, not a hang)."""
+    ex = concurrent.futures.ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="linda-kaggle")
+    fut = ex.submit(call)
+    try:
+        return fut.result(timeout=_KAGGLE_CALL_TIMEOUT)
+    except concurrent.futures.TimeoutError:
+        ex.shutdown(wait=False, cancel_futures=True)
+        raise RuntimeError(
+            f"Kaggle took too long ({_KAGGLE_CALL_TIMEOUT}s) while "
+            f"{what} — check your connection and try again.")
+    finally:
+        # Don't block on shutdown when the call finished: the worker
+        # is done and the executor just needs releasing.
+        ex.shutdown(wait=False, cancel_futures=True)
 
 
 def _api():
@@ -44,7 +73,7 @@ def _api():
 
     api = KaggleApi()
     try:
-        api.authenticate()
+        _timed(api.authenticate, "signing in to Kaggle")
     except SystemExit:
         raise RuntimeError(
             "Kaggle authentication failed. Run 'kaggle auth login' again, "
@@ -88,14 +117,16 @@ def _fmt_competitions(items):
 def kaggle_list_competitions(search: str = "") -> str:
     """List Kaggle competitions, optionally filtered by a search term."""
     api = _api()
-    items = api.competitions_list(search=search or None)
+    items = _timed(lambda: api.competitions_list(search=search or None),
+                   "listing competitions")
     return _fmt_competitions(items)
 
 
 def kaggle_list_datasets(search: str = "") -> str:
     """List Kaggle datasets, optionally filtered by a search term."""
     api = _api()
-    items = api.dataset_list(search=search or None)
+    items = _timed(lambda: api.dataset_list(search=search or None),
+                   "listing datasets")
     if not items:
         return "No datasets found."
     lines = []
@@ -108,7 +139,8 @@ def kaggle_download_competition(competition: str, path: str = "kaggle_data") -> 
     """Download a competition's data files into workspace/<path>/."""
     dest = _dest(path, str(competition or "").strip())
     api = _api()
-    api.competition_download_files(competition, path=str(dest), quiet=False)
+    _timed(lambda: api.competition_download_files(
+        competition, path=str(dest), quiet=False), "downloading competition data")
     files = [p.name for p in dest.iterdir()]
     return f"Downloaded: {competition} -> {dest}\nFiles: {', '.join(files)}"
 
@@ -118,7 +150,9 @@ def kaggle_download_dataset(dataset: str, path: str = "kaggle_data") -> str:
     dataset = str(dataset or "").strip()
     dest = _dest(path, dataset.replace("/", "_"))
     api = _api()
-    api.dataset_download_files(dataset, path=str(dest), unzip=True, quiet=False)
+    _timed(lambda: api.dataset_download_files(
+        dataset, path=str(dest), unzip=True, quiet=False),
+        "downloading dataset")
     files = [p.name for p in dest.iterdir()]
     return f"Downloaded: {dataset} -> {dest}\nFiles: {', '.join(files)}"
 
@@ -135,5 +169,7 @@ def kaggle_submit(competition: str, file: str, message: str) -> str:
     if not target.exists():
         raise FileNotFoundError(f"Submission file not found: {file}")
     api = _api()
-    result = api.competition_submit(str(target), message, competition)
+    result = _timed(
+        lambda: api.competition_submit(str(target), message, competition),
+        "submitting to Kaggle")
     return f"Submitted: {competition}\n{result}"

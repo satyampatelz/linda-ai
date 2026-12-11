@@ -4,7 +4,9 @@ Everything is sandboxed to the workspace directory (WORKSPACE_DIR in .env,
 default: linda-ai/workspace/). Paths that try to escape it ("../...") are
 refused. This keeps the agent's file work in one place you can inspect.
 """
+import os
 import shutil
+import tempfile
 from pathlib import Path
 
 from ..config import settings
@@ -79,7 +81,23 @@ def files_write(path: str, content: str) -> str:
     if len(content) > MAX_WRITE_CHARS:
         raise ValueError("That content is too large to write in one go.")
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    # Atomic write (temp file in the same dir + rename): a crash or
+    # server kill mid-write used to leave a half-written file behind —
+    # for a script the agent then runs, that meant a confusing syntax
+    # error instead of the old good file. A failed write now leaves
+    # the previous file untouched.
+    fd, tmp = tempfile.mkstemp(dir=str(target.parent),
+                               prefix=target.name + ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return f"Wrote {len(content)} characters to {path}"
 
 
