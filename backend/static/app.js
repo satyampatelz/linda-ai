@@ -152,6 +152,12 @@
   }
 
   var currentTaskId = null;
+  // True from the moment a send starts until the server answers with
+  // a task id. currentTaskId alone left a window where a second
+  // Enter / retry / chat switch slipped through (the typed message
+  // was cleared from the composer, then silently dropped).
+  var sending = false;
+  function taskBusy() { return !!(currentTaskId || sending); }
   var taskStartedAt = 0; // when the current task was sent (for the
   // "still working" line — a long first reply shows nothing new, and
   // a frozen spinner alone looks like the app died)
@@ -574,13 +580,17 @@
   }
 
   function startEditMessage(msgEl, bubbleEl) {
-    if (currentTaskId) {
+    if (taskBusy()) {
       showToast("Wait for the current task to finish, or stop it first.", true);
       return;
     }
     var idx = parseInt(msgEl.dataset.msgIndex, 10);
     if (isNaN(idx)) return;
     var text = bubbleEl.dataset.copyText || bubbleEl.innerText || "";
+    // A pending draft-save must not fire with the edited text in the
+    // composer — it would overwrite the chat's real draft, and
+    // cancelling the edit would "restore" the edited text.
+    if (draftTimer) { clearTimeout(draftTimer); draftTimer = null; }
     editingMsg = { keep: idx };
     inputEl.value = text.trim();
     autosizeComposer();
@@ -598,12 +608,14 @@
   }
 
   function submitEdit(text) {
+    if (sending) return; // double-submit: one truncate + resend only
     var keep = editingMsg.keep;
     var convId = currentConversationId;
     if (!convId) {
       showToast("Couldn't edit that message — try again.", true);
       return;
     }
+    sending = true; // blocks chat switches until the resend starts
     apiFetch("/conversations/" + convId + "/truncate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -621,10 +633,11 @@
         clearChatBubbles();
         return loadChatHistory(convId);
       })
-      .then(function () { sendMessage(text); })
+      .then(function () { sending = false; sendMessage(text); })
       .catch(function () {
         // Truncate failed (endpoint missing or server down) — do NOT
         // re-send; the edited text stays in the composer.
+        sending = false;
         showToast("Couldn't edit that message — try again.", true);
       });
   }
@@ -766,12 +779,16 @@
     btn.title = "Retry";
     btn.setAttribute("aria-label", "Retry last message");
     btn.addEventListener("click", function () {
-      if (currentTaskId) {
+      if (taskBusy()) {
         showToast("Wait for the current task to finish, or stop it first.", true);
         return;
       }
-      if (!lastUserText) return;
-      sendMessage(lastUserText);
+      // Re-send the message THIS bubble answered, not whatever was
+      // sent last — retrying an old error after newer messages used
+      // to duplicate the newest message instead.
+      var retryText = bubbleEl.dataset.retryText || lastUserText;
+      if (!retryText) return;
+      sendMessage(retryText);
     });
     msgEl.appendChild(btn);
     return btn;
@@ -867,7 +884,12 @@
   var healthTimer = null;
   function refreshHealth() {
     apiFetch("/health")
-      .then(function (r) { return r.json(); })
+      .then(function (r) {
+        // A 401 (wrong server token) is not "online" — the pill
+        // used to say Ready while every API call was rejected.
+        if (!r.ok) throw new Error("health " + r.status);
+        return r.json();
+      })
       .then(function (h) {
         if (h && h.provider_label) brainLabel = h.provider_label;
         if (h && typeof h.key_set === "boolean") brainKeySet = h.key_set;
@@ -939,6 +961,11 @@
     healthModal, chatsModal, activityModal, tourModal];
   document.addEventListener("keydown", function (e) {
     if (e.key !== "Tab") return;
+    // In browser control mode Tab belongs to the page (the overlay
+    // handler forwards it) — the trap must not also move UI focus.
+    if (e.defaultPrevented) return;
+    if (browserOverlay && !browserOverlay.classList.contains("hidden") &&
+        typeof browserControlled !== "undefined" && browserControlled) return;
     var open = null;
     for (var i = 0; i < TRAPPABLE_MODALS.length; i++) {
       var m = TRAPPABLE_MODALS[i];
@@ -977,13 +1004,33 @@
       return;
     }
     if (e.key === "Escape") {
-      closeAllModals();
-      closeSheet(); // Esc also closes the phone steps sheet, if open
-      if (editingMsg) cancelEdit(); // Esc cancels an in-progress edit
+      // Close only the topmost dialog: Escape on the remove-key
+      // confirm used to close Settings underneath it too, throwing
+      // away the user's place (and any unsaved edits).
+      var stack = [removeKeyModal, tourModal, settingsModal,
+        healthModal, chatsModal, activityModal];
+      var top = null;
+      for (var i = 0; i < stack.length; i++) {
+        if (stack[i] && !stack[i].classList.contains("hidden")) {
+          top = stack[i]; break;
+        }
+      }
+      if (top === tourModal) closeTour();
+      else if (top) closeModal(top);
+      else {
+        closeSheet(); // Esc also closes the phone steps sheet, if open
+        if (editingMsg) cancelEdit(); // Esc cancels an in-progress edit
+      }
     }
     // Ctrl+K (Cmd+K on Mac) = new chat, from anywhere in the app —
-    // except inside the browser overlay, where keys belong to the page.
-    if (!overlayOpen && (e.ctrlKey || e.metaKey) &&
+    // except inside the browser overlay, where keys belong to the
+    // page, and except under an open modal (it used to swap the
+    // chat behind Settings without the user seeing it happen).
+    var anyModalOpen = [removeKeyModal, tourModal, settingsModal,
+      healthModal, chatsModal, activityModal].some(function (m) {
+        return m && !m.classList.contains("hidden");
+      });
+    if (!overlayOpen && !anyModalOpen && (e.ctrlKey || e.metaKey) &&
         (e.key === "k" || e.key === "K")) {
       e.preventDefault();
       newConversation();
@@ -1281,7 +1328,11 @@
       resetKeyField();
       closeModal(settingsModal);
       var key = secureCardKey(c.id, CONN_FIELDS);
-      if (!shownSecureCards[key] && !dismissedSecureCards[key]) {
+      if (!shownSecureCards[key]) {
+        // An explicit Connect tap always brings the box back, even
+        // if it was dismissed earlier this session — before, it
+        // claimed the box was "already open" when it was gone.
+        delete dismissedSecureCards[key];
         renderSecureCard(c.id, CONN_FIELDS, key);
       } else {
         showToast("The secure box for " + c.name + " is already open in the chat.");
@@ -1353,6 +1404,17 @@
       text.appendChild(keyEl);
       text.appendChild(document.createTextNode(": "));
       text.appendChild(valEl);
+      // Tap a fact to edit it: it loads into the fields below and
+      // Remember saves over the same name (the server updates).
+      text.title = "Tap to edit";
+      text.addEventListener("click", function () {
+        if (memoryKeyEl) memoryKeyEl.value = fact.key;
+        if (memoryValueEl) {
+          memoryValueEl.value = fact.value;
+          memoryValueEl.focus();
+          memoryValueEl.select();
+        }
+      });
       row.appendChild(text);
       var del = document.createElement("button");
       del.type = "button";
@@ -1411,6 +1473,16 @@
         })
         .catch(function (err) { memoryMsg(err.message, true); })
         .then(function () { memoryAddBtn.disabled = false; });
+    });
+    // Enter in either field saves, like every other form here.
+    [memoryKeyEl, memoryValueEl].forEach(function (el) {
+      if (!el) return;
+      el.addEventListener("keydown", function (e) {
+        if (e.key === "Enter" && !e.isComposing) {
+          e.preventDefault();
+          memoryAddBtn.click();
+        }
+      });
     });
   }
 
@@ -1681,7 +1753,12 @@
         }
         var name = (res.d && res.d.name) || file.name;
         var path = (res.d && res.d.path) || ("uploads/" + name);
-        sendMessage("I attached " + name + " — please read it: " + path);
+        if (!sendMessage("I attached " + name + " — please read it: " + path)) {
+          // A task started while the file uploaded — say so instead
+          // of silently dropping the attachment message.
+          showToast("Uploaded " + name + ", but a task is running — " +
+            "send a message about it when the task finishes.", true);
+        }
       })
       .catch(function (err) {
         showToast(err.message || "Couldn't upload the file.", true);
@@ -1690,7 +1767,7 @@
 
   if (attachBtn && fileInput) {
     attachBtn.addEventListener("click", function () {
-      if (currentTaskId) {
+      if (taskBusy()) {
         showToast("Wait for the current task to finish, or stop it first.", true);
         return;
       }
@@ -1836,8 +1913,22 @@
           var keyBad = checks.some(function (c) {
             return /_key$/.test(c.id) && c.status === "fail";
           });
-          if (keyBad) {
+          // Once per browser session, not on every reload: a user
+          // who dismissed it (the No-key pill + amber Status button
+          // still say what's wrong) must not be hijacked each load.
+          // And never stack it under the full-screen browser.
+          var shownThisSession = false;
+          try {
+            shownThisSession =
+              sessionStorage.getItem("linda-health-autoshown") === "1";
+          } catch (e) {}
+          if (keyBad && !shownThisSession &&
+              !(browserOverlay &&
+                !browserOverlay.classList.contains("hidden"))) {
             healthAutoShown = true;
+            try {
+              sessionStorage.setItem("linda-health-autoshown", "1");
+            } catch (e) {}
             openModal(healthModal);
           }
         }
@@ -1976,7 +2067,7 @@
       label.title = t.url || label.textContent;
       label.disabled = !browserControlled;
       label.addEventListener("click", function () {
-        if (!isActive) sendBrowserInput({ type: "switch_tab", tab_id: t.id });
+        if (!isActive) sendBrowserInputAfterType({ type: "switch_tab", tab_id: t.id });
       });
       var close = document.createElement("button");
       close.type = "button";
@@ -1987,7 +2078,7 @@
       close.innerHTML = '<svg class="btn-icon" viewBox="0 0 24 24" width="11" height="11" aria-hidden="true"><path d="M6.8 6.8 L17.2 17.2 M17.2 6.8 L6.8 17.2" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>';
       close.addEventListener("click", function (e) {
         e.stopPropagation();
-        sendBrowserInput({ type: "close_tab", tab_id: t.id });
+        sendBrowserInputAfterType({ type: "close_tab", tab_id: t.id });
       });
       tab.appendChild(label);
       tab.appendChild(close);
@@ -2040,6 +2131,8 @@
     state = browserStateOf(state);
     if (!state || !state.open) {
       var wasOpen = browserOpen;
+      var wasControlled = browserControlled;
+      var wasOverlayOpen = browserOverlayOpen;
       browserOpen = false;
       browserControlled = false;
       browserUrl = "";
@@ -2049,6 +2142,21 @@
       if (browserOverlayOpen) hideBrowserOverlay();
       syncBrowserChrome();
       stopBrowserFramePolling();
+      if (wasOpen && (wasControlled || wasOverlayOpen)) {
+        // The page died under the user (dead site, crash): the
+        // overlay used to vanish silently and the server kept
+        // user_controlled set, pausing the agent forever with no
+        // UI left to give control back. Say what happened and
+        // release control so the next task can drive again.
+        showToast("The browser page closed — control handed back to Linda.", true);
+        if (wasControlled) {
+          apiFetch("/browser/control", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "release" }),
+          }).catch(function () { /* next state poll resyncs */ });
+        }
+      }
       return;
     }
     var justOpened = !browserOpen;
@@ -2061,7 +2169,14 @@
     renderBrowserTabs(state);
     syncBrowserChrome();
     startBrowserFramePolling();
-    if (justOpened && !browserDismissed && !browserOverlayOpen) {
+    var modalOpen = Array.prototype.some.call(
+      document.querySelectorAll(".modal"),
+      function (m) { return !m.classList.contains("hidden"); });
+    if (justOpened && !browserDismissed && !browserOverlayOpen &&
+        !modalOpen) {
+      // Never auto-pop over an open dialog (Settings/Status): the
+      // modal was trapped underneath, unreachable. The pill and
+      // mini preview still offer the way in.
       openBrowserOverlay();
     } else if (browserOverlayOpen && !liveShotObjectUrl) {
       refreshBrowserFrame();
@@ -2121,6 +2236,7 @@
   // Minimize: back to chat, browser (and control, if held) keep
   // running; the reopen pill + mini preview stay behind.
   function minimizeBrowser() {
+    flushBrowserType(); // queued keystrokes still belong to the page
     browserDismissed = true;
     hideBrowserOverlay();
     inputEl.focus();
@@ -2151,6 +2267,14 @@
           pollBrowserState();
           return;
         }
+        if (!res.ok) {
+          // e.g. navigating to a dead site: show the server's
+          // reason instead of failing silently.
+          showToast((res.d && res.d.detail) ||
+            "That browser action didn't work.", true);
+          pollBrowserState();
+          return;
+        }
         var state = browserStateOf(res.d);
         if (state) applyBrowserState(state);
         else pollBrowserState();
@@ -2159,11 +2283,22 @@
       .catch(function () { /* input is best-effort; next poll resyncs */ });
   }
 
+  var browserControlInFlight = false;
   function setBrowserControl(take) {
-    return apiFetch("/browser/control", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: take ? "take" : "release" })
+    // A rapid double-tap used to send the same action twice (both
+    // taps read the pre-response state).
+    if (browserControlInFlight) return Promise.resolve();
+    browserControlInFlight = true;
+    browserControlBtn.disabled = true;
+    // Queued keystrokes go out BEFORE giving control back, or they
+    // land after the release and bounce with a "take control" toast.
+    var flushed = take ? Promise.resolve() : flushBrowserType();
+    return flushed.then(function () {
+      return apiFetch("/browser/control", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: take ? "take" : "release" })
+      });
     })
       .then(function (r) { return r.json(); })
       .then(function (d) {
@@ -2173,7 +2308,11 @@
         refreshBrowserFrame();
         if (take && browserOverlay) browserOverlay.focus();
       })
-      .catch(function () { showToast("Could not switch browser control.", true); });
+      .catch(function () { showToast("Could not switch browser control.", true); })
+      .then(function () {
+        browserControlInFlight = false;
+        browserControlBtn.disabled = false;
+      });
   }
 
   browserControlBtn.addEventListener("click", function () {
@@ -2194,16 +2333,16 @@
 
   // Tab bar / nav row (control mode only — buttons disable otherwise).
   if (browserNewTabBtn) browserNewTabBtn.addEventListener("click", function () {
-    sendBrowserInput({ type: "new_tab" });
+    sendBrowserInputAfterType({ type: "new_tab" });
   });
   if (browserBackBtn) browserBackBtn.addEventListener("click", function () {
-    sendBrowserInput({ type: "back" });
+    sendBrowserInputAfterType({ type: "back" });
   });
   if (browserFwdBtn) browserFwdBtn.addEventListener("click", function () {
-    sendBrowserInput({ type: "forward" });
+    sendBrowserInputAfterType({ type: "forward" });
   });
   if (browserReloadBtn) browserReloadBtn.addEventListener("click", function () {
-    sendBrowserInput({ type: "reload" });
+    sendBrowserInputAfterType({ type: "reload" });
   });
   if (browserAddr) {
     browserAddr.addEventListener("keydown", function (e) {
@@ -2212,7 +2351,7 @@
         e.preventDefault();
         var url = browserAddr.value.trim();
         if (url && browserControlled) {
-          sendBrowserInput({ type: "navigate", text: url });
+          sendBrowserInputAfterType({ type: "navigate", text: url });
           browserAddr.blur();
         }
       } else if (e.key === "Escape") {
@@ -2276,7 +2415,7 @@
     browserViewport.addEventListener("click", function (e) {
       if (!browserControlled) return;
       var pt = browserPageCoords(e);
-      if (pt) sendBrowserInput({ type: "click", x: pt.x, y: pt.y });
+      if (pt) sendBrowserInputAfterType({ type: "click", x: pt.x, y: pt.y });
     });
     // Wheel over the page scrolls it (debounced).
     browserViewport.addEventListener("wheel", function (e) {
@@ -2325,10 +2464,18 @@
   var browserTypeTimer = null;
   function flushBrowserType() {
     if (browserTypeTimer) { clearTimeout(browserTypeTimer); browserTypeTimer = null; }
-    if (!browserTypeQueue) return;
+    if (!browserTypeQueue) return Promise.resolve();
     var text = browserTypeQueue;
     browserTypeQueue = "";
-    sendBrowserInput({ type: "type", text: text });
+    return sendBrowserInput({ type: "type", text: text });
+  }
+  // Clicks/nav/tab actions must not overtake queued keystrokes:
+  // typing then quickly clicking another field used to deliver the
+  // click first and the text into the wrong field.
+  function sendBrowserInputAfterType(payload) {
+    return flushBrowserType().then(function () {
+      return sendBrowserInput(payload);
+    });
   }
   function queueBrowserType(ch) {
     browserTypeQueue += ch;
@@ -2367,7 +2514,7 @@
       var text = e.clipboardData && e.clipboardData.getData("text");
       if (text) {
         e.preventDefault();
-        sendBrowserInput({ type: "type", text: text });
+        sendBrowserInputAfterType({ type: "type", text: text });
       }
     });
   }
@@ -2446,7 +2593,18 @@
     stopBtn.innerHTML = STOP_ICON;
     browserStopBtn.textContent = "Stop task";
     syncBrowserStopBtn();
-    inputEl.focus();
+    // Refocus the composer only when the user is actually in the
+    // chat — a task finishing while they type in Settings or the
+    // browser address bar used to yank focus (and their typing)
+    // into the composer behind the modal/overlay.
+    var modalOpen = Array.prototype.some.call(
+      document.querySelectorAll(".modal"),
+      function (m) { return !m.classList.contains("hidden"); });
+    var ae = document.activeElement;
+    var inField = ae && ae !== inputEl &&
+      (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" ||
+       ae.tagName === "SELECT");
+    if (!modalOpen && !browserOverlayOpen && !inField) inputEl.focus();
     // If this task asked for messaging credentials, show the secure box.
     checkMessagingPending();
     // The chat's title/order may have changed — refresh the list.
@@ -2473,11 +2631,13 @@
 
   function pollTask() {
     if (!currentTaskId) return;
-    apiFetch("/tasks/" + currentTaskId)
+    var taskId = currentTaskId;
+    apiFetch("/tasks/" + taskId)
       .then(function (r) {
         return r.json().then(function (d) { return { ok: r.ok, d: d }; });
       })
       .then(function (res) {
+        if (currentTaskId !== taskId) return; // stale poll, new task
         var task = res.d;
         if (!res.ok || !task || !task.status) {
           // Task gone (server restarted) — finish with an error
@@ -2544,7 +2704,10 @@
   // ---- Stop a running task ----
   stopBtn.addEventListener("click", function () {
     stopSpeaking(); // a running reply stops talking too
-    if (!currentTaskId) return;
+    if (!currentTaskId) {
+      if (sending) showToast("Starting the task — one moment…");
+      return;
+    }
     stopBtn.disabled = true;
     stopBtn.innerHTML = "…";
     apiFetch("/tasks/" + currentTaskId + "/stop", { method: "POST" })
@@ -2568,6 +2731,7 @@
   // already said the token was wrong.
   function failSend(errText, offline) {
     stopPolling();
+    sending = false;
     currentTaskId = null;
     syncBrowserStopBtn();
     if (offline) markOffline(); // the /chat call never reached the server
@@ -2590,7 +2754,8 @@
 
   function sendMessage(text) {
     text = (text || "").trim();
-    if (!text || currentTaskId) return;
+    if (!text || taskBusy()) return false;
+    sending = true; // until the server answers with a task id
     lastUserText = text; // the retry button re-sends this
     taskStartedAt = Date.now();
     stopSpeaking(); // a new message silences the previous reply
@@ -2601,6 +2766,7 @@
       "agent",
       '<span class="spinner"></span>Working…<div class="step-line"></div>'
     );
+    agentBubble.dataset.retryText = text;
     agentStepLine = agentBubble.querySelector(".step-line");
     renderedSteps = 0;
     stepsEl.innerHTML = "";
@@ -2630,14 +2796,18 @@
         if (res.d.conversation_id) currentConversationId = res.d.conversation_id;
         loadConversations(); // a fresh chat now exists in history
         currentTaskId = res.d.task_id;
+        sending = false;
         syncBrowserStopBtn();
         startPolling();
       })
       .catch(function (err) {
         // fetch itself failed (or the reply wasn't JSON): the server
-        // was not reached, so offline is the honest diagnosis.
-        failSend("Error: " + (err.message || "couldn't reach the server. Is it running?"), true);
+        // was not reached, so offline is the honest diagnosis. Say
+        // it plainly — the raw "Failed to fetch" meant nothing.
+        failSend("Error: couldn't reach the server — check it's " +
+          "running and you're online, then tap Retry.", true);
       });
+    return true;
   }
 
   // ---- Side chats (conversations) ----
@@ -2664,12 +2834,13 @@
   }
 
   function renderHistoryMessages(messages) {
+    var prevUserText = "";
     messages.forEach(function (m) {
       if (m.role !== "user" && m.role !== "agent") return;
       var text = m.text || "";
       // So a restored error reply's retry button still knows what to
       // re-send after a page reload.
-      if (m.role === "user") lastUserText = text;
+      if (m.role === "user") { lastUserText = text; prevUserText = text; }
       var isError = m.role === "agent" && text.indexOf("Error: ") === 0;
       var bubble = addBubble(
         m.role,
@@ -2679,6 +2850,7 @@
       );
       bubble.dataset.copyText = text;
       if (m.role === "agent") {
+        bubble.dataset.retryText = prevUserText;
         bubble.dataset.speakText = text;
         var speakBtn = bubble.parentElement.querySelector(".speak-btn");
         if (speakBtn) speakBtn.classList.remove("hidden");
@@ -2714,6 +2886,8 @@
       .catch(function () {
         // Server down or history unavailable — the chat just starts
         // fresh with the welcome bubble; nothing to show the user.
+        // The open chat's draft still comes back.
+        if (gen === chatHistoryGen) restoreDraft();
       });
   }
 
@@ -2779,10 +2953,16 @@
     });
   }
 
+  // Generation guard: a slow search response must not overwrite a
+  // newer list (clearing the search box used to end with the stale
+  // filtered result — often "No chats yet" over a full history).
+  var chatsListGen = 0;
   function loadConversations() {
+    var gen = ++chatsListGen;
     return apiFetch("/conversations")
       .then(function (r) { return r.json(); })
       .then(function (d) {
+        if (gen !== chatsListGen) return conversations;
         conversations = (d && d.conversations) || [];
         renderChatsList();
         return conversations;
@@ -2795,9 +2975,11 @@
   function searchChats(q) {
     chatSearchQuery = (q || "").trim();
     if (!chatSearchQuery) { loadConversations(); return; }
+    var gen = ++chatsListGen;
     apiFetch("/conversations/search?q=" + encodeURIComponent(chatSearchQuery))
       .then(function (r) { return r.json(); })
       .then(function (d) {
+        if (gen !== chatsListGen) return; // a newer search/list won
         conversations = (d && d.conversations) || [];
         renderChatsList();
       })
@@ -2813,13 +2995,19 @@
   }
 
   function openConversation(id) {
-    if (currentTaskId) {
+    if (taskBusy()) {
       showToast("Wait for the current task to finish, or stop it first.", true);
       return;
     }
     saveDraftNow(); // keep the old chat's draft under its own id
+    if (draftTimer) { clearTimeout(draftTimer); draftTimer = null; }
     if (editingMsg) { editingMsg = null; editHint.classList.add("hidden"); }
     currentConversationId = id;
+    // Clear the composer now: the old chat's unsent text used to
+    // stay (and get saved as this chat's draft) when this chat had
+    // no draft of its own. loadChatHistory restores this chat's.
+    inputEl.value = "";
+    inputEl.style.removeProperty("height");
     clearChatBubbles();
     closeModal(chatsModal);
     renderChatsList();
@@ -2833,6 +3021,7 @@
   // litters history with empty chats. Old chats stay in history.
   function openFreshChat() {
     saveDraftNow(); // keep the old chat's draft under its own id
+    if (draftTimer) { clearTimeout(draftTimer); draftTimer = null; }
     if (editingMsg) { editingMsg = null; editHint.classList.add("hidden"); }
     currentConversationId = null;
     chatHistoryGen++; // drop any in-flight history load
@@ -2844,7 +3033,7 @@
   }
 
   function newConversation() {
-    if (currentTaskId) {
+    if (taskBusy()) {
       showToast("Wait for the current task to finish, or stop it first.", true);
       return;
     }
@@ -2883,6 +3072,7 @@
     input.select();
     function done() { renderChatsList(); }
     function commit() {
+      if (save.disabled) return; // Enter + click double-commit
       var next = input.value.trim();
       if (!next || next === (c.title || "New chat")) { done(); return; }
       save.disabled = true;
@@ -2907,7 +3097,7 @@
   }
 
   function deleteConversation(id, title) {
-    if (currentTaskId && id === currentConversationId) {
+    if (taskBusy() && id === currentConversationId) {
       showToast("Wait for the current task to finish, or stop it first.", true);
       return;
     }
@@ -2963,6 +3153,9 @@
     try { localStorage.setItem(draftKey(), inputEl.value); } catch (e) {}
   }
   function scheduleDraftSave() {
+    // While editing a sent message the composer holds the edited
+    // text, not a draft — saving it would clobber the real draft.
+    if (editingMsg) return;
     if (draftTimer) clearTimeout(draftTimer);
     draftTimer = setTimeout(saveDraftNow, 300);
   }
@@ -2970,11 +3163,13 @@
     try { localStorage.removeItem(draftKey()); } catch (e) {}
   }
   function restoreDraft() {
-    var d = readDraft();
-    if (d) {
-      inputEl.value = d;
-      autosizeComposer();
-    }
+    // Always set (even to ""): leaving the previous chat's text in
+    // place when this chat has no draft leaked it across chats.
+    // Unless the user already started typing while history loaded.
+    if (inputEl.value && inputEl.value !== readDraft()) return;
+    inputEl.value = readDraft();
+    inputEl.style.removeProperty("height");
+    autosizeComposer();
   }
 
   // Composer grows as you type (up to 120px). The grow logic lives in
@@ -2988,6 +3183,12 @@
     e.preventDefault();
     var text = inputEl.value;
     if (!text.trim()) return;
+    if (taskBusy()) {
+      // Keep the typed text: it used to be cleared here and then
+      // silently dropped by sendMessage's busy guard.
+      showToast("Wait for the current task to finish, or stop it first.", true);
+      return;
+    }
     if (editingMsg) {
       // Edit mode: truncate first (submitEdit clears the composer
       // only once the truncate succeeded — on failure the edited
@@ -3006,6 +3207,9 @@
 
   // Enter sends, Shift+Enter makes a new line. Textarea grows as you type.
   inputEl.addEventListener("keydown", function (e) {
+    // IME composition (transliteration keyboards): Enter confirms
+    // the composed word — it must not send the message.
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       form.requestSubmit();
@@ -3363,6 +3567,12 @@
   }
 
   function restoreBackupFile(file) {
+    if (taskBusy()) {
+      // Restoring mid-task cleared the chat bubbles and the running
+      // task's reply was lost when it finished.
+      backupMsg("Wait for the current task to finish, then restore.", true);
+      return;
+    }
     var reader = new FileReader();
     reader.onload = function () {
       var backup;
@@ -3414,6 +3624,7 @@
         backupMsg((res.d.message || "Backup restored.") +
           " (" + (c.conversations || 0) + " chats, " + (c.messages || 0) + " messages.)");
         showToast("Backup restored");
+        if (editingMsg) { editingMsg = null; editHint.classList.add("hidden"); }
         loadConversations();
         clearChatBubbles();
         if (currentConversationId) loadChatHistory(currentConversationId);

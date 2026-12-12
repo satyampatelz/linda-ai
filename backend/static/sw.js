@@ -5,7 +5,7 @@
    /settings, ...) — always goes to the network. Caching API GETs
    once served stale answers (e.g. an empty bookmark list cached at
    first load, shown again after a bookmark was added). */
-var CACHE_NAME = "linda-shell-v34";
+var CACHE_NAME = "linda-shell-v35";
 var SHELL_FILES = [
   "/",
   "/index.html",
@@ -27,7 +27,11 @@ self.addEventListener("install", function (event) {
       // app version would install with the OLD shell cached.
       return Promise.all(SHELL_FILES.map(function (url) {
         return fetch(new Request(url, { cache: "no-cache" })).then(
-          function (resp) { return cache.put(url, resp); });
+          function (resp) {
+            // Never cache an error response as the shell: offline,
+            // the app would boot into that 404/500 forever.
+            if (resp.ok) return cache.put(url, resp);
+          });
       }));
     })
   );
@@ -43,7 +47,7 @@ self.addEventListener("activate", function (event) {
       );
     })
   );
-  self.clients.claim();
+  event.waitUntil(self.clients.claim());
 });
 
 self.addEventListener("fetch", function (event) {
@@ -53,7 +57,10 @@ self.addEventListener("fetch", function (event) {
   // always goes to the network, so the UI never shows a stale cached
   // answer (e.g. an empty bookmark list cached at first load, shown
   // again after a bookmark was added and the page reloaded).
-  var isShell = SHELL_FILES.indexOf(url.pathname) !== -1;
+  // Same-origin only: a cross-origin URL that happens to end in
+  // /app.js is not our shell and must never be cached as one.
+  var isShell = url.origin === self.location.origin &&
+    SHELL_FILES.indexOf(url.pathname) !== -1;
   if (!isShell) {
     event.respondWith(fetch(event.request));
     return;
@@ -73,13 +80,23 @@ self.addEventListener("fetch", function (event) {
   if (isCode) {
     event.respondWith(
       fetch(event.request, { cache: "no-cache" }).then(function (resp) {
-        var copy = resp.clone();
-        caches.open(CACHE_NAME).then(function (cache) {
-          cache.put(event.request, copy);
-        });
+        if (resp.ok) {
+          var copy = resp.clone();
+          caches.open(CACHE_NAME).then(function (cache) {
+            cache.put(event.request, copy);
+          });
+        }
         return resp;
       }).catch(function () {
-        return caches.match(event.request);
+        return caches.match(event.request).then(function (cached) {
+          if (cached) return cached;
+          // Offline navigation with no exact match (e.g. "/?x=1"):
+          // serve the cached shell instead of a browser error page.
+          if (event.request.mode === "navigate") {
+            return caches.match("/");
+          }
+          return cached;
+        });
       })
     );
     return;

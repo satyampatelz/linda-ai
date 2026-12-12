@@ -685,7 +685,7 @@ button:focus-visible, a:focus-visible, [tabindex]:focus-visible {
   padding: 9px 12px; background: var(--glass-strong);
   box-shadow: var(--shadow-card);
 }
-.memory-text { font-size: 13.5px; word-break: break-word; }
+.memory-text { font-size: 13.5px; word-break: break-word; cursor: pointer; }
 .memory-key { font-weight: 700; }
 .btn-memory-delete {
   padding: 6px 12px; border-radius: 10px; flex: none;
@@ -1410,3 +1410,31 @@ html[data-theme="dark"] .browser-addr-wrap { background: rgba(15,23,42,0.92); }
 .modal-card-small { max-width: 380px; }
 .modal-footer-split { display: flex; gap: 10px; justify-content: flex-end; }
 .btn-danger { background: #dc2626; color: #fff; border-color: transparent; }
+
+/* Narrow-phone header fit (must stay after the premium section,
+   whose #appbar/.icon-only rules override the earlier media
+   queries): logo + Ready pill + six buttons fit 360px with no
+   overlap; brand text returns above 480px. */
+@media (max-width: 480px) {
+  #appbar { padding: 8px; gap: 4px; }
+  .brand { flex-shrink: 0; }
+  .brand-text { display: none; }
+  .logo { width: 32px; height: 32px; }
+  .appbar-actions { gap: 4px; }
+  .icon-only { width: 34px; }
+  #healthBtn { width: 34px; padding: 0; justify-content: center; }
+  #healthBtn span { display: none; }
+  #stepsBtn { padding: 6px 8px; }
+  #statusPill { font-size: 11px; padding: 4px 7px; }
+}
+@media (max-width: 380px) {
+  .icon-only { width: 32px; }
+  #healthBtn { width: 32px; }
+  #statusPill { font-size: 10.5px; padding: 4px 5px; }
+  #stepsBtn { padding: 6px 6px; }
+}
+@media (max-width: 340px) {
+  /* Very narrow / split-screen: the pill goes (Status button +
+     offline banner still carry the signal), controls stay. */
+  #statusPill { display: none; }
+}
