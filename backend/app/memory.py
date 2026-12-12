@@ -607,8 +607,10 @@ def create_conversation(title: str = "New chat") -> int:
 
 
 def list_conversations():
-    """All conversations, pinned first then most recently active,
-    with message counts. "pinned" is a real bool per row."""
+    """All conversations, most recently active first, with message
+    counts. (The legacy pinned column is kept for old backups; the
+    pin feature itself was removed from the UI, so it no longer
+    affects ordering.)"""
     init_db()
     with _conn() as conn:
         rows = [
@@ -620,7 +622,7 @@ def list_conversations():
                    FROM conversations c
                    LEFT JOIN messages m ON m.conversation_id = c.id
                    GROUP BY c.id
-                   ORDER BY c.pinned DESC, c.updated_at DESC, c.id DESC"""
+                   ORDER BY c.updated_at DESC, c.id DESC"""
             )
         ]
     for row in rows:
@@ -654,7 +656,7 @@ def search_conversations(query: str):
                                  WHERE mm.conversation_id = c.id
                                    AND mm.text LIKE ? ESCAPE '\\')
                    GROUP BY c.id
-                   ORDER BY c.pinned DESC, c.updated_at DESC, c.id DESC""",
+                   ORDER BY c.updated_at DESC, c.id DESC""",
                 (like, like),
             )
         ]
