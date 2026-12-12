@@ -40,7 +40,7 @@ import threading
 import time
 from concurrent.futures import Future
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote_plus, urlsplit
 
 from ..config import settings
 
@@ -104,6 +104,51 @@ def _validate_url(url: str) -> str:
     if any(ch.isspace() for ch in url):
         raise ValueError("The URL can't contain spaces.")
     return "https://" + url
+
+def _resolve_address_bar(text: str) -> str:
+    """Resolve what the user typed in the panel address bar to a URL.
+
+    Address-bar rules (deliberately simple, like a real browser):
+    * a full http(s) / data: / file:// URL, or about:blank — used
+      as-is, after the same safety checks as the agent's browser_open
+      (_validate_url: no javascript:/chrome: schemes, no embedded
+      credentials, no credential files);
+    * a bare domain ("example.com", "example.com/page") — https://;
+    * localhost / 127.0.0.1 (with or without a port) — http://, so a
+      local dev server works from the address bar;
+    * a known bare site name ("kaggle", "youtube", …) — its home page;
+    * anything else — a single word with no dot, or any text with
+      spaces — is a search: https://duckduckgo.com/?q=<query>.
+    """
+    text = str(text or "").strip()
+    if not text:
+        raise ValueError("Type a website address or a search first.")
+    if len(text) > 10000:
+        raise ValueError("That address is too long.")
+    lowered = text.lower()
+    if lowered == "about:blank":
+        return "about:blank"
+    if lowered.startswith(("http://", "https://", "data:", "file://")):
+        return _validate_url(text)
+    if any(ch.isspace() for ch in text):
+        return "https://duckduckgo.com/?q=" + quote_plus(text)
+    # A scheme-looking prefix (javascript:, chrome:, ftp:, …) is
+    # refused plainly by _validate_url, never searched or opened.
+    # host:port (example.com:8080, localhost:8000) is not a scheme.
+    head = text.split("/", 1)[0]
+    if ":" in head and not head.split(":", 1)[1][:1].isdigit():
+        return _validate_url(text)
+    host = text.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    hostname = host.rsplit(":", 1)[0].lower() if ":" in host else host.lower()
+    if hostname in ("localhost", "127.0.0.1"):
+        return _validate_url("http://" + text)
+    if "." not in hostname:
+        known = globals().get("_KNOWN_SITES", {})
+        if lowered in known:
+            return known[lowered]
+        return "https://duckduckgo.com/?q=" + quote_plus(text)
+    return _validate_url(text)
+
 
 # Locators (in order) for finding an OTP field on a page.
 _OTP_FIELD_SELECTORS = [
@@ -244,8 +289,17 @@ class BrowserSession:
         self._browser_queue = queue.Queue()
         self._browser_thread_lock = threading.Lock()
         self._refresher_thread = None
+        # Tabs: every open page in the context is a tab. Ids are
+        # assigned once per page object and stay stable while that
+        # page lives; the counter never reuses an id in this session,
+        # so a stale id from the panel can never hit a different tab.
+        # id(page) -> (page, tab_id): holding the page itself stops
+        # Python reusing its id() for a new page while it is a tab.
+        self._tab_registry = {}
+        self._next_tab_id = 1
         self._last_state = {"open": False, "url": "", "title": "",
-                            "user_controlled": False}
+                            "user_controlled": False,
+                            "tabs": [], "active_tab": None}
 
     # -- thread-safe handle properties -------------------------------
     # `session._page` / `session._context` return the SAME proxy object
@@ -353,6 +407,7 @@ class BrowserSession:
     def _refresh_live_shot_if_open(self):
         """Screenshot, but only when a live page actually exists. Runs
         on the browser thread (submitted via _run)."""
+        self._sync_active_page()
         page = self._page_impl
         if page is None:
             return False
@@ -389,6 +444,77 @@ class BrowserSession:
         self._playwright_impl = None
         self._context_impl = None
         self._page_impl = None
+        # All tabs are gone with the context. The id counter keeps
+        # counting up (never reset) so ids are never reused.
+        self._tab_registry = {}
+
+    # -- tabs ----------------------------------------------------------
+    def _tab_id_for(self, page) -> int:
+        """The stable tab id for a page, assigning one on first sight.
+        Browser thread only."""
+        entry = self._tab_registry.get(id(page))
+        if entry is not None and entry[0] is page:
+            return entry[1]
+        tab_id = self._next_tab_id
+        self._next_tab_id += 1
+        self._tab_registry[id(page)] = (page, tab_id)
+        return tab_id
+
+    def _open_pages(self) -> list:
+        """Every live page in the context, in tab order — including
+        popups / target=_blank pages a site opened, which Playwright
+        already lists in context.pages. Browser thread only."""
+        pages = []
+        if self._context_impl is not None:
+            try:
+                pages = list(self._context_impl.pages)
+            except Exception:  # noqa: BLE001 — dead context: no tabs
+                pages = []
+        pages = [p for p in pages if not _page_is_closed(p)]
+        active = self._page_impl
+        if (active is not None and not _page_is_closed(active)
+                and all(p is not active for p in pages)):
+            # No context (a test double) or the active page is not in
+            # the context list — it is still a tab the panel must show.
+            pages.append(active)
+        live_ids = {id(p) for p in pages}
+        self._tab_registry = {
+            pid: entry for pid, entry in self._tab_registry.items()
+            if pid in live_ids}
+        for page in pages:
+            self._tab_id_for(page)
+        return pages
+
+    def _sync_active_page(self) -> list:
+        """Return the open pages, making sure the active page is one
+        of them. If the active tab was closed (by the site, or the
+        window), the most recent remaining tab becomes active — the
+        agent and the live shot follow it. Browser thread only."""
+        pages = self._open_pages()
+        if pages and all(p is not self._page_impl for p in pages):
+            self._page_impl = pages[-1]
+        return pages
+
+    def _set_active_page(self, page):
+        """Make `page` the active tab (agent + live shot + panel)."""
+        self._page_impl = page
+        bring = getattr(page, "bring_to_front", None)
+        if bring is not None:
+            try:
+                bring()
+            except Exception:  # noqa: BLE001 — decoration in panel mode
+                pass
+
+    def _page_for_tab(self, tab_id) -> object:
+        """The open page with this tab id, or None."""
+        try:
+            wanted = int(tab_id)
+        except (TypeError, ValueError):
+            return None
+        for page in self._open_pages():
+            if self._tab_id_for(page) == wanted:
+                return page
+        return None
 
     def _leftover_chromium_pids(self):
         """PIDs of Chromium processes still holding this profile dir
@@ -451,8 +577,33 @@ class BrowserSession:
         if self._page_impl is not None:
             if not _page_is_closed(self._page_impl):
                 return self._page_impl
+            # The active tab died, but other tabs may still be open —
+            # switch to one instead of relaunching under them.
+            pages = self._open_pages()
+            if pages:
+                self._page_impl = pages[-1]
+                return self._page_impl
+            if self._context_impl is not None:
+                try:
+                    self._page_impl = self._context_impl.new_page()
+                    return self._page_impl
+                except Exception:  # noqa: BLE001 — context is dead too
+                    pass
             logger.warning("Browser page was dead — relaunching Chromium.")
             self._reset_handles()
+        elif self._context_impl is not None:
+            # No active page, but the browser is still running (tabs
+            # exist, or the last one was closed) — reuse it instead
+            # of launching a second Chromium on the same profile.
+            pages = self._open_pages()
+            if pages:
+                self._page_impl = pages[-1]
+                return self._page_impl
+            try:
+                self._page_impl = self._context_impl.new_page()
+                return self._page_impl
+            except Exception:  # noqa: BLE001 — context is dead
+                self._reset_handles()
         from playwright.sync_api import sync_playwright
 
         last_error = None
@@ -468,6 +619,7 @@ class BrowserSession:
                 )
                 pages = self._context_impl.pages
                 self._page_impl = pages[0] if pages else self._context_impl.new_page()
+                self._open_pages()  # assign tab ids to restored pages
                 return self._page_impl
             except Exception as e:  # noqa: BLE001 — launch can fail many ways
                 last_error = e
@@ -509,6 +661,8 @@ class BrowserSession:
     @_on_browser_thread
     def open(self, url: str) -> str:
         url = _validate_url(url)
+        # The ACTIVE tab: if the user switched tabs while driving,
+        # the agent continues in the tab they left active.
         page = self._ensure_page()
         try:
             page.goto(url, timeout=30000)
@@ -535,8 +689,8 @@ class BrowserSession:
                 "address and your connection, then try again."
             )
         page.wait_for_timeout(1200)
-        # Refresh the panel frame right away: a direct open (bookmark
-        # "reopen", /browser/open) used to leave live.png unwritten, so
+        # Refresh the panel frame right away: a direct open
+        # (/browser/open) used to leave live.png unwritten, so
         # the panel showed nothing — or an old frame — until the agent
         # happened to take a browser step.
         self.live_shot()
@@ -616,8 +770,11 @@ class BrowserSession:
         at debug — silently returning False used to leave a stale frame
         on the panel with no trace of why."""
         try:
+            # Always the ACTIVE tab: if it was closed, follow the
+            # remaining tab instead of screenshotting a dead page.
+            self._sync_active_page()
             page = self._page_impl
-            if page is None:
+            if page is None or _page_is_closed(page):
                 return False
             shots_dir = settings.workspace_dir / "screenshots"
             shots_dir.mkdir(parents=True, exist_ok=True)
@@ -653,34 +810,58 @@ class BrowserSession:
 
     @_on_browser_thread
     def live_state(self) -> dict:
-        """Panel state: is a page open, where is it, who is driving.
-        Never raises — the panel polls this every second. A dead page
-        reports open=False (it used to report open=True on a stale
-        handle, so the panel kept polling a shot that would never
-        refresh); a chrome-error page (last open failed) also reports
-        open=False, so the panel hides instead of showing a
-        "chrome-error://..." URL bar with a blank frame."""
+        """Panel state: is a page open, where is it, who is driving,
+        and every open tab. Never raises — the panel polls this every
+        second. A dead page reports open=False (it used to report
+        open=True on a stale handle, so the panel kept polling a shot
+        that would never refresh); a chrome-error page (last open
+        failed) also reports open=False, so the panel hides instead
+        of showing a "chrome-error://..." URL bar with a blank frame.
+
+        Shape (open/url/title/user_controlled kept for older panels):
+        {"open", "url", "title", "user_controlled",
+         "tabs": [{"id", "url", "title", "active"}],
+         "active_tab": id | None}
+        url/title describe the ACTIVE tab."""
         state = {
             "open": False,
             "url": "",
             "title": "",
             "user_controlled": self._user_controlled,
+            "tabs": [],
+            "active_tab": None,
         }
-        if self._page_impl is not None:
+        try:
+            pages = self._sync_active_page()
+        except Exception:  # noqa: BLE001 — panel poll must never raise
+            pages = []
+        for page in pages:
             try:
-                if not _page_is_closed(self._page_impl):
-                    url = self._page_impl.url or ""
-                    # A chrome-error page is not a page: the last open
-                    # failed, and the panel must hide instead of showing
-                    # a "chrome-error://chromewebdata/" URL bar with a
-                    # blank/stale frame. The browser itself stays alive
-                    # for the next open.
-                    if not url.startswith("chrome-error://"):
-                        state["open"] = True
-                        state["url"] = url
-                        state["title"] = self._page_impl.title() or ""
-            except Exception:  # noqa: BLE001 — page may be mid-navigation
-                pass
+                tab_url = page.url or ""
+            except Exception:  # noqa: BLE001 — mid-navigation/closed
+                tab_url = ""
+            try:
+                tab_title = page.title() or ""
+            except Exception:  # noqa: BLE001 — mid-navigation/closed
+                tab_title = ""
+            is_active = page is self._page_impl
+            state["tabs"].append({
+                "id": self._tab_id_for(page),
+                "url": tab_url,
+                "title": tab_title,
+                "active": is_active,
+            })
+            if is_active:
+                state["active_tab"] = self._tab_id_for(page)
+                # A chrome-error page is not a page: the last open
+                # failed, and the panel must hide instead of showing
+                # a "chrome-error://chromewebdata/" URL bar with a
+                # blank/stale frame. The browser (and its tab list)
+                # stays alive for the next open / retry.
+                if not tab_url.startswith("chrome-error://"):
+                    state["open"] = True
+                    state["url"] = tab_url
+                    state["title"] = tab_title
         self._last_state = dict(state)
         return state
 
@@ -695,10 +876,18 @@ class BrowserSession:
 
     @_on_browser_thread
     def user_click(self, x: float, y: float) -> str:
-        """A click from the panel, in 1280x800 viewport coordinates."""
+        """A click from the panel, in 1280x800 viewport coordinates.
+        A click that opens a new tab (target=_blank / popup) switches
+        to it, like a real browser."""
         page = self._ensure_page()
+        before = {id(p) for p in self._open_pages()}
         page.mouse.click(float(x), float(y))
         self._after_user_input()
+        for candidate in self._open_pages():
+            if id(candidate) not in before:
+                self._set_active_page(candidate)
+                self.live_shot()
+                break
         return f"Clicked at ({int(x)}, {int(y)})."
 
     @_on_browser_thread
@@ -724,6 +913,120 @@ class BrowserSession:
         page.mouse.wheel(0, float(dy))
         self._after_user_input()
         return "Scrolled."
+
+    # -- user navigation + tabs (full-screen browser panel) ------------
+    # Same control gate as click/type/key/scroll: the endpoint only
+    # forwards these while the user has control.
+    @_on_browser_thread
+    def user_navigate(self, text: str) -> str:
+        """Address bar: go to a typed address/search in the active tab
+        (see _resolve_address_bar for the rules)."""
+        url = _resolve_address_bar(text)
+        page = self._ensure_page()
+        try:
+            page.goto(url, timeout=30000)
+        except Exception:  # noqa: BLE001 — navigation can fail many ways
+            self._clear_live_shot()
+            raise ValueError(
+                f"Couldn't open {url[:200]} — the site didn't load. "
+                "Check the address and your connection, then try again.")
+        self._after_user_input()
+        return f"Opened: {page.url}"
+
+    @_on_browser_thread
+    def user_back(self) -> str:
+        page = self._ensure_page()
+        try:
+            page.go_back(timeout=15000)
+        except Exception:  # noqa: BLE001 — no history / load failure
+            pass
+        self._after_user_input()
+        return "Went back."
+
+    @_on_browser_thread
+    def user_forward(self) -> str:
+        page = self._ensure_page()
+        try:
+            page.go_forward(timeout=15000)
+        except Exception:  # noqa: BLE001 — no history / load failure
+            pass
+        self._after_user_input()
+        return "Went forward."
+
+    @_on_browser_thread
+    def user_reload(self) -> str:
+        page = self._ensure_page()
+        try:
+            page.reload(timeout=30000)
+        except Exception:  # noqa: BLE001 — load failure: stay put
+            pass
+        self._after_user_input()
+        return "Reloaded."
+
+    @_on_browser_thread
+    def user_new_tab(self, text: str = "") -> str:
+        """Open a new tab and make it active. With no address it is a
+        blank tab (about:blank) for the address bar to fill; with an
+        address it goes straight there (same rules as navigate)."""
+        url = _resolve_address_bar(text) if str(text or "").strip() else ""
+        self._ensure_page()
+        if self._context_impl is None:
+            raise ValueError("The browser isn't open yet.")
+        page = self._context_impl.new_page()
+        self._set_active_page(page)
+        self._tab_id_for(page)
+        if url and url != "about:blank":
+            try:
+                page.goto(url, timeout=30000)
+            except Exception:  # noqa: BLE001 — keep the tab, say so
+                self._clear_live_shot()
+                raise ValueError(
+                    f"Couldn't open {url[:200]} — the site didn't load. "
+                    "Check the address and your connection, then try "
+                    "again.")
+        self._after_user_input()
+        return f"New tab: {page.url or 'about:blank'}"
+
+    @_on_browser_thread
+    def user_close_tab(self, tab_id) -> str:
+        """Close one tab. Closing the active tab activates its
+        neighbour (next, else previous); closing the LAST tab opens
+        a fresh blank tab so the browser stays usable."""
+        pages = self._sync_active_page()
+        page = self._page_for_tab(tab_id)
+        if page is None:
+            raise ValueError("That tab is already closed.")
+        index = pages.index(page)
+        was_active = page is self._page_impl
+        try:
+            page.close()
+        except Exception:  # noqa: BLE001 — already gone is fine
+            pass
+        remaining = self._open_pages()
+        if not remaining:
+            if self._context_impl is not None:
+                fresh = self._context_impl.new_page()
+                self._set_active_page(fresh)
+                self._tab_id_for(fresh)
+            else:
+                # No real browser behind this page (test double):
+                # nothing to reopen a blank tab in.
+                self._page_impl = None
+        elif was_active:
+            neighbour = remaining[min(index, len(remaining) - 1)]
+            self._set_active_page(neighbour)
+        self.live_shot()
+        return "Tab closed."
+
+    @_on_browser_thread
+    def user_switch_tab(self, tab_id) -> str:
+        """Make a tab active — the agent and the live shot follow."""
+        page = self._page_for_tab(tab_id)
+        if page is None:
+            raise ValueError("That tab is already closed.")
+        self._set_active_page(page)
+        self.live_shot()
+        return f"Switched to tab: {page.url or 'about:blank'}"
 
     # -- form filling -------------------------------------------------
     def _find_field(self, page, field: dict):
@@ -954,6 +1257,8 @@ def live_state() -> dict:
     piling poll requests onto the browser queue."""
     if browser._browser_queue.qsize():
         state = dict(browser._last_state)
+        state.setdefault("tabs", [])
+        state.setdefault("active_tab", None)
         state["user_controlled"] = browser.is_user_controlled()
         return state
     return browser.live_state()
@@ -978,9 +1283,16 @@ def is_user_controlled() -> bool:
 
 
 def user_input(kind: str, x: float = 0, y: float = 0, text: str = "",
-               key: str = "", dy: float = 0) -> str:
+               key: str = "", dy: float = 0,
+               tab_id: int | None = None) -> str:
     """Forward one panel interaction into the page. The endpoint only
-    calls this while the user has control."""
+    calls this while the user has control.
+
+    Kinds: click / type / key / scroll (in-page), plus navigation —
+    navigate (text = address-bar text), back, forward, reload,
+    new_tab (text = optional address, blank tab when empty),
+    close_tab and switch_tab (tab_id = the tab; x is accepted as a
+    fallback tab id for older panels)."""
     if kind == "click":
         return browser.user_click(
             max(0.0, min(1280.0, float(x or 0))),
@@ -992,6 +1304,27 @@ def user_input(kind: str, x: float = 0, y: float = 0, text: str = "",
     if kind == "scroll":
         return browser.user_scroll(
             max(-10000.0, min(10000.0, float(dy or 0))))
+    if kind == "navigate":
+        return browser.user_navigate(str(text or "")[:10000])
+    if kind == "back":
+        return browser.user_back()
+    if kind == "forward":
+        return browser.user_forward()
+    if kind == "reload":
+        return browser.user_reload()
+    if kind == "new_tab":
+        return browser.user_new_tab(str(text or "")[:10000])
+    if kind in ("close_tab", "switch_tab"):
+        wanted = tab_id if tab_id is not None else x
+        try:
+            wanted = int(wanted)
+        except (TypeError, ValueError):
+            wanted = 0
+        if wanted < 1:
+            raise ValueError("Which tab? No tab id was sent.")
+        if kind == "close_tab":
+            return browser.user_close_tab(wanted)
+        return browser.user_switch_tab(wanted)
     raise ValueError(f"Unknown browser input type: {kind!r}")
 
 
