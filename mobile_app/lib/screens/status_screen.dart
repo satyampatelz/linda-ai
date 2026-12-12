@@ -10,9 +10,13 @@ import '../theme.dart';
 /// as the PWA Status panel; nothing is invented — a row is left out
 /// when the server doesn't send that value yet.
 class StatusScreen extends StatefulWidget {
-  const StatusScreen({required this.api, super.key});
+  const StatusScreen({required this.api, this.active = true, super.key});
 
   final ApiClient api;
+
+  /// True while this tab is visible; becoming visible reloads, so
+  /// the panel never shows app-start health after things changed.
+  final bool active;
 
   @override
   State<StatusScreen> createState() => _StatusScreenState();
@@ -23,6 +27,7 @@ class _StatusScreenState extends State<StatusScreen> {
   AppSettings? _settings;
   bool _loading = true;
   String? _error;
+  int _loadGen = 0;
 
   @override
   void initState() {
@@ -30,19 +35,28 @@ class _StatusScreenState extends State<StatusScreen> {
     _load();
   }
 
+  @override
+  void didUpdateWidget(StatusScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !oldWidget.active) _load();
+  }
+
   Future<void> _load() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+    final gen = ++_loadGen;
+    if (mounted) {
+      setState(() {
+        if (_detailed == null) _loading = true;
+        _error = null;
+      });
+    }
     HealthDetailed? detailed;
     AppSettings? settings;
     try {
       detailed = await widget.api.getHealthDetailed();
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || gen != _loadGen) return;
       setState(() {
-        _error = e.toString();
+        if (_detailed == null) _error = e.toString();
         _loading = false;
       });
       return;
@@ -54,7 +68,7 @@ class _StatusScreenState extends State<StatusScreen> {
     } catch (_) {
       settings = null;
     }
-    if (!mounted) return;
+    if (!mounted || gen != _loadGen) return;
     setState(() {
       _detailed = detailed;
       _settings = settings;
