@@ -10,6 +10,7 @@ Meta's own rules and loop guards (never a prompt to the user):
   * the brain or the send itself fails (logged, no crash, no retry storm)
 """
 import logging
+import math
 import time
 
 from .. import brain
@@ -130,8 +131,10 @@ def _handle(platform, message_id, contact_id, text, timestamp,
     except (TypeError, ValueError):
         msg_ts = now
     # A future-dated (or negative) timestamp must not poison the 24h
-    # window for this contact.
-    if msg_ts > now or msg_ts <= 0:
+    # window for this contact. NaN/inf too: NaN comparisons are all
+    # False, so it slipped past and SQLite stored it as NULL, failing
+    # the NOT NULL column and losing the reply.
+    if not math.isfinite(msg_ts) or msg_ts > now or msg_ts <= 0:
         msg_ts = now
     last_in = store.get_last_incoming(platform, contact_id) or 0
     window_start = max(msg_ts, last_in)

@@ -23,4 +23,9 @@ def verify_signature(raw_body: bytes, signature_header, app_secret: str) -> bool
     expected = hmac.new(
         app_secret.encode("utf-8"), raw_body, hashlib.sha256
     ).hexdigest()
-    return hmac.compare_digest(f"sha256={expected}", signature_header)
+    # Bytes compare: compare_digest on str raises TypeError for
+    # non-ASCII input, and a forged header with such bytes turned the
+    # webhook into a 500 instead of a clean 403.
+    return hmac.compare_digest(
+        f"sha256={expected}".encode("ascii"),
+        str(signature_header).encode("utf-8", "replace"))

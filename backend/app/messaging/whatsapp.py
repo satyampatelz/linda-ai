@@ -102,6 +102,9 @@ def parse_webhook(payload: dict):
                 except (TypeError, ValueError):
                     ts = 0.0
                 mid, sender = msg.get("id", ""), msg.get("from", "")
+                # bool is an int subclass — a JSON true is not an id.
+                if isinstance(mid, bool) or isinstance(sender, bool):
+                    continue
                 if not isinstance(mid, (str, int)) or not isinstance(
                         sender, (str, int)):
                     continue
