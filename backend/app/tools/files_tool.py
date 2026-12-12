@@ -62,6 +62,10 @@ def files_read(path: str) -> str:
         raise FileNotFoundError(f"File not found: {path}")
     if target.is_dir():
         raise ValueError(f"'{path}' is a folder, not a file. Use files_list.")
+    if not target.is_file():
+        # FIFO / device / socket: open() on a FIFO blocks until a
+        # writer appears — the agent thread would hang forever.
+        raise ValueError(f"'{path}' is not a regular file.")
     # Read only a bounded prefix — a multi-GB file must not be loaded
     # whole just to show the first 12000 characters.
     with open(target, "rb") as fh:
@@ -114,6 +118,14 @@ def files_mkdir(path: str) -> str:
 
 def files_delete(path: str) -> str:
     """Delete a file or folder (with contents) from the workspace."""
+    # A symlink itself: _resolve follows it, so deleting a link used
+    # to delete the TARGET's contents and leave the broken link.
+    raw = settings.workspace_dir / str(path or "")
+    if raw.is_symlink():
+        if not raw.parent.resolve().is_relative_to(settings.workspace_dir):
+            raise ValueError("That path is outside the workspace.")
+        raw.unlink()
+        return f"File deleted: {path}"
     target = _resolve(path)
     # The workspace root itself is never deletable — files_delete(".")
     # used to rmtree the whole workspace.

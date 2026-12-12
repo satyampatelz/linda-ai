@@ -58,6 +58,11 @@ def check_provider_key():
     from .config import PROVIDERS
 
     provider = settings.provider
+    if provider not in PROVIDERS:
+        return _check(
+            "provider_key", "Brain provider", "fail",
+            f"Unknown provider '{provider}'.",
+            "Pick a provider from the list in Settings (⚙️).")
     label = settings.provider_label()
     check_id = f"{provider}_key"
     check_label = f"{label} key set + valid"

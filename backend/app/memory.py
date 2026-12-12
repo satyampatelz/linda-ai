@@ -563,10 +563,14 @@ def restore_data(backup, mode: str):
                 conn.execute(
                     """INSERT INTO messages(role, text, created_at,
                            conversation_id) VALUES(?,?,?,?)""",
-                    (msg["role"], msg.get("text") or "",
+                    # Same cap log_message enforces — a hand-edited
+                    # backup must not re-bloat the DB past it.
+                    (msg["role"],
+                     (msg.get("text") or "")[:MAX_SAVED_MESSAGE_CHARS],
                      msg.get("created_at") or _now(), cid),
                 )
                 counts["messages"] += 1
+        seen_fact_keys = set()
         for mem in memories:
             if isinstance(mem, dict) and mem.get("key"):
                 conn.execute(
@@ -574,16 +578,21 @@ def restore_data(backup, mode: str):
                        VALUES(?,?,?)
                        ON CONFLICT(key) DO UPDATE SET value=excluded.value,
                        updated_at=excluded.updated_at""",
-                    (mem["key"], mem.get("value") or "", _now()),
+                    # remember() caps values at 500 — restore too.
+                    (mem["key"], (mem.get("value") or "")[:500], _now()),
                 )
-                counts["memories"] += 1
+                if mem["key"] not in seen_fact_keys:
+                    seen_fact_keys.add(mem["key"])
+                    counts["memories"] += 1
         for task in tasks:
             if isinstance(task, dict) and task.get("id"):
                 conn.execute(
                     """INSERT OR REPLACE INTO tasks(id, task, result, status,
                            created_at) VALUES(?,?,?,?,?)""",
-                    (task["id"], task.get("task") or "",
-                     task.get("result") or "", task.get("status") or "done",
+                    # log_task caps task/result at 2000/10000.
+                    (task["id"], (task.get("task") or "")[:2000],
+                     (task.get("result") or "")[:10000],
+                     task.get("status") or "done",
                      task.get("created_at") or _now()),
                 )
                 counts["tasks"] += 1
@@ -786,6 +795,27 @@ def log_message(role: str, text: str, conversation_id=None):
                 + "\n… (message cut off here — it was too long to save)")
     cid = resolve_conversation(conversation_id)
     with _conn() as conn:
+        # Re-check inside the write transaction: the chat may have
+        # been deleted between resolve_conversation() and here (user
+        # deletes a chat while its task is finishing), which used to
+        # insert an orphan message pointing at a gone conversation —
+        # invisible in the UI, missing from backups, never pruned.
+        # Fall back like resolve_conversation does: most recent chat,
+        # or a fresh one.
+        if not conn.execute(
+                "SELECT 1 FROM conversations WHERE id = ?",
+                (cid,)).fetchone():
+            row = conn.execute(
+                "SELECT id FROM conversations "
+                "ORDER BY updated_at DESC, id DESC LIMIT 1").fetchone()
+            if row:
+                cid = row[0]
+            else:
+                cur = conn.execute(
+                    """INSERT INTO conversations(title, created_at,
+                           updated_at) VALUES(?,?,?)""",
+                    ("New chat", _now(), _now()))
+                cid = cur.lastrowid
         conn.execute(
             "INSERT INTO messages(role, text, created_at, conversation_id) "
             "VALUES(?,?,?,?)",

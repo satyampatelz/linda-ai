@@ -59,6 +59,8 @@ def parse_webhook(payload: dict):
             sender = sender_obj.get("id", "") if isinstance(
                 sender_obj, dict) else ""
             mid = msg.get("mid", "")
+            if isinstance(sender, bool) or isinstance(mid, bool):
+                continue
             if not isinstance(sender, (str, int)) or not isinstance(
                     mid, (str, int)):
                 continue

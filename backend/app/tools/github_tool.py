@@ -11,14 +11,56 @@ Typical flow the agent follows:
 import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 
 def _git_env():
     """Git must never prompt for a username/password — there is no
     terminal to answer it, so a prompt would hang or fail confusingly
-    ("/dev/tty: No such device or address"). Fail fast instead."""
-    return {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    ("/dev/tty: No such device or address"). Fail fast instead.
+    Linda's own API keys/tokens are stripped too: git hooks are
+    arbitrary code and must not inherit them."""
+    from .code_run import child_env
+
+    return {**child_env(), "GIT_TERMINAL_PROMPT": "0"}
+
+
+def _run_capture(args, cwd, timeout):
+    """Run a command, returning (returncode, tail-of-output).
+    Output goes to a temp file and only the tail is read back —
+    capture_output buffered unbounded output in memory (a clone of a
+    huge repo, a commit touching 100k files). Timeout / missing git /
+    missing folder become one plain RuntimeError instead of raw
+    TimeoutExpired / FileNotFoundError reprs in the step log."""
+    with tempfile.TemporaryFile() as out_f:
+        try:
+            result = subprocess.run(
+                args,
+                cwd=str(cwd),
+                stdin=subprocess.DEVNULL,
+                stdout=out_f,
+                stderr=subprocess.STDOUT,
+                timeout=timeout,
+                env=_git_env(),
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(
+                f"'{' '.join(args[:2])}' took too long "
+                f"({timeout}s) and was stopped.")
+        except FileNotFoundError:
+            if not Path(str(cwd)).exists():
+                raise RuntimeError(
+                    f"That folder doesn't exist: {cwd}")
+            raise RuntimeError(
+                "Git is not installed — install it from git-scm.com.")
+        except OSError as e:
+            raise RuntimeError(f"Couldn't run git: {e}")
+        out_f.seek(0, 2)
+        size = out_f.tell()
+        out_f.seek(max(0, size - 65536))
+        out = out_f.read().decode("utf-8", errors="replace").strip()
+    return result.returncode, out[-4000:]
 
 
 _SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
@@ -62,16 +104,8 @@ def _check_path(path):
 
 def _run_git(repo_path, args, timeout=180):
     """Run a git command in a repo and return its output (raises on failure)."""
-    result = subprocess.run(
-        ["git"] + args,
-        cwd=str(repo_path),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=_git_env(),
-    )
-    out = (result.stdout + result.stderr).strip()[-4000:]
-    if result.returncode != 0:
+    returncode, out = _run_capture(["git"] + args, repo_path, timeout)
+    if returncode != 0:
         # The command line can carry a remote URL (remote set-url) and
         # git's own stderr can echo it back — mask any credentials
         # before the message reaches a log or the agent's observation.
@@ -83,7 +117,10 @@ def _run_git(repo_path, args, timeout=180):
 def github_init(path: str) -> str:
     """Create a folder (if needed) and init a git repo in it (branch: main)."""
     repo = Path(_check_path(path))
-    repo.mkdir(parents=True, exist_ok=True)
+    try:
+        repo.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise RuntimeError(f"Couldn't create that folder: {e}")
     out = _run_git(repo, ["init", "-b", "main"])
     return f"{out}\nRepo created: {repo}"
 
@@ -98,15 +135,9 @@ def github_remote_add(path: str, url: str, name: str = "origin") -> str:
     path = _check_path(path)
     name = _check_ref(name, "remote")
     url = _check_url(url)
-    result = subprocess.run(
-        ["git", "remote", "add", name, url],
-        cwd=str(path),
-        capture_output=True,
-        text=True,
-        timeout=60,
-        env=_git_env(),
-    )
-    if result.returncode != 0:
+    returncode, _out = _run_capture(
+        ["git", "remote", "add", name, url], path, 60)
+    if returncode != 0:
         # Remote already exists — just update its URL.
         _run_git(path, ["remote", "set-url", name, url])
         return f"Updated remote '{name}' URL: {mask_url_credentials(url)}"
@@ -118,16 +149,9 @@ def github_add_commit(path: str, message: str) -> str:
     path = _check_path(path)
     message = str(message or "").strip()[:500] or "Update"
     _run_git(path, ["add", "-A"])
-    result = subprocess.run(
-        ["git", "commit", "-m", message],
-        cwd=str(path),
-        capture_output=True,
-        text=True,
-        timeout=180,
-        env=_git_env(),
-    )
-    out = (result.stdout + result.stderr).strip()[-4000:]
-    if result.returncode != 0:
+    returncode, out = _run_capture(
+        ["git", "commit", "-m", message], path, 180)
+    if returncode != 0:
         if "nothing to commit" in out:
             return "Nothing to commit — everything is already committed."
         raise RuntimeError(f"git commit failed:\n{out}")
@@ -149,17 +173,13 @@ def github_clone(url: str, path: str) -> str:
     """Clone a repo to a local folder."""
     url = _check_url(url)
     dest = Path(_check_path(path))
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(
-        ["git", "clone", "--", url, str(dest)],
-        cwd=str(dest.parent),
-        capture_output=True,
-        text=True,
-        timeout=300,
-        env=_git_env(),
-    )
-    out = (result.stdout + result.stderr).strip()[-4000:]
-    if result.returncode != 0:
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise RuntimeError(f"Couldn't create the clone folder: {e}")
+    returncode, out = _run_capture(
+        ["git", "clone", "--", url, str(dest)], dest.parent, 300)
+    if returncode != 0:
         raise RuntimeError(mask_url_credentials(
             f"git clone failed:\n{out}"))
     return (f"Cloned: {mask_url_credentials(url)} -> {dest}\n"

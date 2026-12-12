@@ -70,6 +70,8 @@ def _dispatch_and_handle(platform: str, message: dict,
         autoreply.handle_incoming(
             platform, message["message_id"], message["contact_id"],
             message["text"], message["timestamp"])
+    except Exception:  # noqa: BLE001 — a worker must never die loudly
+        logger.exception("%s webhook: auto-reply worker failed", platform)
     finally:
         _REPLY_SEMAPHORE.release()
     return True
@@ -92,12 +94,20 @@ def _dispatch(platform: str, message: dict):
     """
     if not _REPLY_SEMAPHORE.acquire(blocking=False):
         return False
-    threading.Thread(
-        target=_dispatch_and_handle,
-        args=(platform, message),
-        kwargs={"_slot_held": True},
-        daemon=True,
-    ).start()
+    try:
+        threading.Thread(
+            target=_dispatch_and_handle,
+            args=(platform, message),
+            kwargs={"_slot_held": True},
+            daemon=True,
+        ).start()
+    except Exception:  # noqa: BLE001 — thread limit hit, etc.
+        # The slot was claimed but no worker will ever release it —
+        # hand it back, or every later message is dropped forever.
+        _REPLY_SEMAPHORE.release()
+        logger.exception("%s webhook: could not start reply worker",
+                         platform)
+        return False
     return True
 
 
@@ -139,7 +149,9 @@ async def _verify(request: Request, platform: str):
     challenge = request.query_params.get("hub.challenge")
     expected = _verify_token(platform)
     if (mode == "subscribe" and expected and token
-            and secrets.compare_digest(token, expected) and challenge):
+            and secrets.compare_digest(
+                token.encode("utf-8", "replace"),
+                expected.encode("utf-8")) and challenge):
         logger.info("%s webhook verified", platform)
         return PlainTextResponse(challenge)
     logger.warning("%s webhook verification failed (mode=%s)", platform, mode)
@@ -203,7 +215,14 @@ async def _receive(request: Request, platform: str):
     if dropped:
         logger.warning(
             "%s webhook: %d message(s) dropped, reply workers saturated "
-            "(Meta will redeliver them)", platform, dropped)
+            "(asking Meta to redeliver)", platform, dropped)
+        # NOT a 200: acking would tell Meta the delivery succeeded and
+        # it would never redeliver, silently losing those messages.
+        # A 503 makes Meta retry the whole payload; the messages that
+        # did dispatch are deduped by id on the retry.
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Reply workers busy — redeliver shortly."})
     return {"ok": True}
 
 

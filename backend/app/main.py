@@ -99,6 +99,28 @@ logging.basicConfig(
 )
 logger = logging.getLogger("linda.server")
 
+
+class _AccessLogRedactFilter(logging.Filter):
+    """Strip secret query params (hub.verify_token, token, ...) from
+    uvicorn access-log records before they are written."""
+
+    _PARAM_RE = re.compile(
+        r"((?:hub\.verify_token|verify_token|access_token|token|"
+        r"api_key|key)=)[^&\s\"']+")
+
+    def filter(self, record):
+        try:
+            msg = record.getMessage()
+            if "=" in msg and ("token" in msg or "key=" in msg):
+                record.msg = self._PARAM_RE.sub(r"\1••••", msg)
+                record.args = ()
+        except Exception:  # noqa: BLE001 — logging must never crash
+            pass
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_AccessLogRedactFilter())
+
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
 # No interactive API docs: this is a personal agent with file/browser
@@ -190,7 +212,8 @@ class _ApiTokenMiddleware(BaseHTTPMiddleware):
         if token and any(path.startswith(p) for p in _PROTECTED_PREFIXES):
             auth = request.headers.get("Authorization", "")
             ok = auth.startswith("Bearer ") and secrets.compare_digest(
-                auth[len("Bearer "):], token
+                auth[len("Bearer "):].encode("utf-8", "replace"),
+                token.encode("utf-8"),
             )
             if not ok:
                 return JSONResponse(
@@ -231,7 +254,12 @@ async def _validation_error(request: Request, exc: RequestValidationError):
     # Turn FastAPI's technical 422 into one plain English message.
     problems = []
     for err in exc.errors():
-        field = ".".join(str(p) for p in err.get("loc", []) if p != "body")
+        if err.get("type") == "json_invalid":
+            problems.append("The request body is not valid JSON.")
+            continue
+        field = ".".join(
+            str(p) for p in err.get("loc", [])
+            if p not in ("body", "path", "query"))
         msg = err.get("msg", "")
         # Our own validators already write English ("Value error, <text>");
         # keep that text verbatim.
@@ -519,11 +547,17 @@ def connections():
     something) or "not_connected" (skip — not set up at all)."""
     mapping = {"ok": "connected", "fail": "incomplete", "skip": "not_connected"}
     out = []
-    for conn_id, name, check in (
-        ("whatsapp", "WhatsApp", health.check_whatsapp_autoreply()),
-        ("instagram", "Instagram", health.check_instagram_autoreply()),
-        ("gmail", "Gmail", health.check_gmail()),
+    for conn_id, name, check_fn in (
+        ("whatsapp", "WhatsApp", health.check_whatsapp_autoreply),
+        ("instagram", "Instagram", health.check_instagram_autoreply),
+        ("gmail", "Gmail", health.check_gmail),
     ):
+        try:
+            check = check_fn()
+        except Exception:  # noqa: BLE001 — panel must never 500
+            logger.warning("Connection check %s failed", conn_id,
+                           exc_info=True)
+            check = {"status": "skip", "detail": "", "hint": ""}
         out.append({
             "id": conn_id,
             "name": name,
@@ -635,6 +669,7 @@ def view_saved_key(req: ViewKeyRequest):
     404 with a plain message when no key is saved for that provider
     yet (an invalid provider is a 400 from validation)."""
     key = settings.key_for(req.provider)
+    logger.info("Saved key viewed for provider %s", req.provider)
     if not key:
         label = PROVIDERS[req.provider]["label"]
         raise HTTPException(
@@ -677,7 +712,19 @@ def chat(req: ChatRequest):
     thread = threading.Thread(
         target=run_task, args=(task_id, message), daemon=True
     )
-    thread.start()
+    try:
+        thread.start()
+    except Exception:  # noqa: BLE001 — thread limit, etc.
+        # Without this the task sat "running" forever in the store
+        # and the DB, and the user got a bare 500 with no task id.
+        logger.exception("Could not start task thread")
+        task_store.finish(
+            task_id,
+            error="The server couldn't start that task — try again; "
+                  "if it keeps happening, restart the server.")
+        raise HTTPException(
+            status_code=500,
+            detail="The server couldn't start that task — try again.")
     return {"task_id": task_id, "conversation_id": conversation_id}
 
 
@@ -858,6 +905,10 @@ def browser_shot():
     path = settings.workspace_dir / "screenshots" / "live.png"
     if not path.exists():
         raise HTTPException(status_code=404, detail="No browser screenshot yet.")
+    # A planted live.png symlink must not serve files outside the
+    # workspace (the screenshot writer refuses symlinked dirs too).
+    if not path.resolve().is_relative_to(settings.workspace_dir):
+        raise HTTPException(status_code=404, detail="No browser screenshot yet.")
     return FileResponse(
         path, media_type="image/png", headers={"Cache-Control": "no-store"}
     )
@@ -880,6 +931,11 @@ def open_browser_url(req: BrowserOpenRequest):
     plain-English 400 instead of a crash — and the message says what
     actually failed: a bad URL, a browser that wouldn't start, or a
     site that didn't load (those are three different fixes)."""
+    if browser_tool.is_user_controlled():
+        raise HTTPException(
+            status_code=409,
+            detail="You have control of the browser — tap 'Give back "
+                   "to Linda' first.")
     try:
         result = browser_tool.browser_open(url=req.url)
     except ValueError as exc:
@@ -887,7 +943,10 @@ def open_browser_url(req: BrowserOpenRequest):
         # credentials in the URL, ...) — the message is the answer.
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:  # noqa: BLE001 — browser launch can fail many ways
-        logger.warning("Browser open failed for %s", req.url, exc_info=True)
+        # Path only, no query string: a signed URL's token must not
+        # land in the server log.
+        logger.warning("Browser open failed for %s",
+                       req.url.split("?", 1)[0][:200], exc_info=True)
         msg = str(exc)
         if "Could not launch Chromium" in msg:
             detail = "Couldn't open that page — the browser didn't start."
@@ -1036,7 +1095,11 @@ def stop_task(task_id: str):
         )
     # Wake the loop up if it is sitting on an approval, then flag the stop.
     approvals.cancel_for_task(task_id)
-    task_store.request_stop(task_id)
+    if not task_store.request_stop(task_id):
+        # Finished between the status check and here.
+        raise HTTPException(
+            status_code=400,
+            detail="This task has already finished — there's nothing to stop.")
     return {"ok": True, "message": "Stopping the task — it will stop as "
                                    "soon as the current step finishes."}
 
@@ -1081,11 +1144,13 @@ class MemoryFactRequest(BaseModel):
 def add_memory(req: MemoryFactRequest):
     """Save (or update) one remembered fact from Settings. The agent
     sees it from the next task on."""
-    memory.remember(req.key, req.value)
+    # Same safety net as the agent's memory_remember: a one-time
+    # code is never persisted, whoever typed it.
+    memory.remember(req.key, redact_otp_text(req.value))
     return {"ok": True, "memories": memory.list_memories_detailed()}
 
 
-@app.delete("/memory/{key}")
+@app.delete("/memory/{key:path}")
 def remove_memory(key: str):
     """Forget one fact. The agent stops knowing it from the next
     task on."""

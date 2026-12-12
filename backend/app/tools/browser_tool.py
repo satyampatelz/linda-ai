@@ -84,6 +84,9 @@ def _validate_url(url: str) -> str:
                 or any(p.startswith(".") for p in parts)
                 or name in (".env", "token.json", "client_secret.json",
                             "kaggle.json", "id_rsa", "id_ed25519")
+                or name.startswith("credentials")
+                or name.endswith((".db", ".sqlite", ".sqlite3", ".pem",
+                                  ".key", ".p12", ".pfx"))
                 or "browser-profile" in path):
             raise ValueError("Credential files can't be opened.")
         return url
@@ -286,6 +289,12 @@ class BrowserSession:
         # already on that thread.
         self._browser_thread = None
         self._browser_thread_id = None
+        # True while the browser thread is executing a call. The
+        # queue-length check alone missed this: while a long step
+        # (30s goto) was RUNNING the queue was empty, so every panel
+        # poll queued a live_state behind it — dozens of stale polls
+        # replaying before the user's next input could run.
+        self._browser_busy = False
         self._browser_queue = queue.Queue()
         self._browser_thread_lock = threading.Lock()
         self._refresher_thread = None
@@ -300,6 +309,12 @@ class BrowserSession:
         self._last_state = {"open": False, "url": "", "title": "",
                             "user_controlled": False,
                             "tabs": [], "active_tab": None}
+        # (page, url) of the last failed navigation. Chromium does
+        # not always switch page.url to chrome-error:// on a failed
+        # goto — it can keep reporting the PREVIOUS page's URL while
+        # showing the error page, so live_state claimed the old page
+        # was still open (with the live shot already cleared).
+        self._nav_failed = None
 
     # -- thread-safe handle properties -------------------------------
     # `session._page` / `session._context` return the SAME proxy object
@@ -379,10 +394,13 @@ class BrowserSession:
         self._browser_thread_id = threading.get_ident()
         while True:
             fn, fut = self._browser_queue.get()
+            self._browser_busy = True
             try:
                 fut.set_result(fn())
             except BaseException as e:  # noqa: BLE001 — must reach caller
                 fut.set_exception(e)
+            finally:
+                self._browser_busy = False
 
     def _live_shot_refresher(self):
         """Re-capture live.png every couple of seconds while a page is
@@ -398,7 +416,7 @@ class BrowserSession:
                     continue
                 # Never queue screenshots behind a long browser step —
                 # the backlog would replay stale frames for minutes.
-                if self._browser_queue.qsize():
+                if self._browser_queue.qsize() or self._browser_busy:
                     continue
                 self._run(self._refresh_live_shot_if_open)
             except Exception:  # noqa: BLE001 — decoration only, never die
@@ -444,6 +462,7 @@ class BrowserSession:
         self._playwright_impl = None
         self._context_impl = None
         self._page_impl = None
+        self._nav_failed = None
         # All tabs are gone with the context. The id counter keeps
         # counting up (never reset) so ids are never reused.
         self._tab_registry = {}
@@ -667,6 +686,7 @@ class BrowserSession:
         try:
             page.goto(url, timeout=30000)
         except Exception as e:  # noqa: BLE001 — navigation can fail many ways
+            self._nav_failed = (page, page.url or "")
             # Drop the stale panel frame: the browser is now on Chrome's
             # error page, whose screenshot comes out blank in headless
             # Chromium — showing a blank (or the previous page's) frame
@@ -688,6 +708,7 @@ class BrowserSession:
                 f"Couldn't open {url} — the site didn't load. Check the "
                 "address and your connection, then try again."
             )
+        self._nav_failed = None
         page.wait_for_timeout(1200)
         # Refresh the panel frame right away: a direct open
         # (/browser/open) used to leave live.png unwritten, so
@@ -698,10 +719,30 @@ class BrowserSession:
         # has nothing to act on and often finishes right after opening.
         return f"Opened: {page.title()} ({page.url})\n\n{self._snapshot(page)}"
 
+    def _nav_failed_for(self, page) -> bool:
+        """True when `page` is showing a navigation error page,
+        including the stale-URL case (see _nav_failed). Clears
+        itself once the page moves to a different URL."""
+        if self._nav_failed is None:
+            return False
+        failed_page, failed_url = self._nav_failed
+        if failed_page is not page:
+            return False
+        try:
+            current = page.url or ""
+        except Exception:  # noqa: BLE001
+            current = ""
+        if current != failed_url and not current.startswith(
+                "chrome-error://"):
+            self._nav_failed = None
+            return False
+        return True
+
     @_on_browser_thread
     def read(self) -> str:
         page = self._ensure_page()
-        if (page.url or "").startswith("chrome-error://"):
+        if (page.url or "").startswith("chrome-error://") \
+                or self._nav_failed_for(page):
             # The last page didn't load — say so plainly instead of
             # returning an empty page the model can't act on.
             return ("The browser is showing an error page — the last "
@@ -709,12 +750,25 @@ class BrowserSession:
                     "browser_open.")
         return f"Page: {page.title()} ({page.url})\n\n{self._snapshot(page)}"
 
+    def _follow_popup(self, before_ids):
+        """If a click/keypress opened a new tab (target=_blank,
+        popup), make it active and return it — otherwise the agent
+        keeps reading the old page while the real result sits in a
+        tab it never looks at. Returns the active page."""
+        for candidate in self._open_pages():
+            if id(candidate) not in before_ids:
+                self._set_active_page(candidate)
+                return candidate
+        return self._page_impl
+
     @_on_browser_thread
     def click(self, selector: str) -> str:
         page = self._ensure_page()
+        before = {id(p) for p in self._open_pages()}
         # Playwright accepts CSS selectors and "text=..." out of the box.
         page.click(selector, timeout=8000)
         page.wait_for_timeout(1000)
+        page = self._follow_popup(before) or page
         return (
             f"Clicked: {selector} — now on page: {page.title()} ({page.url})"
             f"\n\n{self._snapshot(page)}"
@@ -736,8 +790,10 @@ class BrowserSession:
     @_on_browser_thread
     def press(self, key: str) -> str:
         page = self._ensure_page()
+        before = {id(p) for p in self._open_pages()}
         page.keyboard.press(key)
         page.wait_for_timeout(800)
+        page = self._follow_popup(before) or page
         return f"Pressed key: {key} — now on page: {page.title()} ({page.url})"
 
     @_on_browser_thread
@@ -747,11 +803,20 @@ class BrowserSession:
         page.wait_for_timeout(600)
         return "Scrolled down."
 
+    def _shots_dir(self):
+        """workspace/screenshots, refusing a symlinked dir that
+        points outside the workspace (same guard as chat uploads)."""
+        shots_dir = settings.workspace_dir / "screenshots"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        if not shots_dir.resolve().is_relative_to(settings.workspace_dir):
+            raise ValueError(
+                "The screenshots folder points outside the workspace.")
+        return shots_dir
+
     @_on_browser_thread
     def screenshot(self, name: str = "shot.png") -> str:
         page = self._ensure_page()
-        shots_dir = settings.workspace_dir / "screenshots"
-        shots_dir.mkdir(parents=True, exist_ok=True)
+        shots_dir = self._shots_dir()
         safe = "".join(
             ch if ch.isalnum() or ch in "._-" else "_"
             for ch in Path(str(name or "shot.png")).name) or "shot.png"
@@ -776,8 +841,7 @@ class BrowserSession:
             page = self._page_impl
             if page is None or _page_is_closed(page):
                 return False
-            shots_dir = settings.workspace_dir / "screenshots"
-            shots_dir.mkdir(parents=True, exist_ok=True)
+            shots_dir = self._shots_dir()
             page.screenshot(path=str(shots_dir / "live.png"))
             return True
         except Exception as e:  # noqa: BLE001 — live view is decoration, not the task
@@ -847,8 +911,10 @@ class BrowserSession:
             is_active = page is self._page_impl
             state["tabs"].append({
                 "id": self._tab_id_for(page),
-                "url": tab_url,
-                "title": tab_title,
+                # Capped: the panel polls this every second, and a
+                # page title/URL can be arbitrarily long.
+                "url": tab_url[:2048],
+                "title": tab_title[:300],
                 "active": is_active,
             })
             if is_active:
@@ -858,10 +924,11 @@ class BrowserSession:
                 # a "chrome-error://chromewebdata/" URL bar with a
                 # blank/stale frame. The browser (and its tab list)
                 # stays alive for the next open / retry.
-                if not tab_url.startswith("chrome-error://"):
+                if not tab_url.startswith("chrome-error://") \
+                        and not self._nav_failed_for(page):
                     state["open"] = True
-                    state["url"] = tab_url
-                    state["title"] = tab_title
+                    state["url"] = tab_url[:2048]
+                    state["title"] = tab_title[:300]
         self._last_state = dict(state)
         return state
 
@@ -926,10 +993,12 @@ class BrowserSession:
         try:
             page.goto(url, timeout=30000)
         except Exception:  # noqa: BLE001 — navigation can fail many ways
+            self._nav_failed = (page, page.url or "")
             self._clear_live_shot()
             raise ValueError(
                 f"Couldn't open {url[:200]} — the site didn't load. "
                 "Check the address and your connection, then try again.")
+        self._nav_failed = None
         self._after_user_input()
         return f"Opened: {page.url}"
 
@@ -978,7 +1047,9 @@ class BrowserSession:
         if url and url != "about:blank":
             try:
                 page.goto(url, timeout=30000)
+                self._nav_failed = None
             except Exception:  # noqa: BLE001 — keep the tab, say so
+                self._nav_failed = (page, page.url or "")
                 self._clear_live_shot()
                 raise ValueError(
                     f"Couldn't open {url[:200]} — the site didn't load. "
@@ -1005,7 +1076,13 @@ class BrowserSession:
         remaining = self._open_pages()
         if not remaining:
             if self._context_impl is not None:
-                fresh = self._context_impl.new_page()
+                try:
+                    fresh = self._context_impl.new_page()
+                except Exception:  # noqa: BLE001 — context died too
+                    self._page_impl = None
+                    raise ValueError(
+                        "That was the last tab and the browser "
+                        "closed — open a page to start again.")
                 self._set_active_page(fresh)
                 self._tab_id_for(fresh)
             else:
@@ -1033,9 +1110,11 @@ class BrowserSession:
         """Locate one form field by label, name, or placeholder (in that
         order). Returns a Playwright locator, or None when nothing
         visible matches. Never raises."""
-        label = (field.get("label") or "").strip()
-        name = (field.get("name") or "").strip()
-        placeholder = (field.get("placeholder") or "").strip()
+        # Model-supplied args: a numeric label/name must degrade to
+        # "field not found", not an AttributeError tool failure.
+        label = str(field.get("label") or "").strip()
+        name = str(field.get("name") or "").strip()
+        placeholder = str(field.get("placeholder") or "").strip()
 
         candidates = []
         if label:
@@ -1080,13 +1159,13 @@ class BrowserSession:
             if not isinstance(field, dict) or "value" not in field:
                 skipped.append("(invalid field — no value)")
                 continue
-            ident = (field.get("label") or field.get("name")
-                     or field.get("placeholder") or "?")
+            ident = str(field.get("label") or field.get("name")
+                        or field.get("placeholder") or "?")[:80]
             loc = self._find_field(page, field)
             if loc is None:
                 skipped.append(f"{ident} (field not found)")
                 continue
-            ftype = (field.get("type") or "").strip().lower()
+            ftype = str(field.get("type") or "").strip().lower()
             value = field["value"]
             try:
                 # Explicit 8s timeouts (not Playwright's 30s default):
@@ -1106,8 +1185,11 @@ class BrowserSession:
                     loc.fill(str(value), timeout=8000)
                 filled.append(ident)
                 last_loc = loc
-            except Exception as e:
-                skipped.append(f"{ident} (could not fill: {e})")
+            except Exception as e:  # noqa: BLE001
+                # No str(e): Playwright call logs can echo the value
+                # being filled (often a password) into the step log.
+                skipped.append(
+                    f"{ident} (could not fill: {type(e).__name__})")
         submitted = ""
         if submit:
             try:
@@ -1122,8 +1204,9 @@ class BrowserSession:
                 else:
                     submitted = " No submit button found."
                 page.wait_for_timeout(1500)
-            except Exception as e:
-                submitted = f" Error while submitting: {e}."
+            except Exception as e:  # noqa: BLE001
+                submitted = (f" Error while submitting: "
+                             f"{type(e).__name__}.")
         summary = [f"Form opened: {page.title()} ({page.url})."]
         if filled:
             summary.append(f"Filled: {', '.join(filled)}.")
@@ -1188,7 +1271,12 @@ class BrowserSession:
         else:
             from . import gmail_tool
 
-            code = gmail_tool.get_otp_code(sender, minutes=minutes)
+            try:
+                code = gmail_tool.get_otp_code(sender, minutes=minutes)
+            except RuntimeError as e:
+                return (f"Couldn't read Gmail to find the OTP ({e}). "
+                        "Ask the user for the code in chat instead, "
+                        "then fill it with browser_fill_otp.")
             if not code:
                 return (
                     f"No OTP email from '{sender}' in the last {minutes} "
@@ -1209,8 +1297,12 @@ class BrowserSession:
                     loc.nth(i).fill(digit, timeout=8000)
             else:
                 loc.fill(code, timeout=8000)
-        except Exception as e:
-            return f"Could not fill the code into the OTP field: {e}"
+        except Exception as e:  # noqa: BLE001
+            # No str(e): a Playwright call log must never carry the
+            # code into the step result / UI.
+            return ("Could not fill the code into the OTP field "
+                    f"({type(e).__name__}). Look at the page with "
+                    "browser_read and try again.")
         return (f"OTP filled ({len(code)}-digit code, {source}). Now "
                 f"click Verify/Submit, or tell me and I'll click it.")
 
@@ -1255,7 +1347,7 @@ def live_state() -> dict:
     The panel polls this every second; while a long browser step is
     queued/running, answer from the last known state instead of
     piling poll requests onto the browser queue."""
-    if browser._browser_queue.qsize():
+    if browser._browser_queue.qsize() or browser._browser_busy:
         state = dict(browser._last_state)
         state.setdefault("tabs", [])
         state.setdefault("active_tab", None)

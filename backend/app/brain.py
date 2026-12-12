@@ -53,6 +53,27 @@ GEMINI_FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 # (no key, unknown model, bad request) are never retried.
 RETRY_BACKOFF_SECONDS = 1.5
 
+# Hard caps on provider reply size. A malfunctioning (or hostile)
+# endpoint streaming forever used to grow `accumulated` without bound
+# until the server ran out of memory; a real agent reply is a few KB
+# of JSON, so 1M chars is generous. Past the cap the text so far is
+# returned and the agent's JSON parser decides what to do with it.
+MAX_REPLY_CHARS = 1_000_000
+MAX_ERROR_BODY_BYTES = 64 * 1024
+
+
+def _read_capped(resp, cap: int = MAX_ERROR_BODY_BYTES) -> str:
+    """Read an error response body, bounded — resp.read() on a huge
+    error page buffered the whole thing just to log 300 chars."""
+    chunks = []
+    total = 0
+    for chunk in resp.iter_bytes():
+        chunks.append(chunk)
+        total += len(chunk)
+        if total >= cap:
+            break
+    return b"".join(chunks)[:cap].decode("utf-8", "replace")
+
 
 class BrainError(Exception):
     """Raised when the model cannot be reached or refuses the request.
@@ -238,8 +259,8 @@ def _stream_openai_compatible(messages: list, temperature: float,
             with client.stream("POST", f"{base_url}/chat/completions",
                                headers=headers, json=payload) as resp:
                 if resp.status_code != 200:
-                    resp.read()
-                    raise _http_error(provider, resp.status_code, resp.text)
+                    raise _http_error(provider, resp.status_code,
+                                      _read_capped(resp))
                 for line in resp.iter_lines():
                     if not line or not line.startswith("data:"):
                         continue
@@ -262,6 +283,8 @@ def _stream_openai_compatible(messages: list, temperature: float,
                     if isinstance(delta, str) and delta:
                         accumulated += delta
                         _emit(on_text, accumulated)
+                        if len(accumulated) >= MAX_REPLY_CHARS:
+                            break
     except BrainError:
         raise
     except Exception as e:  # noqa: BLE001 — transport errors, cleanly
@@ -282,7 +305,7 @@ def _stream_anthropic(messages: list, temperature: float, timeout: int,
     key = _provider_key_or_raise("anthropic")
     system_text, turns = _to_anthropic_messages(messages)
     payload = {
-        "model": settings.anthropic_model,
+        "model": settings.model_for("anthropic"),
         "max_tokens": ANTHROPIC_MAX_TOKENS,
         "messages": turns,
         "temperature": temperature,
@@ -302,9 +325,8 @@ def _stream_anthropic(messages: list, temperature: float, timeout: int,
                 json=payload,
             ) as resp:
                 if resp.status_code != 200:
-                    resp.read()
                     raise _http_error("anthropic", resp.status_code,
-                                      resp.text)
+                                      _read_capped(resp))
                 for line in resp.iter_lines():
                     if not line or not line.startswith("data:"):
                         continue
@@ -324,6 +346,8 @@ def _stream_anthropic(messages: list, temperature: float, timeout: int,
                                 and delta.get("text"):
                             accumulated += delta["text"]
                             _emit(on_text, accumulated)
+                            if len(accumulated) >= MAX_REPLY_CHARS:
+                                break
                     elif etype == "error":
                         if accumulated:
                             return accumulated
@@ -386,9 +410,8 @@ def _stream_gemini(messages: list, temperature: float, timeout: int,
                             "trying next candidate", model)
                         continue
                     if resp.status_code != 200:
-                        resp.read()
                         raise _http_error("gemini", resp.status_code,
-                                          resp.text)
+                                          _read_capped(resp))
                     for line in resp.iter_lines():
                         if not line or not line.startswith("data:"):
                             continue
@@ -406,6 +429,8 @@ def _stream_gemini(messages: list, temperature: float, timeout: int,
                         if text:
                             accumulated += text
                             _emit(on_text, accumulated)
+                            if len(accumulated) >= MAX_REPLY_CHARS:
+                                break
         except BrainError:
             raise
         except Exception as e:  # noqa: BLE001 — transport errors, cleanly
@@ -498,12 +523,21 @@ def _post_json(url: str, headers: dict, payload: dict, timeout: int,
     Raises BrainError (transient on connect/timeout/5xx). Never logs
     headers — they carry the API key.
     """
+    status = None
+    body_text = ""
     try:
         # trust_env=False: ignore proxy env vars — a malformed NO_PROXY
         # entry (e.g. bracketed IPv6) otherwise crashes Client
         # construction before any request (same reason as Gemini).
+        # Streamed with a cap: resp.json() on an unbounded body would
+        # buffer however much a broken endpoint chose to send.
         with httpx.Client(timeout=timeout, trust_env=False) as client:
-            resp = client.post(url, headers=headers, json=payload)
+            with client.stream("POST", url, headers=headers,
+                               json=payload) as resp:
+                status = resp.status_code
+                cap = (MAX_REPLY_CHARS * 4 if status == 200
+                       else MAX_ERROR_BODY_BYTES)
+                body_text = _read_capped(resp, cap)
     except httpx.ConnectError:
         raise BrainError(
             f"Couldn't connect to the {settings.provider_label(provider)} "
@@ -527,10 +561,10 @@ def _post_json(url: str, headers: dict, payload: dict, timeout: int,
             "internet and try again.",
             transient=True,
         )
-    if resp.status_code != 200:
-        raise _http_error(provider, resp.status_code, resp.text)
+    if status != 200:
+        raise _http_error(provider, status, body_text)
     try:
-        data = resp.json()
+        data = json.loads(body_text)
     except ValueError:
         return {}
     return data if isinstance(data, dict) else {}
@@ -638,7 +672,7 @@ def _test_anthropic_key(timeout: int):
                 "anthropic-version": ANTHROPIC_VERSION,
             },
             payload={
-                "model": settings.anthropic_model,
+                "model": settings.model_for("anthropic"),
                 "max_tokens": 8,
                 "messages": [{"role": "user",
                               "content": "Reply with the single word OK."}],
@@ -652,7 +686,7 @@ def _test_anthropic_key(timeout: int):
         return False, str(e)
     text = _anthropic_reply_text(data)
     if text is not None:
-        return True, f"Key works — model: {settings.anthropic_model}."
+        return True, f"Key works — model: {settings.model_for('anthropic')}."
     return False, "Claude replied but with no text — try again in a little while."
 
 
@@ -704,6 +738,8 @@ def _to_anthropic_messages(messages: list):
     for msg in messages:
         role = msg.get("role")
         text = msg.get("content", "")
+        if not isinstance(text, str):
+            text = str(text or "")
         if role == "system":
             system_text = text
             continue
@@ -734,7 +770,7 @@ def _chat_anthropic(messages: list, temperature: float, timeout: int) -> str:
     key = _provider_key_or_raise("anthropic")
     system_text, turns = _to_anthropic_messages(messages)
     payload = {
-        "model": settings.anthropic_model,
+        "model": settings.model_for("anthropic"),
         "max_tokens": ANTHROPIC_MAX_TOKENS,
         "messages": turns,
         "temperature": temperature,
@@ -770,6 +806,8 @@ def _to_gemini_contents(messages: list):
     for msg in messages:
         role = msg.get("role")
         text = msg.get("content", "")
+        if not isinstance(text, str):
+            text = str(text or "")
         if role == "system":
             system_text = text
             continue
@@ -932,6 +970,11 @@ def _chat_gemini(messages: list, temperature: float, timeout: int) -> str:
                     f"Gemini error {resp.status_code}. Try again in a little while."
                 )
 
+            if len(resp.content) > MAX_REPLY_CHARS * 4:
+                raise BrainError(
+                    "Gemini's reply was unreasonably large. "
+                    "Try the task again in a little while.",
+                    transient=True)
             try:
                 data = resp.json()
             except ValueError:

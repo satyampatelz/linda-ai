@@ -266,13 +266,40 @@ def _redact_args(action: str, args: dict) -> dict:
 _OTP_FOUND_RE = re.compile(r"(OTP found: )\d{4,8}")
 
 
+# Stored step args are display-only (the tool already ran with the
+# real values), so cap them: a files_write step used to store the
+# whole file content (up to 2 MB) in the task, and every UI poll of
+# GET /tasks/{id} re-sent it.
+_MAX_STORED_ARG_CHARS = 500
+
+
+def _bound_arg_value(value):
+    """Cap + OTP-redact one stored arg value, recursively."""
+    if isinstance(value, str):
+        value = redact_otp_text(value)
+        if len(value) > _MAX_STORED_ARG_CHARS:
+            value = (value[:_MAX_STORED_ARG_CHARS]
+                     + f"… ({len(value)} chars total, cut for display)")
+        return value
+    if isinstance(value, dict):
+        return {k: _bound_arg_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_bound_arg_value(v) for v in value[:50]]
+    return value
+
+
 def _redact_step(step: dict) -> dict:
     """Strip one-time codes from a step before it is stored — the UI
-    shows steps live, so a code must never appear there."""
+    shows steps live, so a code must never appear there. That covers
+    the thought (the model may echo a code it was just given), every
+    tool result (a read_gmail body can contain the OTP mail itself),
+    and the args (bounded for display, secrets masked)."""
     step = dict(step)
-    step["args"] = _redact_args(step.get("action", ""), step.get("args") or {})
-    if step.get("action") == "finish":
-        step["result"] = redact_otp_text(step.get("result") or "")
+    step["args"] = _bound_arg_value(
+        _redact_args(step.get("action", ""), step.get("args") or {}))
+    if step.get("thought"):
+        step["thought"] = redact_otp_text(str(step["thought"]))
+    step["result"] = redact_otp_text(step.get("result") or "")
     if step.get("action") == "find_otp":
         # The tool's result itself carries the code ("OTP found:
         # 482916 ...") — the model needs it in the live observation,
@@ -365,11 +392,13 @@ class TaskStore:
 
     def stop(self, task_id: str, message: str):
         """Mark a task stopped (called by the agent loop itself)."""
+        message = redact_otp_text(message or "")
         existed = False
         conversation_id = None
         with self._lock:
             self._stop_requested.discard(task_id)
-            if task_id in self._tasks:
+            if (task_id in self._tasks and self._tasks[task_id]["status"]
+                    in ("running", "waiting_approval")):
                 existed = True
                 conversation_id = self._tasks[task_id].get("conversation_id")
                 self._tasks[task_id]["status"] = "stopped"
@@ -416,11 +445,21 @@ class TaskStore:
                 self._tasks[task_id]["partial"] = partial
 
     def finish(self, task_id: str, result=None, error=None):
+        # The stored result is what GET /tasks/{id} shows — redact a
+        # one-time code the model echoed, exactly like the transcript
+        # copy. Terminal states are final: a second finish/stop (a
+        # Stop racing the natural finish) must not overwrite the
+        # result or save a duplicate agent message.
+        if result is not None:
+            result = redact_otp_text(str(result))
+        if error is not None:
+            error = redact_otp_text(str(error))
         existed = False
         conversation_id = None
         with self._lock:
             self._stop_requested.discard(task_id)
-            if task_id in self._tasks:
+            if (task_id in self._tasks and self._tasks[task_id]["status"]
+                    in ("running", "waiting_approval")):
                 existed = True
                 conversation_id = self._tasks[task_id].get("conversation_id")
                 self._tasks[task_id]["status"] = "error" if error else "done"
@@ -608,6 +647,7 @@ def _stop_now(task_id: str, user_message: str) -> bool:
         msg = f"Task stopped by user. Done so far: {done_text}. Nothing else was run."
     else:
         msg = "Task stopped by user. No steps were completed before stopping."
+    msg = redact_otp_text(msg)
     task_store.stop(task_id, msg)
     memory.log_task(task_id, redact_otp_text(user_message), msg, "stopped")
     return True
