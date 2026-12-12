@@ -14,13 +14,21 @@
   var browserControlBtn = document.getElementById("browserControlBtn");
   var browserOpenBtn = document.getElementById("browserOpenBtn");
   var browserStopBtn = document.getElementById("browserStopBtn");
-  var browserShotBtn = document.getElementById("browserShotBtn");
-  var browserTypeRow = document.getElementById("browserTypeRow");
-  var browserTypeInput = document.getElementById("browserTypeInput");
-  var browserTypeSend = document.getElementById("browserTypeSend");
-  var browserKeyEnter = document.getElementById("browserKeyEnter");
-  var shotLightbox = document.getElementById("shotLightbox");
-  var shotLightboxImg = document.getElementById("shotLightboxImg");
+  var browserOverlay = document.getElementById("browserOverlay");
+  var browserOverlayImg = document.getElementById("browserOverlayImg");
+  var browserViewport = document.getElementById("browserViewport");
+  var browserTabsEl = document.getElementById("browserTabs");
+  var browserNewTabBtn = document.getElementById("browserNewTab");
+  var browserMinBtn = document.getElementById("browserMinBtn");
+  var browserCloseBtn = document.getElementById("browserCloseBtn");
+  var browserBackBtn = document.getElementById("browserBackBtn");
+  var browserFwdBtn = document.getElementById("browserFwdBtn");
+  var browserReloadBtn = document.getElementById("browserReloadBtn");
+  var browserAddr = document.getElementById("browserAddr");
+  var browserOverlayStatus = document.getElementById("browserOverlayStatus");
+  var browserWatchHint = document.getElementById("browserWatchHint");
+  var browserPill = document.getElementById("browserPill");
+  var browserPillText = document.getElementById("browserPillText");
   var backdrop = document.getElementById("sheetBackdrop");
   var statusPill = document.getElementById("statusPill");
   var approvalCard = document.getElementById("approvalCard");
@@ -46,6 +54,13 @@
   var settingsMsg = document.getElementById("settingsMsg");
   var setProvider = document.getElementById("setProvider");
   var setProviderKey = document.getElementById("setProviderKey");
+  var viewKeyBtn = document.getElementById("viewKeyBtn");
+  var removeKeyBtn = document.getElementById("removeKeyBtn");
+  var removeKeyModal = document.getElementById("removeKeyModal");
+  var removeKeyText = document.getElementById("removeKeyText");
+  var removeKeyCancel = document.getElementById("removeKeyCancel");
+  var removeKeyConfirm = document.getElementById("removeKeyConfirm");
+  var providerKeyState = document.getElementById("providerKeyState");
   var providerKeyLabel = document.getElementById("providerKeyLabel");
   var providerKeyHint = document.getElementById("providerKeyHint");
   var testProviderBtn = document.getElementById("testProviderBtn");
@@ -94,25 +109,13 @@
   var tourStepText = document.getElementById("tourStepText");
   var tourDots = document.getElementById("tourDots");
 
-  // In-chat search (find in this chat)
-  var findBtn = document.getElementById("findBtn");
-  var findBar = document.getElementById("findBar");
-  var findInput = document.getElementById("findInput");
-  var findCount = document.getElementById("findCount");
-  var findPrev = document.getElementById("findPrev");
-  var findNext = document.getElementById("findNext");
-  var findClose = document.getElementById("findClose");
 
-  // Browser bookmarks
-  var browserBookmarkBtn = document.getElementById("browserBookmarkBtn");
-  var bookmarksList = document.getElementById("bookmarksList");
   var newChatBtn = document.getElementById("newChatBtn");
   var chatsModal = document.getElementById("chatsModal");
   var chatsClose = document.getElementById("chatsClose");
   var chatsList = document.getElementById("chatsList");
   var chatsSearch = document.getElementById("chatsSearch");
   var newChatBtn2 = document.getElementById("newChatBtn2");
-  var exportChatBtn = document.getElementById("exportChatBtn");
 
   var toastEl = document.getElementById("toast");
   var toastTimer = null;
@@ -898,6 +901,11 @@
     if (target) target.focus();
   }
   function closeModal(modal) {
+    // A revealed API key never outlives the Settings sheet, however
+    // it was closed (X, backdrop, Escape, save, connect flow).
+    if (modal === settingsModal && typeof resetKeyField === "function") {
+      resetKeyField();
+    }
     var wasOpen = !modal.classList.contains("hidden");
     modal.classList.add("hidden");
     if (wasOpen && modalReturnFocus && modalReturnFocus.focus) {
@@ -906,15 +914,15 @@
     }
   }
   function closeAllModals() {
+    if (removeKeyModal) closeModal(removeKeyModal);
     closeModal(settingsModal);
     closeModal(healthModal);
     closeModal(chatsModal);
     closeModal(activityModal);
-    if (shotLightbox) closeLightbox();
     if (tourModal && !tourModal.classList.contains("hidden")) closeTour();
-    if (findBar && !findBar.classList.contains("hidden")) closeFind();
   }
-  [settingsModal, healthModal, chatsModal, activityModal].forEach(function (modal) {
+  [settingsModal, healthModal, chatsModal, activityModal, removeKeyModal]
+    .filter(Boolean).forEach(function (modal) {
     modal.addEventListener("click", function (e) {
       if (e.target === modal) closeModal(modal);
     });
@@ -927,8 +935,8 @@
   // Focus trap: while a modal is open, Tab / Shift+Tab cycles within
   // it. Without this, Tab walked out of the dialog into the page
   // behind it (openModal moves focus in, but nothing kept it there).
-  var TRAPPABLE_MODALS = [settingsModal, healthModal, chatsModal,
-    activityModal, tourModal];
+  var TRAPPABLE_MODALS = [removeKeyModal, browserOverlay, settingsModal,
+    healthModal, chatsModal, activityModal, tourModal];
   document.addEventListener("keydown", function (e) {
     if (e.key !== "Tab") return;
     var open = null;
@@ -960,13 +968,23 @@
     }
   });
   document.addEventListener("keydown", function (e) {
+    var overlayOpen = browserOverlay &&
+      !browserOverlay.classList.contains("hidden");
+    if (e.key === "Escape" && overlayOpen) {
+      // In control mode Escape goes to the page (overlay handler);
+      // in watch mode it minimizes back to chat.
+      if (!browserControlled && !e.defaultPrevented) minimizeBrowser();
+      return;
+    }
     if (e.key === "Escape") {
       closeAllModals();
       closeSheet(); // Esc also closes the phone steps sheet, if open
       if (editingMsg) cancelEdit(); // Esc cancels an in-progress edit
     }
-    // Ctrl+K (Cmd+K on Mac) = new chat, from anywhere in the app.
-    if ((e.ctrlKey || e.metaKey) && (e.key === "k" || e.key === "K")) {
+    // Ctrl+K (Cmd+K on Mac) = new chat, from anywhere in the app —
+    // except inside the browser overlay, where keys belong to the page.
+    if (!overlayOpen && (e.ctrlKey || e.metaKey) &&
+        (e.key === "k" || e.key === "K")) {
       e.preventDefault();
       newConversation();
     }
@@ -980,16 +998,67 @@
   // need paid credits. Keys are never shown in full — only masked.
   var PROVIDER_META = {
     gemini: { label: "Gemini", model: "gemini-2.5-flash",
-      hint: "Free key: aistudio.google.com → Get API key (no card needed). Leave blank to keep the current key." },
+      hint: "Free key: aistudio.google.com → Get API key (no card needed)." },
     groq: { label: "Groq", model: "llama-3.3-70b-versatile",
-      hint: "Free key: console.groq.com → API Keys (free tier). Leave blank to keep the current key." },
+      hint: "Free key: console.groq.com → API Keys (free tier)." },
     openrouter: { label: "OpenRouter", model: "meta-llama/llama-3.3-70b-instruct:free",
-      hint: "Free key: openrouter.ai → Keys. Free models work without credits; paid models need credits. Leave blank to keep the current key." },
+      hint: "Free key: openrouter.ai → Keys. Free models work without credits; paid models need credits." },
     anthropic: { label: "Anthropic Claude", model: "claude-sonnet-4-5",
-      hint: "Paid: console.anthropic.com → API Keys — Claude needs paid credits. Leave blank to keep the current key." },
+      hint: "Paid: console.anthropic.com → API Keys — Claude needs paid credits." },
     openai: { label: "OpenAI ChatGPT", model: "gpt-4o-mini",
-      hint: "Paid: platform.openai.com → API Keys — ChatGPT needs paid credits. Leave blank to keep the current key." },
+      hint: "Paid: platform.openai.com → API Keys — ChatGPT needs paid credits." },
   };
+  // API-key field state. A saved key shows as masked dots with
+  // View / Remove; View fetches the real key once (POST
+  // /settings/view-key) and puts it in the field — it is never
+  // stored client-side or logged, and Hide / provider switch /
+  // closing Settings wipe it from the DOM. Typing in the field
+  // switches to "edit": Save then sends the typed value. An EMPTY
+  // edited field sends nothing — a saved key stays saved until the
+  // user pastes another key or removes it via Remove + Confirm.
+  // "masked"/"revealed" likewise never send anything.
+  var KEY_MASK = "••••••••••••";
+  var keyFieldMode = "none"; // none | masked | revealed | edit
+  function providerKeySet(p) {
+    return !!(lastSettings && lastSettings[p + "_key_set"]);
+  }
+  function resetKeyField() {
+    var p = (setProvider && setProvider.value) || "gemini";
+    if (providerKeySet(p)) {
+      keyFieldMode = "masked";
+      setProviderKey.value = KEY_MASK;
+      setProviderKey.type = "password";
+      setProviderKey.readOnly = true;
+      setProviderKey.placeholder = "";
+    } else {
+      keyFieldMode = "none";
+      setProviderKey.value = "";
+      setProviderKey.type = "password";
+      setProviderKey.readOnly = false;
+      setProviderKey.placeholder = "Paste your API key";
+    }
+    syncKeyButtons();
+  }
+  function syncKeyButtons() {
+    var p = (setProvider && setProvider.value) || "gemini";
+    var saved = providerKeySet(p);
+    if (viewKeyBtn) {
+      viewKeyBtn.classList.toggle("hidden", !saved || keyFieldMode === "edit");
+      viewKeyBtn.textContent = keyFieldMode === "revealed" ? "Hide" : "View";
+    }
+    if (removeKeyBtn) {
+      removeKeyBtn.classList.toggle("hidden", !saved);
+    }
+    if (providerKeyState) {
+      providerKeyState.textContent =
+        keyFieldMode === "masked" ? "A key is saved. View shows it; to replace it, View then clear the field and paste the new key, then Save settings."
+        : keyFieldMode === "revealed" ? "This is your saved key. Hide masks it again. Clear the field and paste a new key to replace it, then Save settings."
+        : keyFieldMode === "edit" ? (setProviderKey.value.trim()
+            ? "New key typed — Save settings to apply it."
+            : "Field cleared — your saved key stays saved. Paste a new key to replace it, or use Remove to delete it.")
+        : "No key saved for this provider yet — paste one and Save settings.";
+    }
+  }
   // Key prefixes that identify a provider reliably — used only to
   // pre-fill the dropdown when a key is pasted. A bare "sk-..." key
   // is ambiguous (OpenAI and Groq both use it) and never auto-picks.
@@ -1005,22 +1074,23 @@
   }
   var lastSettings = null; // last GET /settings payload, for provider switching
 
-  function updateProviderFields() {
+  function updateProviderFields(preserveEdit) {
     var p = (setProvider && setProvider.value) || "gemini";
     var meta = PROVIDER_META[p] || PROVIDER_META.gemini;
     if (providerKeyLabel) providerKeyLabel.textContent = meta.label + " API key";
     if (providerKeyHint) providerKeyHint.textContent = meta.hint;
     if (providerModelLabel) providerModelLabel.textContent = meta.label + " model name";
     if (setProviderModel) setProviderModel.placeholder = meta.model;
-    if (setProviderKey && lastSettings) {
-      var keySet = lastSettings[p + "_key_set"];
-      var masked = lastSettings[p + "_key_masked"];
-      setProviderKey.placeholder = keySet
-        ? ("Key set: " + (masked || "••••••••"))
-        : "No key set yet";
+    if (lastSettings) {
       var modelVal = lastSettings[p + "_model"];
       if (setProviderModel) setProviderModel.value = modelVal || meta.model;
     }
+    // Switching provider resets the key field to that provider's
+    // masked/none state (wiping any revealed key). The one exception
+    // is paste-detect: the user just pasted a key and the dropdown
+    // followed it — keep what they typed.
+    if (!(preserveEdit && keyFieldMode === "edit")) resetKeyField();
+    else syncKeyButtons();
     if (testProviderMsg) testProviderMsg.classList.add("hidden");
   }
 
@@ -1039,7 +1109,7 @@
 
   function loadSettings() {
     settingsMsg.classList.add("hidden");
-    setProviderKey.value = "";
+    resetKeyField();
     setApiToken.value = getToken();
     setAutoSpeak.checked = autoSpeakEnabled(); // browser-only preference
     if (setFontSize) setFontSize.value = getFontSize();
@@ -1061,12 +1131,18 @@
       });
   }
 
-  // ---- Connections card (Settings) ----
-  // Reads GET /connections — the same health checks the Status panel
-  // uses. WhatsApp/Instagram "Connect" opens the existing in-chat
-  // secure box for that platform; Gmail "Connect" shows the one-time
-  // terminal auth steps (Gmail has no in-app OAuth button).
+  // ---- Connections (Settings > Connections) ----
+  // A settings row expands into a sub-view listing Instagram,
+  // WhatsApp and Gmail (GET /connections); tapping one opens its
+  // detail panel — status, what is missing, and the connect action.
+  // WhatsApp/Instagram "Connect" opens the existing in-chat secure
+  // box for that platform; Gmail shows the one-time terminal auth
+  // steps (Gmail has no in-app OAuth button). No connection UI
+  // lives anywhere else.
   var connectionsList = document.getElementById("connectionsList");
+  var connectionsRow = document.getElementById("connectionsRow");
+  var connectionsView = document.getElementById("connectionsView");
+  var connectionsSummary = document.getElementById("connectionsSummary");
   var memoryList = document.getElementById("memoryList");
   var memoryKeyEl = document.getElementById("memoryKey");
   var memoryValueEl = document.getElementById("memoryValue");
@@ -1078,69 +1154,169 @@
     not_connected: { label: "Not connected", cls: "conn-skip" },
   };
   var CONN_FIELDS = ["token", "target_id", "verify_token", "app_secret"];
+  // Hand-drawn glyphs, same gradient family as the rest of the UI.
+  var CONN_ICONS = {
+    instagram: '<svg class="btn-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><rect x="3.6" y="3.6" width="16.8" height="16.8" rx="5" fill="none" stroke="url(#voiceGrad)" stroke-width="1.8"/><circle cx="12" cy="12" r="3.8" fill="none" stroke="url(#voiceGrad)" stroke-width="1.8"/><circle cx="17.1" cy="6.9" r="1.3" fill="url(#voiceGrad)"/></svg>',
+    whatsapp: '<svg class="btn-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3.8 a8.2 8.2 0 0 0 -7 12.4 L3.8 20.4 l4.3 -1.1 A8.2 8.2 0 1 0 12 3.8 Z" fill="none" stroke="url(#voiceGrad)" stroke-width="1.8" stroke-linejoin="round"/><path d="M9.2 8.6 c.2 2.8 3.4 6 6.2 6.2 l.8 -1.6 -2.4 -1 -1 .8 a7.6 7.6 0 0 1 -2 -2 l.8 -1 -1 -2.4 Z" fill="url(#voiceGrad)"/></svg>',
+    gmail: '<svg class="btn-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><rect x="3.4" y="5.6" width="17.2" height="12.8" rx="2.8" fill="none" stroke="url(#voiceGrad)" stroke-width="1.8"/><path d="M4.6 7.6 L12 13 L19.4 7.6" fill="none" stroke="url(#voiceGrad)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  };
+  var connData = [];        // last GET /connections payload
+  var connDetailId = null;  // null = list view, else the open detail
+
+  function connSummaryText() {
+    if (!connData.length) return "Instagram, WhatsApp and Gmail";
+    var n = connData.filter(function (c) { return c.status === "connected"; }).length;
+    return n + " of " + connData.length + " connected — Instagram, WhatsApp, Gmail";
+  }
+
+  function renderConnections() {
+    if (!connectionsList) return;
+    if (connectionsSummary) connectionsSummary.textContent = connSummaryText();
+    connectionsList.innerHTML = "";
+    if (!connData.length) {
+      connectionsList.innerHTML = '<p class="steps-empty">Couldn\'t load connections — is the server running?</p>';
+      return;
+    }
+    if (connDetailId) { renderConnectionDetail(); return; }
+    connData.forEach(function (c) {
+      var meta = CONN_STATUS[c.status] || CONN_STATUS.not_connected;
+      var row = document.createElement("button");
+      row.type = "button";
+      row.className = "conn-row conn-row-btn";
+      row.setAttribute("aria-label", c.name + " — " + meta.label + ". Open details");
+      var icon = document.createElement("span");
+      icon.className = "conn-icon";
+      icon.innerHTML = CONN_ICONS[c.id] || CONN_ICONS.gmail;
+      var main = document.createElement("span");
+      main.className = "conn-main";
+      var name = document.createElement("span");
+      name.className = "conn-name";
+      name.textContent = c.name;
+      var sub = document.createElement("span");
+      sub.className = "conn-sub";
+      sub.textContent = c.detail || meta.label;
+      main.appendChild(name);
+      main.appendChild(sub);
+      var pill = document.createElement("span");
+      pill.className = "conn-pill " + meta.cls;
+      pill.textContent = meta.label;
+      var chev = document.createElement("span");
+      chev.className = "conn-chevron";
+      chev.innerHTML = '<svg class="btn-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M9.5 5.5 L16 12 L9.5 18.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+      row.appendChild(icon);
+      row.appendChild(main);
+      row.appendChild(pill);
+      row.appendChild(chev);
+      row.addEventListener("click", function () {
+        connDetailId = c.id;
+        renderConnections();
+      });
+      connectionsList.appendChild(row);
+    });
+  }
+
+  function renderConnectionDetail() {
+    var c = null;
+    connData.forEach(function (x) { if (x.id === connDetailId) c = x; });
+    if (!c) { connDetailId = null; renderConnections(); return; }
+    var meta = CONN_STATUS[c.status] || CONN_STATUS.not_connected;
+    var back = document.createElement("button");
+    back.type = "button";
+    back.className = "conn-back";
+    back.innerHTML = '<svg class="btn-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M14.5 5.5 L8 12 L14.5 18.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg><span>All connections</span>';
+    back.addEventListener("click", function () {
+      connDetailId = null;
+      renderConnections();
+    });
+    connectionsList.appendChild(back);
+
+    var card = document.createElement("div");
+    card.className = "conn-row conn-detail-card";
+    var head = document.createElement("div");
+    head.className = "conn-head";
+    var title = document.createElement("span");
+    title.className = "conn-detail-title";
+    var icon = document.createElement("span");
+    icon.className = "conn-icon";
+    icon.innerHTML = CONN_ICONS[c.id] || CONN_ICONS.gmail;
+    var name = document.createElement("span");
+    name.className = "conn-name";
+    name.textContent = c.name;
+    title.appendChild(icon);
+    title.appendChild(name);
+    var pill = document.createElement("span");
+    pill.className = "conn-pill " + meta.cls;
+    pill.textContent = meta.label;
+    head.appendChild(title);
+    head.appendChild(pill);
+    card.appendChild(head);
+    if (c.detail) {
+      var detail = document.createElement("p");
+      detail.className = "conn-detail";
+      detail.textContent = c.detail;
+      card.appendChild(detail);
+    }
+    if (c.hint) {
+      var hint = document.createElement("p");
+      hint.className = "conn-hint";
+      hint.textContent = c.hint;
+      card.appendChild(hint);
+    }
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-conn";
+    btn.textContent = c.status === "connected" ? "Manage" : "Connect";
+    btn.addEventListener("click", function () {
+      if (c.id === "gmail") {
+        var existing = card.querySelector(".conn-steps");
+        if (existing) { existing.classList.toggle("hidden"); return; }
+        var steps = document.createElement("p");
+        steps.className = "conn-hint conn-steps";
+        steps.textContent = "One-time setup: in the project folder (venv active) run: python -m backend.app.gmail.auth — Google's consent screen opens, click Allow once. Full steps are in GMAIL_SETUP.md.";
+        card.appendChild(steps);
+        return;
+      }
+      // WhatsApp / Instagram: the credential form is the existing
+      // in-chat secure box (masked fields, never plain chat text).
+      resetKeyField();
+      closeModal(settingsModal);
+      var key = secureCardKey(c.id, CONN_FIELDS);
+      if (!shownSecureCards[key] && !dismissedSecureCards[key]) {
+        renderSecureCard(c.id, CONN_FIELDS, key);
+      } else {
+        showToast("The secure box for " + c.name + " is already open in the chat.");
+      }
+    });
+    card.appendChild(btn);
+    connectionsList.appendChild(card);
+  }
 
   function loadConnections() {
     if (!connectionsList) return;
-    connectionsList.innerHTML = '<p class="steps-empty">Loading connections…</p>';
     apiFetch("/connections")
       .then(function (r) { return r.json(); })
       .then(function (d) {
-        var list = (d && d.connections) || [];
-        if (list.length === 0) {
-          connectionsList.innerHTML = '<p class="steps-empty">Couldn\'t load connections.</p>';
-          return;
-        }
-        connectionsList.innerHTML = "";
-        list.forEach(function (c) {
-          var meta = CONN_STATUS[c.status] || CONN_STATUS.not_connected;
-          var row = document.createElement("div");
-          row.className = "conn-row";
-          var name = document.createElement("div");
-          name.className = "conn-name";
-          name.textContent = c.name;
-          var pill = document.createElement("span");
-          pill.className = "conn-pill " + meta.cls;
-          pill.textContent = meta.label;
-          var head = document.createElement("div");
-          head.className = "conn-head";
-          head.appendChild(name);
-          head.appendChild(pill);
-          row.appendChild(head);
-          if (c.detail) {
-            var detail = document.createElement("p");
-            detail.className = "conn-detail";
-            detail.textContent = c.detail;
-            row.appendChild(detail);
-          }
-          var btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "btn btn-conn";
-          btn.textContent = c.status === "connected" ? "Manage" : "Connect";
-          btn.addEventListener("click", function () {
-            if (c.id === "gmail") {
-              var hint = row.querySelector(".conn-hint");
-              if (hint) { hint.classList.toggle("hidden"); return; }
-              var h = document.createElement("p");
-              h.className = "conn-hint";
-              h.textContent = "One-time setup: in the project folder (venv active) run: python -m backend.app.gmail.auth — Google's consent screen opens, click Allow once. Full steps are in GMAIL_SETUP.md.";
-              row.appendChild(h);
-              return;
-            }
-            closeModal(settingsModal);
-            var key = secureCardKey(c.id, CONN_FIELDS);
-            if (!shownSecureCards[key] && !dismissedSecureCards[key]) {
-              renderSecureCard(c.id, CONN_FIELDS, key);
-            } else {
-              showToast("The secure box for " + c.name + " is already open in the chat.");
-            }
-          });
-          row.appendChild(btn);
-          connectionsList.appendChild(row);
-        });
+        connData = (d && d.connections) || [];
+        renderConnections();
       })
       .catch(function () {
-        connectionsList.innerHTML = '<p class="steps-empty">Couldn\'t load connections — is the server running?</p>';
+        connData = [];
+        renderConnections();
       });
+  }
+
+  if (connectionsRow && connectionsView) {
+    connectionsRow.addEventListener("click", function () {
+      var opening = connectionsView.classList.contains("hidden");
+      connectionsView.classList.toggle("hidden", !opening);
+      connectionsRow.setAttribute("aria-expanded", opening ? "true" : "false");
+      connectionsRow.classList.toggle("open", opening);
+      if (opening) {
+        connDetailId = null; // always land on the list
+        loadConnections();
+        renderConnections();
+      }
+    });
   }
 
   // ---- What Linda remembers about you (Settings) ----
@@ -1250,10 +1426,13 @@
     };
     // The model field always belongs to the selected provider.
     payload[provider + "_model"] = setProviderModel.value.trim();
-    // Only send the key if the user typed a new one — otherwise the
-    // stored key stays untouched.
-    var newKey = setProviderKey.value.trim();
-    if (newKey) payload[provider + "_api_key"] = newKey;
+    // Only a non-empty edited field sends a key: the typed value
+    // replaces the stored one. An emptied field, a masked field and
+    // a revealed field all send nothing, so the saved key stays
+    // saved until another key is given (or Remove + Confirm).
+    if (keyFieldMode === "edit" && setProviderKey.value.trim()) {
+      payload[provider + "_api_key"] = setProviderKey.value.trim();
+    }
     // A save response must not clobber edits made while it was in
     // flight (switch provider, type a model/key, and the late reply
     // used to wipe both with the just-saved values). The generation
@@ -1275,7 +1454,6 @@
         settingsMsg.textContent = res.d.message || "Settings saved.";
         settingsMsg.className = "form-msg ok";
         if (settingsEditGen === genAtSave) {
-          setProviderKey.value = "";
           if (res.d.settings) {
             lastSettings = res.d.settings;
             updateProviderFields();
@@ -1285,7 +1463,12 @@
         }
         refreshHealth();
         showToast("Settings saved — applied without a restart.");
-        setTimeout(function () { closeModal(settingsModal); }, 900);
+        // Only auto-close when nothing changed during the save —
+        // closing resets the key field, which would wipe a key the
+        // user typed while the save was in flight.
+        if (settingsEditGen === genAtSave) {
+          setTimeout(function () { closeModal(settingsModal); }, 900);
+        }
       })
       .catch(function (err) {
         settingsMsg.textContent = err.message || "Couldn't save Settings.";
@@ -1299,6 +1482,12 @@
 
   settingsBtn.addEventListener("click", function () {
     settingsDirty = false; // fresh open — the fetch may fill the form
+    connDetailId = null;
+    if (connectionsView) connectionsView.classList.add("hidden");
+    if (connectionsRow) {
+      connectionsRow.setAttribute("aria-expanded", "false");
+      connectionsRow.classList.remove("open");
+    }
     loadSettings();
     loadConnections();
     loadMemories();
@@ -1316,7 +1505,10 @@
       settingsEditGen++;
     });
   }
-  settingsClose.addEventListener("click", function () { closeModal(settingsModal); });
+  settingsClose.addEventListener("click", function () {
+    resetKeyField(); // never leave a revealed key sitting in the DOM
+    closeModal(settingsModal);
+  });
   settingsSave.addEventListener("click", saveSettings);
 
   // "Test key": one tiny call with the SAVED key of the selected
@@ -1356,15 +1548,107 @@
   // Switching provider re-labels the key/model fields for that
   // provider; pasting a key pre-fills the dropdown from its prefix
   // (a bare "sk-..." key is ambiguous and never auto-picks).
-  if (setProvider) setProvider.addEventListener("change", updateProviderFields);
+  if (setProvider) setProvider.addEventListener("change", function () {
+    updateProviderFields(false);
+  });
   if (setProviderKey) setProviderKey.addEventListener("input", function () {
+    // Any typing (including clearing a revealed key to paste a new
+    // one) makes this an edit; Save applies it.
+    if (keyFieldMode !== "edit") {
+      keyFieldMode = "edit";
+      setProviderKey.type = "password";
+      setProviderKey.readOnly = false;
+    }
+    syncKeyButtons();
     var hint = detectProviderHint(setProviderKey.value.trim());
     if (hint && setProvider.value !== hint) {
       setProvider.value = hint;
-      updateProviderFields();
+      updateProviderFields(true);
     }
   });
-
+  // View / Hide: View asks the server for the saved key (explicit
+  // click only) and shows it in the field; Hide re-masks and clears
+  // the real key out of the DOM. Nothing is persisted client-side.
+  if (viewKeyBtn) viewKeyBtn.addEventListener("click", function () {
+    var provider = (setProvider && setProvider.value) || "gemini";
+    if (keyFieldMode === "revealed") { resetKeyField(); return; }
+    viewKeyBtn.disabled = true;
+    viewKeyBtn.textContent = "…";
+    apiFetch("/settings/view-key", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: provider }),
+    })
+      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+      .then(function (res) {
+        if (!res.ok || !res.d || !res.d.key) {
+          throw new Error((res.d && res.d.detail) || "Couldn't show the key.");
+        }
+        // Provider switched while the fetch ran — don't show one
+        // provider's key under another provider's label.
+        if (((setProvider && setProvider.value) || "gemini") !== provider) return;
+        keyFieldMode = "revealed";
+        setProviderKey.type = "text";
+        setProviderKey.readOnly = false;
+        setProviderKey.value = res.d.key;
+        syncKeyButtons();
+        setProviderKey.focus();
+        setProviderKey.select();
+      })
+      .catch(function (err) {
+        showToast(err.message || "Couldn't show the key.", true);
+        syncKeyButtons();
+      })
+      .then(function () { viewKeyBtn.disabled = false; });
+  });
+  // Remove: first asks in an in-app confirm dialog (Confirm remove /
+  // Cancel) — the saved key is touched only after Confirm. Cancel
+  // (or backdrop / Escape) keeps the key exactly as it was.
+  var pendingRemoveProvider = null;
+  if (removeKeyBtn) removeKeyBtn.addEventListener("click", function () {
+    var provider = (setProvider && setProvider.value) || "gemini";
+    var meta = PROVIDER_META[provider] || PROVIDER_META.gemini;
+    pendingRemoveProvider = provider;
+    if (removeKeyText) {
+      removeKeyText.textContent = "Remove the saved " + meta.label +
+        " API key? Linda won't be able to chat with " + meta.label +
+        " until a new key is saved.";
+    }
+    if (removeKeyModal) openModal(removeKeyModal);
+    if (removeKeyCancel) removeKeyCancel.focus();
+  });
+  if (removeKeyCancel) removeKeyCancel.addEventListener("click", function () {
+    pendingRemoveProvider = null;
+    if (removeKeyModal) closeModal(removeKeyModal);
+  });
+  if (removeKeyConfirm) removeKeyConfirm.addEventListener("click", function () {
+    var provider = pendingRemoveProvider ||
+      ((setProvider && setProvider.value) || "gemini");
+    var meta = PROVIDER_META[provider] || PROVIDER_META.gemini;
+    pendingRemoveProvider = null;
+    if (removeKeyModal) closeModal(removeKeyModal);
+    removeKeyBtn.disabled = true;
+    var payload = {};
+    payload[provider + "_api_key"] = "";
+    apiFetch("/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })
+      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+      .then(function (res) {
+        if (!res.ok) throw new Error((res.d && res.d.detail) || "Couldn't remove the key.");
+        if (res.d.settings) lastSettings = res.d.settings;
+        else if (lastSettings) lastSettings[provider + "_key_set"] = false;
+        resetKeyField();
+        refreshHealth();
+        showToast(meta.label + " key removed.");
+      })
+      .catch(function (err) {
+        showToast(err.message || "Couldn't remove the key.", true);
+      })
+      .then(function () { removeKeyBtn.disabled = false; });
+  });
   // Auto-speak is a browser-only preference (like the API token) — it
   // saves to localStorage immediately, not via the server Save button.
   setAutoSpeak.addEventListener("change", function () {
@@ -1571,34 +1855,54 @@
   healthClose.addEventListener("click", function () { closeModal(healthModal); });
   healthRefresh.addEventListener("click", function () { loadHealth(false); });
 
-  // ---- Browser panel (live browser inside the chat, v0.11) ----
-  // The browser runs headless in the background; this card shows it
-  // live. Watch mode: tap the image to enlarge. Control mode (after
-  // "Take control"): clicks/taps on the image, wheel scrolling and the
-  // typing row are forwarded into the page, and the agent waits.
+  // ---- Browser: full-screen overlay + mini preview + reopen pill ----
+  // The browser runs headless in the background. When it opens, the
+  // full-screen overlay shows it like a real browser: tab bar,
+  // address bar, live page, Take control / Give back at the bottom.
+  // Watch mode: Linda drives, controls are read-only. Control mode
+  // (after "Take control"): clicks/taps, typing, keys, wheel and
+  // paste on the live page are forwarded into it and the agent
+  // waits (paused backend-side). Minimize collapses back to chat
+  // while the browser keeps running (reopen pill in chat + mini
+  // preview in Live steps); close also releases control. Neither
+  // kills the agent's task — that is Stop task's job.
   // Frames are fetched with the API token (an <img> tag can't send
   // headers) and shown as blobs. Coordinates map onto the browser's
-  // 1280x800 viewport.
+  // 1280x800 viewport, accounting for letterboxing (object-fit).
   var BROWSER_VIEWPORT_W = 1280;
   var BROWSER_VIEWPORT_H = 800;
   var browserControlled = false;
+  var browserOpen = false;
+  var browserOverlayOpen = false;
+  var browserDismissed = false; // user minimized/closed: don't auto-repop
+  var browserUrl = "";
+  var browserTabsSig = "";
   var browserStateTimer = null;
   var browserFrameTimer = null;
+  var browserFrameTick = 0;
   var scrollAccum = 0;
   var scrollTimer = null;
+
+  function browserStateOf(d) {
+    // Endpoints answer either the state itself or {state: {...}}.
+    if (!d) return null;
+    if (typeof d.open === "boolean") return d;
+    if (d.state && typeof d.state.open === "boolean") return d.state;
+    return null;
+  }
 
   function showBrowserFrame(blob) {
     if (liveShotObjectUrl) URL.revokeObjectURL(liveShotObjectUrl);
     liveShotObjectUrl = URL.createObjectURL(blob);
     browserLiveImg.src = liveShotObjectUrl;
-    browserLive.classList.remove("hidden");
+    if (browserOverlayImg) browserOverlayImg.src = liveShotObjectUrl;
+    if (browserOpen) browserLive.classList.remove("hidden");
     startBrowserFramePolling();
   }
 
   // One frame fetch at a time: on a slow connection a frame can
-  // take longer than the 700ms poll, and overlapping fetches resolve
-  // out of order — flashing an older frame over a newer one — while
-  // piling up requests. A skipped tick is re-fetched on the next one.
+  // take longer than the poll, and overlapping fetches resolve out
+  // of order — flashing an older frame over a newer one.
   var browserFrameInFlight = false;
   function fetchBrowserFrame(url) {
     if (browserFrameInFlight) return;
@@ -1619,13 +1923,23 @@
     if (!url || url === lastShotUrl) return;
     lastShotUrl = url;
     fetchBrowserFrame(url);
+    pollBrowserState(); // a fresh shot means the browser just moved
   }
 
   function startBrowserFramePolling() {
     if (browserFrameTimer) return;
     browserFrameTimer = setInterval(function () {
-      if (!browserLive.classList.contains("hidden")) refreshBrowserFrame();
-    }, 700);
+      if (!browserOpen) return;
+      browserFrameTick++;
+      if (browserOverlayOpen) { refreshBrowserFrame(); return; }
+      // Minimized: no frame polling for the pill; the mini preview
+      // (desktop steps panel) refreshes at a third of the rate.
+      if (browserFrameTick % 3 === 0 &&
+          !browserLive.classList.contains("hidden") &&
+          window.innerWidth >= 900) {
+        refreshBrowserFrame();
+      }
+    }, 600);
   }
 
   function stopBrowserFramePolling() {
@@ -1633,26 +1947,125 @@
     browserFrameTimer = null;
   }
 
-  function applyBrowserState(state) {
-    if (!state || !state.open) {
-      browserLive.classList.add("hidden");
-      stopBrowserFramePolling();
-      browserControlled = false;
-      return;
-    }
-    browserControlled = !!state.user_controlled;
-    browserLive.classList.remove("hidden");
-    browserLive.classList.toggle("controlled", browserControlled);
-    browserLiveUrl.textContent = state.url || "";
-    browserLiveUrl.title = state.url || "";
-    browserLiveStatus.textContent = browserControlled
+  function browserHostLabel(url) {
+    try { return new URL(url).hostname || url; } catch (e) { return url || ""; }
+  }
+
+  function renderBrowserTabs(state) {
+    if (!browserTabsEl) return;
+    var tabs = (state && state.tabs && state.tabs.length)
+      ? state.tabs
+      : [{ id: state.active_tab || "main", url: state.url || "",
+           title: state.title || "", active: true }];
+    var sig = JSON.stringify(tabs) + "|" + (state.active_tab || "") +
+      "|" + (browserControlled ? "1" : "0");
+    if (sig === browserTabsSig) return; // keep DOM (and clicks) stable
+    browserTabsSig = sig;
+    browserTabsEl.innerHTML = "";
+    tabs.forEach(function (t) {
+      var isActive = t.active || (state.active_tab != null &&
+        String(t.id) === String(state.active_tab));
+      var tab = document.createElement("div");
+      tab.className = "browser-tab" + (isActive ? " active" : "");
+      tab.setAttribute("role", "tab");
+      tab.setAttribute("aria-selected", isActive ? "true" : "false");
+      var label = document.createElement("button");
+      label.type = "button";
+      label.className = "browser-tab-label";
+      label.textContent = t.title || browserHostLabel(t.url) || "New tab";
+      label.title = t.url || label.textContent;
+      label.disabled = !browserControlled;
+      label.addEventListener("click", function () {
+        if (!isActive) sendBrowserInput({ type: "switch_tab", tab_id: t.id });
+      });
+      var close = document.createElement("button");
+      close.type = "button";
+      close.className = "browser-tab-close";
+      close.title = "Close tab";
+      close.setAttribute("aria-label", "Close tab");
+      close.disabled = !browserControlled;
+      close.innerHTML = '<svg class="btn-icon" viewBox="0 0 24 24" width="11" height="11" aria-hidden="true"><path d="M6.8 6.8 L17.2 17.2 M17.2 6.8 L6.8 17.2" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>';
+      close.addEventListener("click", function (e) {
+        e.stopPropagation();
+        sendBrowserInput({ type: "close_tab", tab_id: t.id });
+      });
+      tab.appendChild(label);
+      tab.appendChild(close);
+      browserTabsEl.appendChild(tab);
+    });
+  }
+
+  function syncBrowserChrome() {
+    var status = browserControlled
       ? "You have control" : "Linda is browsing…";
+    if (browserLiveStatus) browserLiveStatus.textContent = status;
+    if (browserOverlayStatus) browserOverlayStatus.textContent = status;
     browserControlBtn.textContent = browserControlled
       ? "Give back to Linda" : "Take control";
-    browserTypeRow.classList.toggle("hidden", !browserControlled);
-    browserLiveImg.title = browserControlled
-      ? "Tap to click in the browser" : "Tap to enlarge";
+    browserControlBtn.classList.toggle("controlled", browserControlled);
+    if (browserOverlay) {
+      browserOverlay.classList.toggle("controlled", browserControlled);
+    }
+    browserLive.classList.toggle("controlled", browserControlled);
+    if (browserAddr) {
+      browserAddr.readOnly = !browserControlled;
+      browserAddr.title = browserControlled
+        ? "Type an address and press Enter"
+        : "Take control to type an address";
+      // Never fight the user while they are editing the address.
+      if (document.activeElement !== browserAddr) {
+        browserAddr.value = browserUrl;
+      }
+    }
+    [browserBackBtn, browserFwdBtn, browserReloadBtn, browserNewTabBtn]
+      .forEach(function (b) { if (b) b.disabled = !browserControlled; });
+    if (browserWatchHint) {
+      browserWatchHint.classList.toggle("hidden", browserControlled);
+    }
+    if (browserPill) {
+      var showPill = browserOpen && !browserOverlayOpen;
+      browserPill.classList.toggle("hidden", !showPill);
+      if (browserPillText) {
+        browserPillText.textContent = "Browser" +
+          (browserHostLabel(browserUrl) ? " — " + browserHostLabel(browserUrl) : "") +
+          (browserControlled ? " · you have control" : "");
+      }
+    }
+    if (browserViewport) {
+      browserViewport.style.cursor = browserControlled ? "pointer" : "default";
+    }
+  }
+
+  function applyBrowserState(state) {
+    state = browserStateOf(state);
+    if (!state || !state.open) {
+      var wasOpen = browserOpen;
+      browserOpen = false;
+      browserControlled = false;
+      browserUrl = "";
+      browserTabsSig = "";
+      if (wasOpen) browserDismissed = false; // next open may pop again
+      browserLive.classList.add("hidden");
+      if (browserOverlayOpen) hideBrowserOverlay();
+      syncBrowserChrome();
+      stopBrowserFramePolling();
+      return;
+    }
+    var justOpened = !browserOpen;
+    browserOpen = true;
+    browserControlled = !!state.user_controlled;
+    browserUrl = state.url || browserUrl;
+    browserLive.classList.remove("hidden");
+    browserLiveUrl.textContent = browserUrl;
+    browserLiveUrl.title = browserUrl;
+    renderBrowserTabs(state);
+    syncBrowserChrome();
     startBrowserFramePolling();
+    if (justOpened && !browserDismissed && !browserOverlayOpen) {
+      openBrowserOverlay();
+    } else if (browserOverlayOpen && !liveShotObjectUrl) {
+      refreshBrowserFrame();
+    }
   }
 
   function pollBrowserState() {
@@ -1662,10 +2075,18 @@
       .catch(function () { /* panel state is best-effort */ });
   }
 
+  function restartBrowserStateTimer() {
+    if (browserStateTimer) clearInterval(browserStateTimer);
+    // Fast while the overlay is up, relaxed while minimized/in chat
+    // (the pill only needs its status kept honest).
+    browserStateTimer = setInterval(
+      pollBrowserState, browserOverlayOpen ? 800 : 2000);
+  }
+
   function startBrowserPolling() {
     if (browserStateTimer) return;
     pollBrowserState();
-    browserStateTimer = setInterval(pollBrowserState, 1000);
+    restartBrowserStateTimer();
   }
 
   function stopBrowserPolling() {
@@ -1674,50 +2095,142 @@
     stopBrowserFramePolling();
   }
 
+  function openBrowserOverlay() {
+    if (!browserOverlay) return;
+    browserOverlayOpen = true;
+    browserDismissed = false;
+    browserOverlay.classList.remove("hidden");
+    document.body.classList.add("browser-overlay-open");
+    syncBrowserChrome();
+    restartBrowserStateTimer();
+    refreshBrowserFrame();
+    pollBrowserState();
+    // Focus the overlay itself, not a button: a stray Space while
+    // the user was typing in chat must not hit Minimize.
+    if (browserOverlay) browserOverlay.focus();
+  }
+
+  function hideBrowserOverlay() {
+    browserOverlayOpen = false;
+    if (browserOverlay) browserOverlay.classList.add("hidden");
+    document.body.classList.remove("browser-overlay-open");
+    syncBrowserChrome();
+    restartBrowserStateTimer();
+  }
+
+  // Minimize: back to chat, browser (and control, if held) keep
+  // running; the reopen pill + mini preview stay behind.
+  function minimizeBrowser() {
+    browserDismissed = true;
+    hideBrowserOverlay();
+    inputEl.focus();
+  }
+
+  // Close: back to chat and hand control back to Linda if held.
+  // The agent's task is NOT stopped.
+  function closeBrowserView() {
+    browserDismissed = true;
+    hideBrowserOverlay();
+    if (browserControlled) setBrowserControl(false);
+    inputEl.focus();
+  }
+
   function sendBrowserInput(payload) {
     return apiFetch("/browser/input", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
     })
-      .then(function (r) { return r.json(); })
-      .then(function (state) {
-        applyBrowserState(state);
+      .then(function (r) {
+        return r.json().catch(function () { return {}; })
+          .then(function (d) { return { ok: r.ok, status: r.status, d: d }; });
+      })
+      .then(function (res) {
+        if (res.status === 409) {
+          showToast("Take control first — Linda is driving right now.", true);
+          pollBrowserState();
+          return;
+        }
+        var state = browserStateOf(res.d);
+        if (state) applyBrowserState(state);
+        else pollBrowserState();
         refreshBrowserFrame();
       })
       .catch(function () { /* input is best-effort; next poll resyncs */ });
   }
 
-  browserControlBtn.addEventListener("click", function () {
-    apiFetch("/browser/control", {
+  function setBrowserControl(take) {
+    return apiFetch("/browser/control", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: browserControlled ? "release" : "take" })
+      body: JSON.stringify({ action: take ? "take" : "release" })
     })
       .then(function (r) { return r.json(); })
-      .then(function (state) {
-        applyBrowserState(state);
+      .then(function (d) {
+        var state = browserStateOf(d);
+        if (state) applyBrowserState(state);
+        else pollBrowserState();
         refreshBrowserFrame();
-        if (state.user_controlled) browserTypeInput.focus();
+        if (take && browserOverlay) browserOverlay.focus();
       })
       .catch(function () { showToast("Could not switch browser control.", true); });
+  }
+
+  browserControlBtn.addEventListener("click", function () {
+    setBrowserControl(!browserControlled);
+  });
+  if (browserMinBtn) browserMinBtn.addEventListener("click", minimizeBrowser);
+  if (browserCloseBtn) browserCloseBtn.addEventListener("click", closeBrowserView);
+  if (browserPill) browserPill.addEventListener("click", openBrowserOverlay);
+
+  // "Open browser" (mini preview + image): the full-screen view.
+  browserOpenBtn.addEventListener("click", openBrowserOverlay);
+  browserLiveImg.addEventListener("click", openBrowserOverlay);
+  browserLiveImg.addEventListener("keydown", function (e) {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    e.preventDefault();
+    openBrowserOverlay();
   });
 
-  // "Open browser": the full-screen live view (same lightbox as
-  // tapping the image in watch mode).
-  browserOpenBtn.addEventListener("click", function () {
-    if (!liveShotObjectUrl) {
-      refreshBrowserFrame();
-      showToast("Loading the live view…");
-      return;
-    }
-    openLightbox();
+  // Tab bar / nav row (control mode only — buttons disable otherwise).
+  if (browserNewTabBtn) browserNewTabBtn.addEventListener("click", function () {
+    sendBrowserInput({ type: "new_tab" });
   });
+  if (browserBackBtn) browserBackBtn.addEventListener("click", function () {
+    sendBrowserInput({ type: "back" });
+  });
+  if (browserFwdBtn) browserFwdBtn.addEventListener("click", function () {
+    sendBrowserInput({ type: "forward" });
+  });
+  if (browserReloadBtn) browserReloadBtn.addEventListener("click", function () {
+    sendBrowserInput({ type: "reload" });
+  });
+  if (browserAddr) {
+    browserAddr.addEventListener("keydown", function (e) {
+      e.stopPropagation(); // address typing never reaches the page
+      if (e.key === "Enter") {
+        e.preventDefault();
+        var url = browserAddr.value.trim();
+        if (url && browserControlled) {
+          sendBrowserInput({ type: "navigate", text: url });
+          browserAddr.blur();
+        }
+      } else if (e.key === "Escape") {
+        browserAddr.value = browserUrl;
+        browserAddr.blur();
+      }
+    });
+    browserAddr.addEventListener("focus", function () {
+      if (browserControlled) browserAddr.select();
+    });
+    browserAddr.addEventListener("blur", function () {
+      browserAddr.value = browserUrl;
+    });
+  }
 
-  // "Stop task": stops the running task from the panel (the panel
-  // doesn't know the task id — the server stops whatever is running).
-  // Enabled only while a task is running; the label swaps to "…"
-  // while the request is in flight, like the composer's stop button.
+  // "Stop task": stops the running task from the browser bar (the
+  // bar doesn't know the task id — the server stops whatever is
+  // running). Enabled only while a task is running.
   function syncBrowserStopBtn() {
     browserStopBtn.disabled = !currentTaskId;
   }
@@ -1741,100 +2254,123 @@
   });
   syncBrowserStopBtn();
 
-  // "Save screenshot": download the frame currently on screen as a
-  // PNG (the blob behind liveShotObjectUrl — no extra server call).
-  browserShotBtn.addEventListener("click", function () {
-    if (!liveShotObjectUrl) {
-      refreshBrowserFrame();
-      showToast("Loading the live view…");
-      return;
-    }
-    var a = document.createElement("a");
-    a.href = liveShotObjectUrl;
-    a.download = "linda-browser-" + exportFileStamp(new Date()) + ".png";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    showToast("Screenshot saved as PNG");
-  });
-
-  // Watch mode: tap enlarges. Control mode: tap clicks in the page.
-  browserLiveImg.addEventListener("click", function (e) {
-    if (browserControlled) {
+  // Control mode: click/tap on the live page clicks in the page.
+  // The image is letterboxed (object-fit: contain), so map through
+  // the actually-drawn content box, not the element box.
+  function browserPageCoords(e) {
+    var rect = browserOverlayImg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    var scale = Math.min(rect.width / BROWSER_VIEWPORT_W,
+      rect.height / BROWSER_VIEWPORT_H);
+    var w = BROWSER_VIEWPORT_W * scale;
+    var h = BROWSER_VIEWPORT_H * scale;
+    var x = e.clientX - rect.left - (rect.width - w) / 2;
+    var y = e.clientY - rect.top - (rect.height - h) / 2;
+    if (x < 0 || y < 0 || x > w || y > h) return null; // letterbox
+    return {
+      x: Math.max(0, Math.min(BROWSER_VIEWPORT_W, x / scale)),
+      y: Math.max(0, Math.min(BROWSER_VIEWPORT_H, y / scale)),
+    };
+  }
+  if (browserViewport) {
+    browserViewport.addEventListener("click", function (e) {
+      if (!browserControlled) return;
+      var pt = browserPageCoords(e);
+      if (pt) sendBrowserInput({ type: "click", x: pt.x, y: pt.y });
+    });
+    // Wheel over the page scrolls it (debounced).
+    browserViewport.addEventListener("wheel", function (e) {
+      if (!browserControlled) return;
       e.preventDefault();
-      var rect = browserLiveImg.getBoundingClientRect();
-      if (!rect.width || !rect.height) return;
-      var x = (e.clientX - rect.left) * BROWSER_VIEWPORT_W / rect.width;
-      var y = (e.clientY - rect.top) * BROWSER_VIEWPORT_H / rect.height;
-      x = Math.max(0, Math.min(BROWSER_VIEWPORT_W, x));
-      y = Math.max(0, Math.min(BROWSER_VIEWPORT_H, y));
-      sendBrowserInput({ type: "click", x: x, y: y });
-      return;
-    }
-    if (!liveShotObjectUrl) return;
-    openLightbox();
-  });
+      scrollAccum += e.deltaY;
+      if (scrollTimer) return;
+      scrollTimer = setTimeout(function () {
+        var dy = scrollAccum;
+        scrollAccum = 0;
+        scrollTimer = null;
+        if (dy) sendBrowserInput({ type: "scroll", dy: dy });
+      }, 120);
+    }, { passive: false });
+    // Touch drag scrolls the page; a plain tap falls through to click.
+    var touchY = null;
+    browserViewport.addEventListener("touchstart", function (e) {
+      if (e.touches.length === 1) touchY = e.touches[0].clientY;
+    }, { passive: true });
+    browserViewport.addEventListener("touchmove", function (e) {
+      if (!browserControlled || touchY === null ||
+          e.touches.length !== 1) return;
+      var dy = touchY - e.touches[0].clientY;
+      if (Math.abs(dy) < 24) return;
+      touchY = e.touches[0].clientY;
+      sendBrowserInput({ type: "scroll", dy: dy * 2 });
+    }, { passive: true });
+    browserViewport.addEventListener("touchend", function () {
+      touchY = null;
+    }, { passive: true });
+  }
 
-  // Keyboard access to the live image: it is a tap target (watch
-  // mode: tap enlarges; control mode: tap clicks in the page), and a
-  // keyboard has no tap coordinate — so Enter/Space enlarges it,
-  // the same lightbox as tapping in watch mode.
-  browserLiveImg.addEventListener("keydown", function (e) {
-    if (e.key !== "Enter" && e.key !== " ") return;
-    e.preventDefault();
-    openLightbox();
-  });
-
-  // Control mode: wheel over the image scrolls the page (debounced).
-  browserLiveImg.addEventListener("wheel", function (e) {
-    if (!browserControlled) return;
-    e.preventDefault();
-    scrollAccum += e.deltaY;
-    if (scrollTimer) return;
-    scrollTimer = setTimeout(function () {
-      var dy = scrollAccum;
-      scrollAccum = 0;
-      scrollTimer = null;
-      if (dy) sendBrowserInput({ type: "scroll", dy: dy });
-    }, 120);
-  }, { passive: false });
-
-  function sendBrowserType() {
-    var text = browserTypeInput.value;
-    if (!text) return;
-    browserTypeInput.value = "";
+  // Control mode: the keyboard types straight into the page. Keys
+  // are captured on the overlay except in the address bar and on
+  // chrome buttons (Space/Enter there keep their native meaning).
+  var BROWSER_NAMED_KEYS = {
+    Enter: "Enter", Backspace: "Backspace", Tab: "Tab",
+    Escape: "Escape", Delete: "Delete", Home: "Home", End: "End",
+    PageUp: "PageUp", PageDown: "PageDown",
+    ArrowUp: "ArrowUp", ArrowDown: "ArrowDown",
+    ArrowLeft: "ArrowLeft", ArrowRight: "ArrowRight",
+  };
+  // Batch typed characters briefly: one POST per keystroke (each
+  // with a fresh screenshot) lags behind fast typing / OTP entry.
+  var browserTypeQueue = "";
+  var browserTypeTimer = null;
+  function flushBrowserType() {
+    if (browserTypeTimer) { clearTimeout(browserTypeTimer); browserTypeTimer = null; }
+    if (!browserTypeQueue) return;
+    var text = browserTypeQueue;
+    browserTypeQueue = "";
     sendBrowserInput({ type: "type", text: text });
   }
-  browserTypeSend.addEventListener("click", sendBrowserType);
-  browserTypeInput.addEventListener("keydown", function (e) {
-    if (e.key === "Enter") { e.preventDefault(); sendBrowserType(); }
-  });
-  browserKeyEnter.addEventListener("click", function () {
-    sendBrowserInput({ type: "key", key: "Enter" });
-  });
-
-  // The lightbox takes focus when it opens and returns focus to
-  // whoever opened it when it closes (click, or Escape via
-  // closeAllModals), so keyboard users are never stranded.
-  var lightboxReturnFocus = null;
-  function openLightbox() {
-    if (!liveShotObjectUrl) return;
-    lightboxReturnFocus = document.activeElement;
-    shotLightboxImg.src = liveShotObjectUrl;
-    shotLightbox.classList.remove("hidden");
-    shotLightbox.focus();
+  function queueBrowserType(ch) {
+    browserTypeQueue += ch;
+    if (browserTypeTimer) clearTimeout(browserTypeTimer);
+    browserTypeTimer = setTimeout(flushBrowserType, 120);
   }
-  function closeLightbox() {
-    if (shotLightbox.classList.contains("hidden")) return;
-    shotLightbox.classList.add("hidden");
-    if (lightboxReturnFocus && lightboxReturnFocus.focus) {
-      lightboxReturnFocus.focus();
-      lightboxReturnFocus = null;
-    }
+  if (browserOverlay) {
+    browserOverlay.setAttribute("tabindex", "-1");
+    browserOverlay.addEventListener("keydown", function (e) {
+      if (!browserControlled || !browserOverlayOpen) return;
+      var t = e.target;
+      if (t === browserAddr) return; // address bar handles its own keys
+      var tag = t && t.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (tag === "BUTTON" && (e.key === " " || e.key === "Enter")) return;
+      if ((e.ctrlKey || e.metaKey) && e.key && e.key.length === 1) {
+        e.preventDefault();
+        flushBrowserType();
+        sendBrowserInput({ type: "key", key: "Control+" + e.key.toUpperCase() });
+        return;
+      }
+      if (e.altKey) return;
+      if (BROWSER_NAMED_KEYS[e.key]) {
+        e.preventDefault();
+        flushBrowserType();
+        sendBrowserInput({ type: "key", key: BROWSER_NAMED_KEYS[e.key] });
+        return;
+      }
+      if (e.key && e.key.length === 1) {
+        e.preventDefault();
+        queueBrowserType(e.key);
+      }
+    });
+    browserOverlay.addEventListener("paste", function (e) {
+      if (!browserControlled || e.target === browserAddr) return;
+      var text = e.clipboardData && e.clipboardData.getData("text");
+      if (text) {
+        e.preventDefault();
+        sendBrowserInput({ type: "type", text: text });
+      }
+    });
   }
-  shotLightbox.addEventListener("click", function () {
-    closeLightbox();
-  });
 
   startBrowserPolling();
 
@@ -1915,11 +2451,6 @@
     checkMessagingPending();
     // The chat's title/order may have changed — refresh the list.
     loadConversations();
-    // A re-rendered reply drops the find marks — re-run the search
-    // when the find bar is open so matches stay highlighted.
-    if (findBar && !findBar.classList.contains("hidden") && findInput.value.trim()) {
-      runFind(findInput.value.trim());
-    }
   }
 
   // ---- Streaming reply rendering ----
@@ -2084,6 +2615,9 @@
       body: JSON.stringify({
         message: text,
         conversation_id: currentConversationId,
+        // Fresh new chat (first open / New chat): the server creates
+        // it on this first message instead of using the last old chat.
+        new_conversation: currentConversationId === null,
       }),
     })
       .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
@@ -2094,6 +2628,7 @@
           return;
         }
         if (res.d.conversation_id) currentConversationId = res.d.conversation_id;
+        loadConversations(); // a fresh chat now exists in history
         currentTaskId = res.d.task_id;
         syncBrowserStopBtn();
         startPolling();
@@ -2105,148 +2640,10 @@
       });
   }
 
-  // ---- In-chat search (find in this chat) ----
-  // Type in the find bar; every match in the open chat's bubbles is
-  // wrapped in a <mark class="find-hit"> (text nodes only — the
-  // buttons and markup are never touched). Enter jumps to the next
-  // match, Shift+Enter back, Esc closes and unwraps everything.
-  // Marks are transient: a re-rendered bubble (task finish) drops
-  // them, and finishTaskUI re-runs the search when the bar is open.
-  var findMatches = [];
-  var findCurrent = -1;
-  var findTimer = null;
-
-  function collectTextNodes(el, out) {
-    var child = el.firstChild;
-    while (child) {
-      var next = child.nextSibling;
-      if (child.nodeType === 3) {
-        out.push(child);
-      } else if (child.nodeType === 1 && child.tagName !== "MARK") {
-        collectTextNodes(child, out);
-      }
-      child = next;
-    }
-  }
-
-  function wrapTextNodeMatches(node, queryLower) {
-    var remaining = node.nodeValue;
-    var remainingLower = remaining.toLowerCase();
-    if (remainingLower.indexOf(queryLower) === -1) return [];
-    var marks = [];
-    var frag = document.createDocumentFragment();
-    var parent = node.parentNode;
-    while (true) {
-      var i = remainingLower.indexOf(queryLower);
-      if (i === -1) {
-        frag.appendChild(document.createTextNode(remaining));
-        break;
-      }
-      if (i > 0) frag.appendChild(document.createTextNode(remaining.slice(0, i)));
-      var mark = document.createElement("mark");
-      mark.className = "find-hit";
-      mark.textContent = remaining.slice(i, i + queryLower.length);
-      frag.appendChild(mark);
-      marks.push(mark);
-      remaining = remaining.slice(i + queryLower.length);
-      remainingLower = remaining.toLowerCase();
-    }
-    parent.replaceChild(frag, node);
-    return marks;
-  }
-
-  function clearFindMarks() {
-    var marks = messagesEl.querySelectorAll("mark.find-hit");
-    marks.forEach(function (m) {
-      var parent = m.parentNode;
-      if (parent) {
-        parent.replaceChild(document.createTextNode(m.textContent), m);
-        parent.normalize();
-      }
-    });
-    findMatches = [];
-    findCurrent = -1;
-  }
-
-  function updateFindCount() {
-    if (!findInput.value.trim()) { findCount.textContent = ""; return; }
-    if (!findMatches.length) { findCount.textContent = "No matches"; return; }
-    findCount.textContent = (findCurrent + 1) + " of " + findMatches.length;
-  }
-
-  function highlightFindCurrent(scroll) {
-    findMatches.forEach(function (m, i) {
-      m.classList.toggle("find-current", i === findCurrent);
-    });
-    if (scroll && findCurrent >= 0 && findMatches[findCurrent]) {
-      findMatches[findCurrent].scrollIntoView({ block: "center" });
-    }
-    updateFindCount();
-  }
-
-  function runFind(query) {
-    clearFindMarks();
-    query = (query || "").trim();
-    if (!query) { findCount.textContent = ""; return; }
-    var lower = query.toLowerCase();
-    var bubbles = messagesEl.querySelectorAll(".bubble");
-    bubbles.forEach(function (bubble) {
-      var nodes = [];
-      collectTextNodes(bubble, nodes);
-      nodes.forEach(function (node) {
-        wrapTextNodeMatches(node, lower).forEach(function (m) {
-          findMatches.push(m);
-        });
-      });
-    });
-    findCurrent = findMatches.length ? 0 : -1;
-    highlightFindCurrent(true);
-  }
-
-  function stepFind(dir) {
-    if (!findMatches.length) return;
-    findCurrent = (findCurrent + dir + findMatches.length) % findMatches.length;
-    highlightFindCurrent(true);
-  }
-
-  function openFind() {
-    findBar.classList.remove("hidden");
-    findInput.focus();
-    if (findInput.value.trim()) runFind(findInput.value.trim());
-  }
-
-  function closeFind() {
-    findBar.classList.add("hidden");
-    clearFindMarks();
-    findInput.value = "";
-    findCount.textContent = "";
-    inputEl.focus();
-  }
-
-  if (findBtn) findBtn.addEventListener("click", openFind);
-  if (findClose) findClose.addEventListener("click", closeFind);
-  if (findNext) findNext.addEventListener("click", function () { stepFind(1); });
-  if (findPrev) findPrev.addEventListener("click", function () { stepFind(-1); });
-  if (findInput) {
-    findInput.addEventListener("input", function () {
-      if (findTimer) clearTimeout(findTimer);
-      findTimer = setTimeout(function () { runFind(findInput.value); }, 200);
-    });
-    findInput.addEventListener("keydown", function (e) {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        stepFind(e.shiftKey ? -1 : 1);
-      } else if (e.key === "Escape") {
-        e.preventDefault();
-        closeFind();
-      }
-    });
-  }
-
   // ---- Side chats (conversations) ----
-  // Each chat has its own transcript on the server, so closing the app
-  // and reopening it shows the same chat (v0.9), and the Chats list
-  // switches between separate conversations. The static welcome
+  // Each chat has its own transcript on the server. Opening the app
+  // starts a fresh new chat; the Chats list switches between the
+  // saved conversations. The static welcome
   // bubble stays on top; restored messages render below it, oldest
   // first. Agent replies get a working speaker button, just like
   // fresh ones. Error replies keep their red bubble (the server saves
@@ -2254,8 +2651,6 @@
   // the reply always lands in the chat it was sent from.
   var TRASH_ICON = '<svg class="btn-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M5.2 6.4 H18.8 M9.2 6.4 V4.6 a1.4 1.4 0 0 1 1.4 -1.4 h2.8 a1.4 1.4 0 0 1 1.4 1.4 V6.4 M6.6 6.4 L7.4 19.2 a1.6 1.6 0 0 0 1.6 1.4 h6 a1.6 1.6 0 0 0 1.6 -1.4 L17.4 6.4 M10 10.2 V16.6 M14 10.2 V16.6" fill="none" stroke="url(#voiceGrad)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   var PENCIL_ICON = '<svg class="btn-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M16.8 4.2 a1.9 1.9 0 0 1 2.7 0 l.3.3 a1.9 1.9 0 0 1 0 2.7 L8.6 18.4 L3.6 19.6 L4.8 14.6 Z M14.9 6.1 L17.9 9.1" fill="none" stroke="url(#voiceGrad)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-  // Pin marker for the chats list (custom map-pin glyph, same gradient).
-  var PIN_SVG = '<svg class="btn-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 21.5 C12 21.5 5.5 15.4 5.5 10.2 a6.5 6.5 0 0 1 13 0 C18.5 15.4 12 21.5 12 21.5 Z" fill="none" stroke="url(#voiceGrad)" stroke-width="1.8" stroke-linejoin="round"/><circle cx="12" cy="10" r="2.3" fill="url(#voiceGrad)"/></svg>';
 
   function clearChatBubbles() {
     // Keep the static welcome bubble (first child); drop the rest.
@@ -2328,52 +2723,6 @@
       "-" + pad(d.getHours()) + pad(d.getMinutes());
   }
 
-  function exportChat() {
-    if (!exportChatBtn || exportChatBtn.disabled) return;
-    exportChatBtn.disabled = true;
-    var url = "/chat/history" +
-      (currentConversationId ? "?conversation_id=" + currentConversationId : "");
-    apiFetch(url)
-      .then(function (r) { return r.json(); })
-      .then(function (d) {
-        var messages = ((d && d.messages) || []).filter(function (m) {
-          return m.role === "user" || m.role === "agent";
-        });
-        if (!messages.length) {
-          showToast("Nothing to export yet — send a message first.", true);
-          return;
-        }
-        var title = "New chat";
-        conversations.forEach(function (c) {
-          if (c.id === (d.conversation_id || currentConversationId) && c.title) {
-            title = c.title;
-          }
-        });
-        // Plain text, one "Role (HH:MM): text" line per message —
-        // opens anywhere, pastes anywhere.
-        var lines = ["Linda chat — " + title,
-          "Exported on " + new Date().toLocaleString() + ".", ""];
-        messages.forEach(function (m) {
-          var who = m.role === "user" ? "You" : "Linda";
-          var when = m.created_at ? " (" + formatMsgTime(m.created_at) + ")" : "";
-          lines.push(who + when + ": " + String(m.text || ""), "");
-        });
-        var blob = new Blob([lines.join("\n")], { type: "text/plain" });
-        var a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
-        a.download = "linda-chat-" + exportFileStamp(new Date()) + ".txt";
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
-        showToast("Chat exported as .txt");
-      })
-      .catch(function () {
-        showToast("Couldn't export the chat — try again.", true);
-      })
-      .then(function () { exportChatBtn.disabled = false; });
-  }
-
   function formatChatDate(iso) {
     try {
       var d = new Date(iso);
@@ -2391,15 +2740,10 @@
           : "No chats yet — start a new one.") + "</p>";
       return;
     }
-    // Pinned chats stay on top (the server also returns them first;
-    // the client sort keeps it true even if the server order changes).
-    var ordered = conversations.slice().sort(function (a, b) {
-      return (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
-    });
-    ordered.forEach(function (c) {
+    // Most recently active first, exactly as the server returns them.
+    conversations.forEach(function (c) {
       var row = document.createElement("div");
-      row.className = "chat-item" + (c.id === currentConversationId ? " active" : "") +
-        (c.pinned ? " pinned" : "");
+      row.className = "chat-item" + (c.id === currentConversationId ? " active" : "");
       var main = document.createElement("button");
       main.type = "button";
       main.className = "chat-item-main";
@@ -2408,16 +2752,6 @@
         '<span class="chat-item-meta">' + escapeHtml(formatChatDate(c.updated_at)) +
         (c.message_count ? " · " + c.message_count + " messages" : "") + "</span>";
       main.addEventListener("click", function () { openConversation(c.id); });
-      var pin = document.createElement("button");
-      pin.type = "button";
-      pin.className = "chat-pin-btn" + (c.pinned ? " active" : "");
-      pin.title = c.pinned ? "Unpin chat" : "Pin chat";
-      pin.setAttribute("aria-label", c.pinned ? "Unpin chat" : "Pin chat");
-      pin.innerHTML = PIN_SVG;
-      pin.addEventListener("click", function (ev) {
-        ev.stopPropagation();
-        togglePinConversation(c.id, !c.pinned);
-      });
       var ren = document.createElement("button");
       ren.type = "button";
       ren.className = "chat-rename-btn";
@@ -2426,7 +2760,7 @@
       ren.innerHTML = PENCIL_ICON;
       ren.addEventListener("click", function (ev) {
         ev.stopPropagation();
-        renameConversation(c.id, c.title);
+        startInlineRename(row, c);
       });
       var del = document.createElement("button");
       del.type = "button";
@@ -2439,28 +2773,10 @@
         deleteConversation(c.id, c.title);
       });
       row.appendChild(main);
-      row.appendChild(pin);
       row.appendChild(ren);
       row.appendChild(del);
       chatsList.appendChild(row);
     });
-  }
-
-  // ---- Pinned chats ----
-  // POST /conversations/{id}/pin {"pinned": true|false} -> 200 {"pinned": bool}.
-  // If the endpoint is not there yet (parallel build), the row just
-  // stays as it is and the user gets a toast — nothing breaks.
-  function togglePinConversation(id, pinned) {
-    apiFetch("/conversations/" + id + "/pin", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pinned: !!pinned }),
-    })
-      .then(function (r) { if (!r.ok) throw new Error("pin"); return r.json(); })
-      .then(function () { return loadConversations(); })
-      .catch(function () {
-        showToast("Couldn't pin the chat — try again.", true);
-      });
   }
 
   function loadConversations() {
@@ -2511,38 +2827,83 @@
     inputEl.focus();
   }
 
+  // Open a fresh, empty new chat. Nothing is created on the server
+  // yet — the chat is created by its first message (sendMessage sets
+  // new_conversation), so opening the app or tapping New chat never
+  // litters history with empty chats. Old chats stay in history.
+  function openFreshChat() {
+    saveDraftNow(); // keep the old chat's draft under its own id
+    if (editingMsg) { editingMsg = null; editHint.classList.add("hidden"); }
+    currentConversationId = null;
+    chatHistoryGen++; // drop any in-flight history load
+    clearChatBubbles();
+    inputEl.value = readDraft(); // draft typed in a fresh chat
+    autosizeComposer();
+    renderChatsList();
+    inputEl.focus();
+  }
+
   function newConversation() {
     if (currentTaskId) {
       showToast("Wait for the current task to finish, or stop it first.", true);
       return;
     }
-    apiFetch("/conversations", { method: "POST" })
-      .then(function (r) { return r.json(); })
-      .then(function (d) {
-        return loadConversations().then(function () {
-          openConversation(d.id);
-        });
-      })
-      .catch(function () {
-        showToast("Couldn't create a new chat — is the server running?", true);
-      });
+    closeModal(chatsModal);
+    openFreshChat();
   }
 
-  function renameConversation(id, title) {
-    var next = window.prompt("Rename chat:", title || "New chat");
-    if (next === null) return; // cancelled
-    next = next.trim();
-    if (!next || next === (title || "New chat")) return;
-    apiFetch("/conversations/" + id, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: next }),
-    })
-      .then(function (r) { return r.json(); })
-      .then(function () { return loadConversations(); })
-      .catch(function () {
-        showToast("Couldn't rename the chat — try again.", true);
-      });
+  // Rename inline in the list: the row turns into a text field with
+  // Save / Cancel (Enter saves, Escape cancels) — no browser prompt.
+  function startInlineRename(row, c) {
+    if (row.querySelector(".chat-rename-form")) return;
+    var form = document.createElement("div");
+    form.className = "chat-rename-form";
+    var input = document.createElement("input");
+    input.type = "text";
+    input.className = "chat-rename-input";
+    input.value = c.title || "New chat";
+    input.maxLength = 120;
+    input.setAttribute("aria-label", "New chat title");
+    var save = document.createElement("button");
+    save.type = "button";
+    save.className = "btn chat-rename-save";
+    save.textContent = "Save";
+    var cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "btn chat-rename-cancel";
+    cancel.textContent = "Cancel";
+    form.appendChild(input);
+    form.appendChild(save);
+    form.appendChild(cancel);
+    Array.prototype.forEach.call(row.children, function (el) {
+      el.classList.add("hidden");
+    });
+    row.appendChild(form);
+    input.focus();
+    input.select();
+    function done() { renderChatsList(); }
+    function commit() {
+      var next = input.value.trim();
+      if (!next || next === (c.title || "New chat")) { done(); return; }
+      save.disabled = true;
+      apiFetch("/conversations/" + c.id, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: next }),
+      })
+        .then(function (r) { if (!r.ok) throw new Error("rename"); return r.json(); })
+        .then(function () { return loadConversations(); })
+        .catch(function () {
+          showToast("Couldn't rename the chat — try again.", true);
+          done();
+        });
+    }
+    save.addEventListener("click", commit);
+    cancel.addEventListener("click", done);
+    input.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") { e.preventDefault(); commit(); }
+      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(); }
+    });
   }
 
   function deleteConversation(id, title) {
@@ -2556,11 +2917,9 @@
       .then(function () { return loadConversations(); })
       .then(function () {
         if (id === currentConversationId) {
-          if (conversations.length) {
-            openConversation(conversations[0].id);
-          } else {
-            newConversation();
-          }
+          // Deleted the open chat — land on a fresh new chat, not
+          // on some old one.
+          openFreshChat();
         } else {
           renderChatsList();
         }
@@ -2571,16 +2930,12 @@
   }
 
   function initConversations() {
-    loadConversations().then(function () {
-      if (conversations.length) {
-        currentConversationId = conversations[0].id;
-        renderChatsList();
-        loadChatHistory(currentConversationId);
-      } else {
-        // First run ever — the server creates the first chat on demand.
-        loadChatHistory(null).then(loadConversations);
-      }
-    });
+    // First open always starts a fresh new chat — the last old chat
+    // is NOT reopened. Old chats stay untouched in history; the
+    // fresh chat is created server-side by its first message.
+    currentConversationId = null;
+    loadConversations();
+    restoreDraft();
   }
 
   chatsBtn.addEventListener("click", function () {
@@ -2593,7 +2948,6 @@
   chatsClose.addEventListener("click", function () { closeModal(chatsModal); });
   newChatBtn.addEventListener("click", newConversation);
   newChatBtn2.addEventListener("click", newConversation);
-  if (exportChatBtn) exportChatBtn.addEventListener("click", exportChat);
 
   // ---- Draft auto-save (per open chat) ----
   // The composer text is saved to localStorage as the user types
@@ -2912,7 +3266,7 @@
     },
     {
       title: "2. Browser — live",
-      text: "When Linda opens a website, it shows right here in the chat. Open browser enlarges it, Take control lets you click and type in the page yourself, and Stop task stops the work. The Bookmark button saves the page for later."
+      text: "When Linda opens a website, the browser fills the screen with tabs and an address bar, just like a real browser. Take control lets you click and type in the page yourself; minimize (top corner) returns to chat while it keeps running, and Stop task stops the work."
     },
     {
       title: "3. Connections",
@@ -3062,7 +3416,7 @@
         showToast("Backup restored");
         loadConversations();
         clearChatBubbles();
-        loadChatHistory(currentConversationId);
+        if (currentConversationId) loadChatHistory(currentConversationId);
       })
       .catch(function (err) {
         backupMsg(err.message || "Couldn't restore the backup.", true);
@@ -3079,108 +3433,6 @@
       restoreBackupFile(file);
     });
   }
-
-  // ---- Browser bookmarks ----
-  // The Bookmark button saves the page currently open in the panel
-  // (POST /browser/bookmarks — same URL twice just updates the title).
-  // The list below the panel controls reopens a page in the agent
-  // browser (POST /browser/open) or deletes it. Loaded once at
-  // startup and after every save/delete/open.
-  function renderBookmarks(bookmarks) {
-    if (!bookmarksList) return;
-    bookmarksList.innerHTML = "";
-    if (!bookmarks || !bookmarks.length) {
-      bookmarksList.classList.add("hidden");
-      return;
-    }
-    bookmarksList.classList.remove("hidden");
-    var head = document.createElement("div");
-    head.className = "bookmarks-head";
-    head.textContent = "Saved pages";
-    bookmarksList.appendChild(head);
-    bookmarks.forEach(function (b) {
-      var row = document.createElement("div");
-      row.className = "bookmark-row";
-      var open = document.createElement("button");
-      open.type = "button";
-      open.className = "bookmark-open";
-      open.title = b.url;
-      open.textContent = b.title || b.url;
-      open.addEventListener("click", function () { openBookmark(b); });
-      var del = document.createElement("button");
-      del.type = "button";
-      del.className = "bookmark-del";
-      del.title = "Remove bookmark";
-      del.setAttribute("aria-label", "Remove bookmark");
-      del.textContent = "×";
-      del.addEventListener("click", function () { deleteBookmark(b.id); });
-      row.appendChild(open);
-      row.appendChild(del);
-      bookmarksList.appendChild(row);
-    });
-  }
-
-  function loadBookmarks() {
-    if (!bookmarksList) return;
-    apiFetch("/browser/bookmarks")
-      .then(function (r) { return r.json(); })
-      .then(function (d) { renderBookmarks((d && d.bookmarks) || []); })
-      .catch(function () { /* bookmarks are a bonus, never a crash */ });
-  }
-
-  function openBookmark(b) {
-    apiFetch("/browser/open", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: b.url }),
-    })
-      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
-      .then(function (res) {
-        if (!res.ok) throw new Error((res.d && res.d.detail) || "Couldn't open that page.");
-        if (res.d.state) applyBrowserState(res.d.state);
-        refreshBrowserFrame();
-        showToast("Opened " + (b.title || b.url));
-      })
-      .catch(function (err) {
-        showToast(err.message || "Couldn't open that page.", true);
-      });
-  }
-
-  function deleteBookmark(id) {
-    apiFetch("/browser/bookmarks/" + id, { method: "DELETE" })
-      .then(function (r) { if (!r.ok) throw new Error("delete"); return r.json(); })
-      .then(function () { loadBookmarks(); })
-      .catch(function () {
-        showToast("Couldn't remove the bookmark.", true);
-      });
-  }
-
-  if (browserBookmarkBtn) browserBookmarkBtn.addEventListener("click", function () {
-    var url = browserLiveUrl ? browserLiveUrl.textContent.trim() : "";
-    if (!url) {
-      showToast("No page is open to bookmark yet.", true);
-      return;
-    }
-    var title = "";
-    try {
-      var u = new URL(url);
-      title = u.hostname + u.pathname;
-    } catch (e) { title = url; }
-    apiFetch("/browser/bookmarks", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: url, title: title }),
-    })
-      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
-      .then(function (res) {
-        if (!res.ok) throw new Error((res.d && res.d.detail) || "Couldn't save the bookmark.");
-        showToast("Bookmarked");
-        loadBookmarks();
-      })
-      .catch(function (err) {
-        showToast(err.message || "Couldn't save the bookmark.", true);
-      });
-  });
 
   // ---- PWA: install prompt + splash screen ----
   // beforeinstallprompt is stashed; the "Install app" button in
@@ -3232,9 +3484,8 @@
   loadFontSize(); // apply the saved text size (same, no flash)
   startHealthPolling();
   loadHealth(true); // Auto-show the Status panel on first run if broken.
-  initConversations(); // side chats: open the most recent chat + its history.
+  initConversations(); // first open: fresh new chat, old ones in history.
   checkMessagingPending(); // Show the secure box if a setup is waiting.
-  loadBookmarks(); // Saved browser pages under the panel controls.
   // First run ever: show the welcome tour once the app has settled
   // (the splash is gone by then); never again unless asked from Help.
   // It waits for the health check to settle GREEN and for no other
