@@ -138,7 +138,6 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   int _tab = 0;
-  final List<int> _tabVisits = [0, 0, 0, 0];
   bool _online = false;
   String _providerLabel = 'Gemini'; // active brain, from /health
   Timer? _healthTimer;
@@ -237,20 +236,21 @@ class _HomeScreenState extends State<HomeScreen> {
                 ],
               ),
             ),
-            Container(
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 350),
+              curve: Curves.easeOut,
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
               decoration: BoxDecoration(
                 color: _online
-                    ? (dark
-                        ? const Color(0xFF14532D)
-                        : const Color(0xFFD1FAE5))
+                    ? const Color(0xFFDCFCE7)
                     : LindaTheme.glassStrongFor(context),
                 borderRadius: BorderRadius.circular(999),
                 border: Border.all(
                   color: _online
-                      ? LindaTheme.goldSoft
+                      ? const Color(0xFFBBF7D0)
                       : LindaTheme.borderFor(context),
                 ),
+                boxShadow: LindaTheme.glassShadow(context),
               ),
               child: Text(
                 _online ? '● Ready' : '● Offline',
@@ -274,7 +274,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 onAuthError: _onAuthError,
                 fontSize: widget.fontSize,
               ),
-              TasksScreen(api: widget.api, refreshToken: _tabVisits[1]),
+              TasksScreen(api: widget.api),
               SettingsScreen(
                 api: widget.api,
                 config: widget.config,
@@ -289,21 +289,27 @@ class _HomeScreenState extends State<HomeScreen> {
                 },
                 onOpenChat: () => setState(() => _tab = 0),
               ),
-              StatusScreen(api: widget.api, refreshToken: _tabVisits[3]),
+              StatusScreen(api: widget.api),
             ],
           ),
         ),
       ),
       bottomNavigationBar: BottomNavigationBar(
         currentIndex: _tab,
-        onTap: (i) => setState(() {
-          _tab = i;
-          _tabVisits[i]++;
-        }),
+        onTap: (i) => setState(() => _tab = i),
         type: BottomNavigationBarType.fixed,
+        elevation: 12,
+        selectedLabelStyle: const TextStyle(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w700,
+        ),
+        unselectedLabelStyle: const TextStyle(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w500,
+        ),
         backgroundColor: dark
-            ? const Color(0xE603130E)
-            : const Color(0xF2FFFDF5),
+            ? const Color(0xE61E2748)
+            : Colors.white.withValues(alpha: 0.85),
         selectedItemColor: LindaTheme.accent,
         unselectedItemColor: LindaTheme.mutedFor(context),
         // Custom hand-drawn tab icons (v0.5): the selected tab shows
@@ -368,9 +374,9 @@ class _WelcomeTourDialogState extends State<_WelcomeTourDialog> {
     (
       '2. Browser — live',
       'When Linda opens a website, it shows right here in the chat. '
-          'Open browser enlarges it, Take control lets you tap and '
-          'type in the page yourself, and Bookmark saves the page '
-          'for later.',
+          'Open browser makes it full screen with tabs and an address '
+          'bar; Take control lets you tap and type directly in the '
+          'page, and Give back to Linda returns it.',
     ),
     (
       '3. Connections',
@@ -378,10 +384,10 @@ class _WelcomeTourDialogState extends State<_WelcomeTourDialog> {
           'what is connected right now, and how to connect the rest.',
     ),
     (
-      '4. Settings & backup',
-      'Settings holds the brain provider + key, model, dark mode, text size and '
-          'notifications. Backup & restore (in the web app) downloads '
-          'one file with all your chats.',
+      '4. Settings',
+      'Settings holds the brain provider + key, model, dark mode, '
+          'text size and notifications. Your saved key stays masked '
+          'until you tap View.',
     ),
   ];
 
@@ -407,12 +413,14 @@ class _WelcomeTourDialogState extends State<_WelcomeTourDialog> {
           Row(
             children: [
               for (var i = 0; i < _steps.length; i++)
-                Container(
-                  width: 8,
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 250),
+                  curve: Curves.easeOut,
+                  width: i == _step ? 20 : 8,
                   height: 8,
                   margin: const EdgeInsets.only(right: 6),
                   decoration: BoxDecoration(
-                    shape: BoxShape.circle,
+                    borderRadius: BorderRadius.circular(999),
                     color: i == _step
                         ? LindaTheme.accent
                         : LindaTheme.accent.withValues(alpha: 0.3),

@@ -49,13 +49,53 @@ class TaskStep {
   final String? shot;
 }
 
+/// One tab in the in-chat browser (GET /browser/state -> tabs[]).
+/// The server may send the id as a number or a string; it is kept
+/// verbatim in [rawId] so switch/close echo it back in the same
+/// shape the server issued.
+class BrowserTab {
+  BrowserTab({
+    required this.rawId,
+    required this.url,
+    required this.title,
+    required this.active,
+  });
+
+  factory BrowserTab.fromJson(Map<String, dynamic> j) {
+    return BrowserTab(
+      rawId: j['id'],
+      url: (j['url'] as String?) ?? '',
+      title: (j['title'] as String?) ?? '',
+      active: j['active'] == true,
+    );
+  }
+
+  final Object? rawId;
+  final String url;
+  final String title;
+  final bool active;
+
+  String get id => rawId?.toString() ?? '';
+
+  /// What the tab bar shows: page title, else host, else "New tab".
+  String get label {
+    if (title.trim().isNotEmpty) return title.trim();
+    final host = Uri.tryParse(url)?.host ?? '';
+    return host.isNotEmpty ? host : 'New tab';
+  }
+}
+
 /// State of the in-chat browser panel (GET /browser/state).
+/// Newer servers also send tabs[] + active_tab; older ones omit
+/// them, and the panel simply shows no tab bar.
 class BrowserState {
   BrowserState({
     required this.open,
     required this.url,
     required this.title,
     required this.userControlled,
+    this.tabs = const [],
+    this.activeTabId,
   });
 
   factory BrowserState.fromJson(Map<String, dynamic> j) {
@@ -64,6 +104,11 @@ class BrowserState {
       url: (j['url'] as String?) ?? '',
       title: (j['title'] as String?) ?? '',
       userControlled: j['user_controlled'] == true,
+      tabs: ((j['tabs'] as List?) ?? [])
+          .whereType<Map<String, dynamic>>()
+          .map(BrowserTab.fromJson)
+          .toList(),
+      activeTabId: j['active_tab']?.toString(),
     );
   }
 
@@ -71,6 +116,8 @@ class BrowserState {
   final String url;
   final String title;
   final bool userControlled;
+  final List<BrowserTab> tabs;
+  final String? activeTabId;
 }
 
 class PendingApproval {
@@ -111,7 +158,6 @@ class Conversation {
     required this.createdAt,
     required this.updatedAt,
     required this.messageCount,
-    required this.pinned,
   });
 
   factory Conversation.fromJson(Map<String, dynamic> j) {
@@ -121,8 +167,6 @@ class Conversation {
       createdAt: (j['created_at'] as String?) ?? '',
       updatedAt: (j['updated_at'] as String?) ?? '',
       messageCount: (j['message_count'] as num?)?.toInt() ?? 0,
-      // Server sends 0/1 (older servers omit it entirely).
-      pinned: j['pinned'] == 1 || j['pinned'] == true,
     );
   }
 
@@ -131,7 +175,6 @@ class Conversation {
   final String createdAt;
   final String updatedAt;
   final int messageCount;
-  final bool pinned;
 }
 
 class LindaTask {
@@ -261,30 +304,6 @@ class TaskHistoryEntry {
   final String createdAt;
 }
 
-/// One saved browser page (GET /browser/bookmarks).
-class Bookmark {
-  Bookmark({
-    required this.id,
-    required this.title,
-    required this.url,
-    required this.createdAt,
-  });
-
-  factory Bookmark.fromJson(Map<String, dynamic> j) {
-    return Bookmark(
-      id: (j['id'] as num?)?.toInt() ?? 0,
-      title: (j['title'] as String?) ?? '',
-      url: (j['url'] as String?) ?? '',
-      createdAt: (j['created_at'] as String?) ?? '',
-    );
-  }
-
-  final int id;
-  final String title;
-  final String url;
-  final String createdAt;
-}
-
 class HealthCheck {
   HealthCheck({
     required this.id,
@@ -361,18 +380,21 @@ class AppSettings {
     final provider = (j['provider'] as String?) ?? 'gemini';
     // Per-provider fields ("groq_key_set", ...); older servers only
     // send the gemini_* fields, so fall back to those.
-    final keySet = (j['${provider}_key_set'] as bool?)
-        ?? (j['key_set'] as bool?)
-        ?? (j['gemini_key_set'] as bool?)
-        ?? false;
-    final keyMasked = (j['${provider}_key_masked'] as String?)
-        ?? (j['key_masked'] as String?)
-        ?? (j['gemini_api_key_masked'] as String?)
-        ?? '';
-    final model = (j['model'] as String?)
-        ?? (j['${provider}_model'] as String?)
-        ?? (j['gemini_model'] as String?)
-        ?? '';
+    final keySet =
+        (j['${provider}_key_set'] as bool?) ??
+        (j['key_set'] as bool?) ??
+        (j['gemini_key_set'] as bool?) ??
+        false;
+    final keyMasked =
+        (j['${provider}_key_masked'] as String?) ??
+        (j['key_masked'] as String?) ??
+        (j['gemini_api_key_masked'] as String?) ??
+        '';
+    final model =
+        (j['model'] as String?) ??
+        (j['${provider}_model'] as String?) ??
+        (j['gemini_model'] as String?) ??
+        '';
     // Per-provider state, so the Settings screen can switch providers
     // without another round-trip (older servers send gemini_* only).
     const ids = ['gemini', 'groq', 'openrouter', 'anthropic', 'openai'];
@@ -382,12 +404,12 @@ class AppSettings {
     };
     final providerKeyMasked = <String, String>{
       for (final id in ids)
-        id: (j['${id}_key_masked'] as String?)
-            ?? (id == 'gemini' ? keyMasked : ''),
+        id:
+            (j['${id}_key_masked'] as String?) ??
+            (id == 'gemini' ? keyMasked : ''),
     };
     final providerModels = <String, String>{
-      for (final id in ids)
-        id: (j['${id}_model'] as String?) ?? '',
+      for (final id in ids) id: (j['${id}_model'] as String?) ?? '',
     };
     return AppSettings(
       provider: provider,
@@ -403,7 +425,7 @@ class AppSettings {
       geminiKeyMasked: (j['gemini_api_key_masked'] as String?) ?? '',
       approvalMode: (j['approval_mode'] as String?) ?? 'auto',
       browserHeadless: (j['browser_headless'] as bool?) ?? false,
-      maxAgentSteps: (j['max_agent_steps'] as num?)?.toInt() ?? 30,
+      maxAgentSteps: (j['max_agent_steps'] as num?)?.toInt() ?? 15,
     );
   }
 
@@ -436,9 +458,7 @@ class MessagingPending {
   factory MessagingPending.fromJson(Map<String, dynamic> j) {
     return MessagingPending(
       platform: (j['platform'] as String?) ?? '',
-      fields: ((j['fields'] as List?) ?? [])
-          .map((f) => f.toString())
-          .toList(),
+      fields: ((j['fields'] as List?) ?? []).map((f) => f.toString()).toList(),
     );
   }
 
@@ -537,8 +557,11 @@ class ApiClient {
     }
   }
 
-  /// Forward one panel interaction (click/type/key/scroll) into the
-  /// page. Only honoured while the user has control.
+  /// Forward one panel interaction into the page. Types: click
+  /// (x/y), type (text), key (key), scroll (dy), navigate (text =
+  /// address), back, forward, reload, new_tab (optional text =
+  /// address), close_tab / switch_tab (tab_id). Only honoured while
+  /// the user has control.
   Future<BrowserState?> browserInput(Map<String, dynamic> input) async {
     try {
       final data = await _post('/browser/input', input);
@@ -564,18 +587,7 @@ class ApiClient {
 
   dynamic _decode(http.Response resp) {
     final body = resp.body.isEmpty ? '{}' : resp.body;
-    dynamic data;
-    try {
-      data = jsonDecode(body);
-    } on FormatException {
-      if (resp.statusCode >= 400) {
-        throw ApiException(
-          'Server error (${resp.statusCode}).',
-          statusCode: resp.statusCode,
-        );
-      }
-      throw ApiException('The server sent an unreadable reply.');
-    }
+    final data = jsonDecode(body);
     if (resp.statusCode >= 400) {
       final detail = (data is Map && data['detail'] is String)
           ? data['detail'] as String
@@ -637,6 +649,22 @@ class ApiClient {
     }
   }
 
+  Future<dynamic> _patch(String path, Map<String, dynamic> body) async {
+    try {
+      final resp = await http
+          .patch(_uri(path), headers: _headers, body: jsonEncode(body))
+          .timeout(const Duration(seconds: 20));
+      return _decode(resp);
+    } on ApiException {
+      rethrow;
+    } catch (_) {
+      throw ApiException(
+        "Can't reach the server — is it running? "
+        'Check the Server URL in Settings.',
+      );
+    }
+  }
+
   Future<Map<String, dynamic>> getHealth() async {
     final data = await _get('/health');
     return data as Map<String, dynamic>;
@@ -659,8 +687,9 @@ class ApiClient {
 
   /// Save/update one fact; returns the refreshed list.
   Future<List<MemoryFact>> addMemory(String key, String value) async {
-    final data = await _post('/memory', {'key': key, 'value': value})
-        as Map<String, dynamic>;
+    final data =
+        await _post('/memory', {'key': key, 'value': value})
+            as Map<String, dynamic>;
     return ((data['memories'] as List?) ?? [])
         .map((m) => MemoryFact.fromJson(m as Map<String, dynamic>))
         .toList();
@@ -668,8 +697,9 @@ class ApiClient {
 
   /// Forget one fact; returns the refreshed list.
   Future<List<MemoryFact>> deleteMemory(String key) async {
-    final data = await _delete('/memory/${Uri.encodeComponent(key)}')
-        as Map<String, dynamic>;
+    final data =
+        await _delete('/memory/${Uri.encodeComponent(key)}')
+            as Map<String, dynamic>;
     return ((data['memories'] as List?) ?? [])
         .map((m) => MemoryFact.fromJson(m as Map<String, dynamic>))
         .toList();
@@ -695,22 +725,44 @@ class ApiClient {
   /// provider. Returns (ok, message) — a rejected key is a test
   /// result, not an exception.
   Future<(bool, String)> testProvider(String provider) async {
-    final data = await _post(
-      '/settings/test-provider',
-      {'provider': provider},
-    ) as Map<String, dynamic>;
+    final data =
+        await _post('/settings/test-provider', {'provider': provider})
+            as Map<String, dynamic>;
     return (
       (data['ok'] as bool?) ?? false,
       (data['message'] as String?) ?? 'Test finished.',
     );
   }
 
-  /// Start a task in a side chat. Returns (taskId, conversationId) —
-  /// the server resolves/creates the chat and echoes its id back.
-  Future<(String, int?)> startChat(String message, {int? conversationId}) async {
+  /// Settings "View" on a saved key: POST /settings/view-key
+  /// {provider} -> {provider, key}. Called ONLY on the user's
+  /// explicit tap; the returned key is shown on screen and never
+  /// stored or logged by the app. Throws ApiException on an older
+  /// server without this endpoint (the key then stays masked).
+  Future<String> viewProviderKey(String provider) async {
+    final data =
+        await _post('/settings/view-key', {'provider': provider})
+            as Map<String, dynamic>;
+    final key = (data['key'] as String?) ?? '';
+    if (key.isEmpty) {
+      throw ApiException('No saved key for this provider yet.');
+    }
+    return key;
+  }
+
+  /// Start a task in a side chat. Returns (taskId, conversationId).
+  /// With [newConversation] (fresh chat on first open / New chat) the
+  /// server creates that chat on this first message instead of using
+  /// the most recent old chat.
+  Future<(String, int?)> startChat(
+    String message, {
+    int? conversationId,
+    bool newConversation = false,
+  }) async {
     final data = await _post('/chat', {
       'message': message,
       'conversation_id': conversationId,
+      'new_conversation': newConversation,
     });
     final map = data as Map<String, dynamic>;
     final taskId = map['task_id'] as String?;
@@ -720,31 +772,35 @@ class ApiClient {
     return (taskId, (map['conversation_id'] as num?)?.toInt());
   }
 
-  /// All side chats, most recently active first — pinned chats on
-  /// top (the server orders them that way too; sorted here as well so
-  /// an older server that ignores pinning still shows pinned first).
+  /// All side chats, most recently active first (server order).
   Future<List<Conversation>> getConversations() async {
     final data = await _get('/conversations') as Map<String, dynamic>;
-    final convs = ((data['conversations'] as List?) ?? [])
+    return ((data['conversations'] as List?) ?? [])
         .map((c) => Conversation.fromJson(c as Map<String, dynamic>))
         .toList();
-    final order = <Conversation, int>{
-      for (var i = 0; i < convs.length; i++) convs[i]: i,
-    };
-    convs.sort((a, b) {
-      if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
-      return order[a]!.compareTo(order[b]!);
-    });
-    return convs;
   }
 
-  /// Pin (or unpin) a side chat. Returns the server's pinned state.
-  /// Throws ApiException (e.g. 404) on an older server without this
-  /// endpoint — the caller shows a snackbar instead of crashing.
-  Future<bool> pinConversation(int id, bool pinned) async {
-    final data = await _post('/conversations/$id/pin', {'pinned': pinned})
-        as Map<String, dynamic>;
-    return (data['pinned'] as bool?) ?? pinned;
+  /// Rename a side chat (PATCH /conversations/{id} {title}).
+  /// Returns the server's stored title. Throws ApiException on an
+  /// older server without this endpoint.
+  Future<String> renameConversation(int id, String title) async {
+    final data =
+        await _patch('/conversations/$id', {'title': title})
+            as Map<String, dynamic>;
+    return (data['title'] as String?) ?? title;
+  }
+
+  /// Search side chats by title OR message text
+  /// (GET /conversations/search?q=...). An empty query returns
+  /// every chat. Throws ApiException on an older server without
+  /// this endpoint — the caller falls back to filtering titles.
+  Future<List<Conversation>> searchConversations(String query) async {
+    final data =
+        await _get('/conversations/search?q=${Uri.encodeQueryComponent(query)}')
+            as Map<String, dynamic>;
+    return ((data['conversations'] as List?) ?? [])
+        .map((c) => Conversation.fromJson(c as Map<String, dynamic>))
+        .toList();
   }
 
   /// Cut a chat's transcript back to its first [keep] messages,
@@ -798,60 +854,15 @@ class ApiClient {
         .toList();
   }
 
-  /// Resume a stopped task from where it stopped (POST
-  /// /tasks/{id}/resume). Throws ApiException when the task can't
-  /// be resumed (not stopped, or unknown id).
-  Future<Map<String, dynamic>> resumeTask(String taskId) async {
-    final data = await _post('/tasks/$taskId/resume');
-    return Map<String, dynamic>.from(data as Map);
-  }
-
   /// Finished tasks from the saved log (GET /tasks/history) — the
   /// durable history for the Tasks tab's "Past tasks" section.
   /// Throws ApiException on an older server without this endpoint.
   Future<List<TaskHistoryEntry>> getTaskHistory({int limit = 50}) async {
-    final data = await _get('/tasks/history?limit=$limit')
-        as Map<String, dynamic>;
+    final data =
+        await _get('/tasks/history?limit=$limit') as Map<String, dynamic>;
     return ((data['tasks'] as List?) ?? [])
         .map((t) => TaskHistoryEntry.fromJson(t as Map<String, dynamic>))
         .toList();
-  }
-
-  /// Saved browser pages, newest first.
-  Future<List<Bookmark>> getBookmarks() async {
-    final data = await _get('/browser/bookmarks') as Map<String, dynamic>;
-    return ((data['bookmarks'] as List?) ?? [])
-        .map((b) => Bookmark.fromJson(b as Map<String, dynamic>))
-        .toList();
-  }
-
-  /// Save the current page as a bookmark (same URL twice just
-  /// updates the title — no duplicates). Returns the saved row.
-  Future<Bookmark> saveBookmark(String url, String title) async {
-    final data = await _post('/browser/bookmarks', {
-      'url': url,
-      'title': title,
-    });
-    return Bookmark.fromJson(data as Map<String, dynamic>);
-  }
-
-  /// Remove one saved bookmark.
-  Future<void> deleteBookmark(int id) async {
-    await _delete('/browser/bookmarks/$id');
-  }
-
-  /// Reopen a bookmarked page in the agent browser — it shows live
-  /// in the chat panel, like a page the agent opened itself.
-  /// Returns the fresh panel state, or null on any failure.
-  Future<BrowserState?> openBrowserUrl(String url) async {
-    try {
-      final data = await _post('/browser/open', {'url': url});
-      final state = (data as Map<String, dynamic>)['state'];
-      if (state is Map<String, dynamic>) return BrowserState.fromJson(state);
-      return null;
-    } catch (_) {
-      return null;
-    }
   }
 
   Future<void> approveTask(String taskId, bool approve) async {
