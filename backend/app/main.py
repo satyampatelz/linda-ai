@@ -16,6 +16,9 @@ API:
   POST /settings/test-provider  one tiny call — is the saved key valid
                                 for a provider? {"provider": "groq", ...}
   POST /settings/test-gemini    same check, Gemini only (kept for older clients)
+  POST /settings/view-key       {"provider"} -> the saved key in full
+                                (explicit Settings "View" tap only;
+                                GET /settings always stays masked)
   POST /chat        {"message"} start a task, returns {"task_id"}
   GET  /conversations           side chats, most recently active first
   GET  /conversations/search    side chats matching ?q= (title/messages)
@@ -31,15 +34,17 @@ API:
   GET  /tasks/history           finished tasks from the saved log
   GET  /backup/export           one JSON file: all chats + facts + tasks
   POST /backup/restore          import a backup (merge, or replace with confirm)
-  GET  /browser/bookmarks       saved browser pages
-  POST /browser/bookmarks       save the current page as a bookmark
-  DELETE /browser/bookmarks/{id}  remove a bookmark
-  POST /browser/open            open a URL in the agent browser
+  POST /browser/open            open a URL in the agent browser (active tab)
+  GET  /browser/shot            latest live screenshot of the active tab
   POST /tasks/{id}/approve {"approve": true|false}   (ask mode only)
   POST /tasks/{id}/stop         ask a running task to stop
-  GET  /browser/state           browser panel state (open/url/title/control)
+  GET  /browser/state           browser panel state (open/url/title/control
+                                + tabs [{id,url,title,active}] + active_tab)
   POST /browser/control         {"action": "take"|"release"} panel Take control
-  POST /browser/input           forward a panel click/type/key/scroll (control mode only)
+  POST /browser/input           forward a panel interaction (control mode
+                                only): click/type/key/scroll, navigate
+                                (address bar), back/forward/reload,
+                                new_tab, close_tab/switch_tab {"tab_id"}
   POST /browser/stop            panel "Stop task" — stop the running task
   GET  /memory                  saved facts ("What Linda remembers about you")
   POST /memory                  save/update one fact {"key", "value"}
@@ -70,7 +75,6 @@ import re
 import secrets
 import threading
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -257,6 +261,10 @@ class ChatRequest(BaseModel):
     # Which side chat this message belongs to. Optional for older
     # clients — the server falls back to the most recent chat.
     conversation_id: int | None = None
+    # True when the client opened a fresh new chat (app first open /
+    # New chat button): the server creates that chat on this first
+    # message instead of dropping it into the most recent old chat.
+    new_conversation: bool = False
 
 
 class RenameConversationRequest(BaseModel):
@@ -276,7 +284,7 @@ class ApproveRequest(BaseModel):
 
 
 class BrowserOpenRequest(BaseModel):
-    """Open a URL in the agent browser (bookmark "reopen"). The same
+    """Open a URL in the agent browser's active tab. The same
     bare-site handling as the agent's browser_open — "kaggle" maps to
     its home page; anything else needs http(s)."""
 
@@ -291,29 +299,6 @@ class BrowserOpenRequest(BaseModel):
         if any(ch.isspace() for ch in v):
             raise ValueError("The URL can't contain spaces.")
         return v
-
-
-class BookmarkRequest(BaseModel):
-    """Save a browser page as a bookmark. The URL comes from the panel
-    (always an absolute http(s) URL); a bare domain gets https://."""
-
-    url: str
-    title: str = ""
-
-    @field_validator("url")
-    @classmethod
-    def _check_url(cls, v):
-        v = (v or "").strip()
-        if not v or len(v) > 2048:
-            raise ValueError("The URL is empty or too long.")
-        if any(ch.isspace() for ch in v):
-            raise ValueError("The URL can't contain spaces.")
-        return v
-
-    @field_validator("title")
-    @classmethod
-    def _check_title(cls, v):
-        return (v or "").strip()[:200]
 
 
 class RestoreBackupRequest(BaseModel):
@@ -353,7 +338,13 @@ class BrowserControlRequest(BaseModel):
 class BrowserInputRequest(BaseModel):
     """One forwarded interaction from the browser panel. Coordinates are
     in the 1280x800 viewport space; only the fields for the given type
-    are used."""
+    are used.
+
+    In-page: click (x/y), type (text), key (key), scroll (dy).
+    Navigation (full-screen browser, user control only):
+    navigate (text = address-bar text), back, forward, reload,
+    new_tab (text = optional address; empty = blank tab),
+    close_tab / switch_tab (tab_id = tab id from /browser/state)."""
 
     type: str
     x: float = Field(default=0, ge=0, le=1280)
@@ -361,13 +352,36 @@ class BrowserInputRequest(BaseModel):
     text: str = Field(default="", max_length=10000)
     key: str = Field(default="", max_length=100)
     dy: float = Field(default=0, ge=-10000, le=10000)
+    tab_id: int | None = Field(default=None, ge=1)
 
     @field_validator("type")
     @classmethod
     def _check_type(cls, v):
         v = (v or "").strip().lower()
-        if v not in ("click", "type", "key", "scroll"):
-            raise ValueError("type must be 'click', 'type', 'key', or 'scroll'.")
+        if v not in ("click", "type", "key", "scroll", "navigate",
+                     "back", "forward", "reload", "new_tab",
+                     "close_tab", "switch_tab"):
+            raise ValueError(
+                "type must be 'click', 'type', 'key', 'scroll', "
+                "'navigate', 'back', 'forward', 'reload', 'new_tab', "
+                "'close_tab', or 'switch_tab'.")
+        return v
+
+    @field_validator("text")
+    @classmethod
+    def _check_text(cls, v, info: ValidationInfo):
+        # Address-bar text gets its own limits (the plain "type" kind
+        # keeps the generous 10000-char cap): an address/search is
+        # short, and navigate with nothing typed is a mistake. A
+        # data: page may legitimately be longer (local test pages).
+        kind = (info.data or {}).get("type")
+        if kind in ("navigate", "new_tab"):
+            v = (v or "").strip()
+            if kind == "navigate" and not v:
+                raise ValueError(
+                    "Type a website address or a search first.")
+            if len(v) > 2048 and not v.lower().startswith("data:"):
+                raise ValueError("That address is too long.")
         return v
 
 
@@ -597,13 +611,53 @@ def test_gemini_key():
     return {"ok": ok, "message": message, "provider": "gemini"}
 
 
+class ViewKeyRequest(BaseModel):
+    """Which provider's saved key to reveal (Settings "View" tap)."""
+
+    provider: str
+
+    @field_validator("provider")
+    @classmethod
+    def _check_provider(cls, v):
+        v = (v or "").strip().lower()
+        if v not in PROVIDERS:
+            raise ValueError(
+                "provider must be one of: " + ", ".join(PROVIDERS) + ".")
+        return v
+
+
+@app.post("/settings/view-key")
+def view_saved_key(req: ViewKeyRequest):
+    """Reveal one provider's saved API key in full — ONLY on this
+    explicit request (the Settings "View" button); GET /settings
+    always stays masked. Under /settings, so the API-token
+    middleware covers it on cloud servers. The key is never logged.
+    404 with a plain message when no key is saved for that provider
+    yet (an invalid provider is a 400 from validation)."""
+    key = settings.key_for(req.provider)
+    if not key:
+        label = PROVIDERS[req.provider]["label"]
+        raise HTTPException(
+            status_code=404,
+            detail=f"No key saved for {label} yet.")
+    return JSONResponse(
+        content={"provider": req.provider, "key": key},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.post("/chat")
 def chat(req: ChatRequest):
     message = (req.message or "").strip()
     if not message:
         raise HTTPException(status_code=400, detail="Message is empty.")
-    # Which side chat this belongs to (created on first use).
-    conversation_id = memory.resolve_conversation(req.conversation_id)
+    # Which side chat this belongs to. A fresh new chat is created
+    # here, on its first message — opening the app never creates an
+    # empty chat, and never reopens the last old one either.
+    if req.new_conversation and req.conversation_id is None:
+        conversation_id = memory.create_conversation()
+    else:
+        conversation_id = memory.resolve_conversation(req.conversation_id)
     # The task list stores the message — mask any one-time code in it
     # (e.g. an SMS OTP the user just typed). The running task still gets
     # the original message: the agent needs the digits to fill the form.
@@ -811,56 +865,16 @@ def browser_shot():
 
 @app.get("/browser/state")
 def browser_state():
-    """State of the in-chat browser panel: whether a page is open, its
-    URL + title, and who is driving (agent or user). The panel polls
-    this about once a second while it is visible."""
+    """State of the in-chat browser panel: whether a page is open, the
+    active tab's URL + title, who is driving (agent or user), and
+    every open tab (tabs: [{id, url, title, active}], active_tab).
+    The panel polls this about once a second while it is visible."""
     return browser_tool.live_state()
-
-
-@app.get("/browser/bookmarks")
-def list_bookmarks():
-    """Saved browser pages, newest first."""
-    return {"bookmarks": memory.list_bookmarks()}
-
-
-@app.post("/browser/bookmarks")
-def save_bookmark(req: BookmarkRequest):
-    """Save the current page as a bookmark. Saving the same URL again
-    just updates its title — no duplicates."""
-    url = req.url
-    if not url.startswith(("http://", "https://")):
-        # Bare domain gets https://; anything with another scheme
-        # (javascript:, data:, file:) is not a bookmarkable web page.
-        if ":" in url.split("/", 1)[0]:
-            raise HTTPException(
-                status_code=400,
-                detail="Only http(s) pages can be bookmarked.")
-        url = "https://" + url
-    parts = urlsplit(url)
-    if not parts.netloc:
-        raise HTTPException(status_code=400,
-                            detail="That URL doesn't look complete.")
-    if parts.username or parts.password:
-        # Never persist credentials embedded in a URL.
-        raise HTTPException(
-            status_code=400,
-            detail="That URL contains a username/password — "
-                   "bookmarks don't store credentials.")
-    title = req.title or url
-    return memory.add_bookmark(url, title)
-
-
-@app.delete("/browser/bookmarks/{bookmark_id}")
-def remove_bookmark(bookmark_id: int):
-    """Remove one saved bookmark."""
-    if not memory.delete_bookmark(bookmark_id):
-        raise HTTPException(status_code=404, detail="Bookmark not found.")
-    return {"ok": True}
 
 
 @app.post("/browser/open")
 def open_browser_url(req: BrowserOpenRequest):
-    """Open a URL in the agent browser (bookmark "reopen") — the page
+    """Open a URL in the agent browser's active tab — the page
     shows live in the chat panel, same as when the agent opens a page.
     The browser must actually launch, so a failure comes back as a
     plain-English 400 instead of a crash — and the message says what
@@ -899,10 +913,13 @@ def browser_control(req: BrowserControlRequest):
 
 @app.post("/browser/input")
 def browser_input(req: BrowserInputRequest):
-    """Forward one panel interaction (click/type/key/scroll) into the
-    page. Only honoured while the user has control — otherwise 409, so
-    a stray tap can never fight the agent for the browser. Returns the
-    fresh panel state either way."""
+    """Forward one panel interaction into the page: click/type/key/
+    scroll, or navigation (navigate/back/forward/reload/new_tab/
+    close_tab/switch_tab). Only honoured while the user has control
+    — otherwise 409, so a stray tap can never fight the agent for
+    the browser. Returns the fresh panel state either way; a plain
+    user-facing problem (bad address, tab already closed) comes back
+    as 400 with the message + state, so the panel can show it."""
     if not browser_tool.is_user_controlled():
         return JSONResponse(
             status_code=409,
@@ -913,7 +930,12 @@ def browser_input(req: BrowserInputRequest):
     try:
         browser_tool.user_input(
             req.type, x=req.x, y=req.y, text=req.text,
-            key=req.key, dy=req.dy,
+            key=req.key, dy=req.dy, tab_id=req.tab_id,
+        )
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={"detail": str(exc), **browser_tool.live_state()},
         )
     except Exception:  # noqa: BLE001 — panel input is best-effort
         logger.warning("Browser panel input failed", exc_info=True)
