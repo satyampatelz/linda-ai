@@ -23,10 +23,14 @@ _KEYWORDS = r"(?:otp|one[- ]?time\s+password|verification\s+code|verify\s+code|s
 # Digits NEAR a keyword (either order), up to 40 non-digit chars apart.
 # The leading \b matters: without it, "code" matches inside "decode"
 # (and "pin" inside "shipping"-style words), grabbing wrong digits.
+# The digit run must stand alone: without the lookarounds, "OTP is
+# 123456789012" matched its first 8 digits as a plausible code.
 _NEAR_AFTER = re.compile(
-    rf"\b{_KEYWORDS}\b[^0-9]{{0,40}}?(\d{{4,8}})", re.IGNORECASE)
+    rf"\b{_KEYWORDS}\b[^0-9]{{0,40}}?(?<![0-9])(\d{{4,8}})(?![0-9])",
+    re.IGNORECASE)
 _NEAR_BEFORE = re.compile(
-    rf"(\d{{4,8}})[^0-9]{{0,40}}?\b{_KEYWORDS}\b", re.IGNORECASE)
+    rf"(?<![0-9])(\d{{4,8}})(?![0-9])[^0-9]{{0,40}}?\b{_KEYWORDS}\b",
+    re.IGNORECASE)
 # Fallback: a standalone 6-digit token.
 _STANDALONE_6 = re.compile(r"(?<![0-9])(\d{6})(?![0-9])")
 
@@ -48,9 +52,12 @@ def extract_otp(text: str) -> str | None:
         return None
     flat = re.sub(r"\s+", " ", text)
     for pattern in (_NEAR_AFTER, _NEAR_BEFORE):
-        match = pattern.search(flat)
-        if match and not _is_year(match.group(1)):
-            return match.group(1)
+        # Every keyword match, not just the first: "code expires in
+        # 2026, OTP: 1234" — the first match is a year, the real code
+        # is the next one.
+        for match in pattern.finditer(flat):
+            if not _is_year(match.group(1)):
+                return match.group(1)
     match = _STANDALONE_6.search(flat)
     if match:
         return match.group(1)
@@ -75,13 +82,15 @@ def find_otp_code(service, sender: str, minutes: int = 10,
     cutoff = now - timedelta(minutes=minutes)
     # Quote the sender so search operators in it can't widen the
     # search beyond that sender.
-    sender = str(sender or "").strip()[:200].replace('"', "")
+    sender = str(sender or "").strip()[:200].replace('"', "").replace("\\", "")
     query = f'from:"{sender}"' if sender else ""
     messages = search_messages(service, query, max_results=5)
     for msg in messages:
         received = msg.get("received_at")
-        if received is not None and received < cutoff:
-            continue  # too old — OTPs expire, never use a stale one
+        if received is None or received < cutoff:
+            # Too old — or no date at all, so freshness can't be
+            # proven. OTPs expire; never fill a possibly stale code.
+            continue
         text = f"{msg.get('subject', '')}\n{msg.get('snippet', '')}\n{msg.get('body', '')}"
         code = extract_otp(text)
         if code:

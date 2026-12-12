@@ -148,7 +148,13 @@ def get_credentials():
         except Exception as e:  # noqa: BLE001 — refresh can fail
             logger.warning("Gmail token refresh failed: %s", e)
             return None
-        _atomic_write_text(TOKEN_PATH, creds.to_json())
+        try:
+            _atomic_write_text(TOKEN_PATH, creds.to_json())
+        except Exception as e:  # noqa: BLE001 — disk full / read-only
+            # The refreshed credentials are valid in memory; failing
+            # to persist them must not fail this call (the next call
+            # simply refreshes again).
+            logger.warning("Couldn't save refreshed token.json: %s", e)
         return creds
     return None
 
@@ -169,17 +175,31 @@ def get_service():
     # network. googleapiclient honours the passed http for both the
     # discovery fetch and the API calls, and authorises it with the
     # given credentials.
-    return build("gmail", "v1", credentials=creds,
-                 http=httplib2.Http(timeout=GMAIL_HTTP_TIMEOUT))
+    try:
+        return build("gmail", "v1", credentials=creds,
+                     http=httplib2.Http(timeout=GMAIL_HTTP_TIMEOUT))
+    except Exception as e:  # noqa: BLE001 — discovery fetch / network
+        # Callers handle GmailNotConfigured (setup) and RuntimeError
+        # (clean failure) — a raw discovery exception used to escape
+        # both and surface as a traceback-y tool error.
+        raise RuntimeError(
+            f"Couldn't connect to Gmail: {e}. Check your internet "
+            "and try again.") from e
 
 
 # ---------------------------------------------------------------------------
 # Message parsing — Gmail API payloads are nested MIME parts.
 # ---------------------------------------------------------------------------
+# A text/plain part can be a multi-MB attachment in disguise; only
+# the beginning is ever shown/searched, so decode a bounded prefix.
+_MAX_BODY_B64_CHARS = 1_400_000  # ~1 MB decoded
+
+
 def _decode_body(data: str) -> str:
     """Base64url-decode a Gmail body part (padding is often missing)."""
-    if not data:
+    if not data or not isinstance(data, str):
         return ""
+    data = data[:_MAX_BODY_B64_CHARS]
     data += "=" * (-len(data) % 4)
     try:
         return base64.urlsafe_b64decode(data).decode("utf-8", "replace")
@@ -221,6 +241,8 @@ def parse_message(raw: dict) -> dict:
     plain dict: id, sender, subject, date, snippet, body, received_at
     (UTC datetime, from internalDate). Never raises — a malformed
     message becomes an empty-body entry instead of crashing the search."""
+    if not isinstance(raw, dict):
+        raw = {}
     headers = {}
     try:
         payload = raw.get("payload", {}) or {}
@@ -250,7 +272,8 @@ def parse_message(raw: dict) -> dict:
         "sender": headers.get("from", "(unknown sender)"),
         "subject": headers.get("subject", "(no subject)"),
         "date": headers.get("date", ""),
-        "snippet": raw.get("snippet", ""),
+        "snippet": raw.get("snippet", "")
+        if isinstance(raw.get("snippet", ""), str) else "",
         "body": body,
         "received_at": received_at,
     }
@@ -273,7 +296,10 @@ def search_messages(service, query: str, max_results: int = 5) -> list:
     except Exception as e:  # noqa: BLE001 — API errors become a clear message
         raise RuntimeError(f"Gmail search failed: {e}")
     messages = []
-    for item in resp.get("messages", []) or []:
+    items = resp.get("messages", []) if isinstance(resp, dict) else []
+    for item in items or []:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue  # malformed list entry — skip, never crash
         try:
             raw = (
                 service.users().messages().get(
