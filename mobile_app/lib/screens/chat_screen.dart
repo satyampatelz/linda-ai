@@ -17,11 +17,16 @@ class ChatScreen extends StatefulWidget {
     required this.api,
     required this.onAuthError,
     this.fontSize = 'medium',
+    this.active = true,
     super.key,
   });
 
   final ApiClient api;
   final VoidCallback onAuthError;
+
+  /// True while the Chat tab is visible — the browser panel only
+  /// polls while it can actually be seen.
+  final bool active;
 
   /// Chat text size (small / medium / large) from Settings.
   final String fontSize;
@@ -68,6 +73,8 @@ class _ChatScreenState extends State<ChatScreen> {
   // order — flashing an older partial reply over a newer one — while
   // piling up requests. A skipped tick is covered by the next one.
   bool _polling = false;
+  int _pollFailures = 0; // consecutive failed polls (see _pollOnce)
+  String _lastUserText = ''; // for the Retry button on error replies
   List<TaskStep> _steps = [];
   PendingApproval? _pendingApproval;
   bool _sending = false;
@@ -93,6 +100,7 @@ class _ChatScreenState extends State<ChatScreen> {
   // Voice: mic input + spoken replies (fully on-device, free).
   final VoiceService _voice = VoiceService();
   bool _listening = false;
+  bool _listenStarting = false; // recognizer still initialising
   int _speakingIndex = -1;
   String _listenBaseText = '';
   Timer? _listenWatchdog;
@@ -114,13 +122,30 @@ class _ChatScreenState extends State<ChatScreen> {
     await _loadConversations();
     final draft = await DraftPrefs.loadDraft(null);
     if (!mounted) return;
-    if (draft != null && _input.text.isEmpty) {
+    // Not if the user already typed/sent meanwhile.
+    if (draft != null &&
+        _input.text.isEmpty &&
+        _taskId == null &&
+        !_sending &&
+        _conversationId == null) {
       setState(() => _input.text = draft);
     }
   }
 
+  /// Voice belongs to the chat it started in: switching chats
+  /// stops a spoken reply (its badge index would point at a
+  /// different message) and a listening session (its transcript
+  /// would land in the new chat's composer).
+  void _stopVoiceForSwitch() {
+    unawaited(_voice.stopSpeaking());
+    if (_listening) unawaited(_voice.stopListening());
+    _speakingIndex = -1;
+    _listening = false;
+  }
+
   /// Open a fresh, empty new chat (nothing created server-side yet).
   void _openFreshChat() {
+    _stopVoiceForSwitch();
     _flushDraft();
     _historyLoadGen++; // drop any in-flight history load
     setState(() {
@@ -134,7 +159,10 @@ class _ChatScreenState extends State<ChatScreen> {
     });
     unawaited(
       DraftPrefs.loadDraft(null).then((draft) {
-        if (mounted && draft != null && _input.text.isEmpty) {
+        if (mounted &&
+            draft != null &&
+            _input.text.isEmpty &&
+            _conversationId == null) {
           setState(() => _input.text = draft);
         }
       }),
@@ -164,7 +192,19 @@ class _ChatScreenState extends State<ChatScreen> {
     try {
       result = await widget.api.getChatHistory(conversationId: conversationId);
     } catch (_) {
-      return; // server down — try again next time the app opens
+      if (!mounted || gen != _historyLoadGen) return;
+      // Do not leave the previous chat's transcript on screen under
+      // this chat's id — sending/editing would act on the wrong
+      // conversation. Show an honest empty chat + why.
+      setState(() {
+        _messages
+          ..clear()
+          ..add(_welcome());
+      });
+      _showError(
+        "Couldn't load this chat — check the connection and open it again.",
+      );
+      return;
     }
     if (!mounted || gen != _historyLoadGen) return;
     final (history, resolvedId) = result;
@@ -175,6 +215,7 @@ class _ChatScreenState extends State<ChatScreen> {
         ..add(_welcome());
       for (final m in history) {
         if (m.role != 'user' && m.role != 'agent') continue;
+        if (m.role == 'user') _lastUserText = m.text;
         _messages.add(
           _ChatMsg(
             role: m.role,
@@ -219,7 +260,7 @@ class _ChatScreenState extends State<ChatScreen> {
   /// Blocked while a task runs — the reply always lands in the chat
   /// it was sent from.
   void _startEdit(int listIndex) {
-    if (_taskId != null) return;
+    if (_taskId != null || _sending) return;
     // _messages[0] is the welcome bubble, not history.
     final historyIndex = listIndex - 1;
     if (historyIndex < 0) return;
@@ -240,12 +281,16 @@ class _ChatScreenState extends State<ChatScreen> {
   /// Switch to another side chat. Blocked while a task runs — the
   /// reply always lands in the chat it was sent from.
   Future<void> _openConversation(int id, {bool silent = false}) async {
-    if (_taskId != null) {
+    // _sending counts too: between tapping Send and the task id
+    // arriving there is no task yet, and switching then used to
+    // clear the transcript so the reply landed nowhere.
+    if (_taskId != null || _sending) {
       if (!silent) {
         _showError('Wait for the current task to finish, or stop it first.');
       }
       return;
     }
+    _stopVoiceForSwitch();
     // Keep the old chat's unsent draft, clear the composer for the
     // new chat (its own draft is restored by _loadChatHistory).
     _flushDraft();
@@ -258,7 +303,7 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _newConversation() async {
-    if (_taskId != null) {
+    if (_taskId != null || _sending) {
       _showError('Wait for the current task to finish, or stop it first.');
       return;
     }
@@ -267,7 +312,7 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _deleteConversation(Conversation c) async {
-    if (_taskId != null && c.id == _conversationId) {
+    if ((_taskId != null || _sending) && c.id == _conversationId) {
       _showError('Wait for the current task to finish, or stop it first.');
       return;
     }
@@ -310,30 +355,32 @@ class _ChatScreenState extends State<ChatScreen> {
     final controller = TextEditingController(text: c.title);
     final title = await showDialog<String>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Rename chat'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          maxLength: 80,
-          textInputAction: TextInputAction.done,
-          decoration: const InputDecoration(hintText: 'Chat name'),
-          onSubmitted: (v) => Navigator.pop(dialogContext, v.trim()),
+      builder: (dialogContext) => _OwnTextController(
+        controller: controller,
+        child: AlertDialog(
+          title: const Text('Rename chat'),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            maxLength: 80,
+            textInputAction: TextInputAction.done,
+            decoration: const InputDecoration(hintText: 'Chat name'),
+            onSubmitted: (v) => Navigator.pop(dialogContext, v.trim()),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () =>
+                  Navigator.pop(dialogContext, controller.text.trim()),
+              child: const Text('Save'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () =>
-                Navigator.pop(dialogContext, controller.text.trim()),
-            child: const Text('Save'),
-          ),
-        ],
       ),
     );
-    controller.dispose();
     if (title == null || title.isEmpty || title == c.title || !mounted) {
       return;
     }
@@ -438,14 +485,17 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  Future<void> _send() async {
-    final text = _input.text.trim();
+  /// Send the composer text — or, with [retryText], re-send the
+  /// last user message from an error reply's Retry button (the
+  /// composer and any draft/edit in progress stay untouched).
+  Future<void> _send({String? retryText}) async {
+    final text = (retryText ?? _input.text).trim();
     if (text.isEmpty || _taskId != null || _sending) return;
     setState(() => _sending = true);
     // Editing an earlier message: first cut the transcript back to
     // just before it, so the edited text takes its place. If the
     // server can't truncate (older version), stop here — do not resend.
-    if (_editingHistoryIndex != null) {
+    if (retryText == null && _editingHistoryIndex != null) {
       final keep = _editingHistoryIndex!;
       final convId = _conversationId;
       if (convId == null) {
@@ -470,9 +520,13 @@ class _ChatScreenState extends State<ChatScreen> {
       });
     }
     await _voice.stopSpeaking(); // a new message silences the old reply
-    if (mounted) setState(() => _speakingIndex = -1);
-    _input.clear();
-    unawaited(DraftPrefs.clearDraft(_conversationId));
+    if (!mounted) return;
+    setState(() => _speakingIndex = -1);
+    if (retryText == null) {
+      _input.clear();
+      unawaited(DraftPrefs.clearDraft(_conversationId));
+    }
+    _lastUserText = text;
     setState(() {
       _messages.add(_ChatMsg(role: 'user', text: text));
       _messages.add(_ChatMsg(role: 'agent', text: 'Working…', isWorking: true));
@@ -491,17 +545,23 @@ class _ChatScreenState extends State<ChatScreen> {
       if (conversationId != null) _conversationId = conversationId;
       unawaited(_loadConversations()); // fresh chat now in history
       _taskId = taskId;
+      _pollFailures = 0;
       setState(() => _sending = false);
       _startPolling();
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _sending = false;
-        _messages[_messages.length - 1] = _ChatMsg(
-          role: 'agent',
-          text: 'Error: ${e.toString()}',
-          isError: true,
+        final idx = _messages.lastIndexWhere(
+          (m) => m.role == 'agent' && m.isWorking,
         );
+        if (idx >= 0) {
+          _messages[idx] = _ChatMsg(
+            role: 'agent',
+            text: 'Error: ${e.toString()}',
+            isError: true,
+          );
+        }
       });
       _handleApiError(e);
     }
@@ -523,8 +583,25 @@ class _ChatScreenState extends State<ChatScreen> {
       LindaTask task;
       try {
         task = await widget.api.getTask(taskId);
+        _pollFailures = 0;
+      } on ApiException catch (e) {
+        if (!mounted || _taskId != taskId) return;
+        if (e.statusCode == 404) {
+          // Task gone (server restarted) — finish with an error
+          // instead of polling a 404 forever with the composer
+          // locked, like the PWA does.
+          _finishWithError(
+            'the task was lost (the server may have restarted). '
+            'Send the message again.',
+          );
+          return;
+        }
+        _notePollFailure();
+        return;
       } catch (_) {
-        return; // transient hiccup — keep polling
+        if (!mounted || _taskId != taskId) return;
+        _notePollFailure();
+        return;
       }
       if (!mounted || _taskId != taskId) return;
       setState(() {
@@ -555,6 +632,45 @@ class _ChatScreenState extends State<ChatScreen> {
     } finally {
       _polling = false;
     }
+  }
+
+  /// A failed poll is usually a transient hiccup — but not forever:
+  /// after ~45 in a row (server down / network gone) the working
+  /// bubble becomes an error with Retry instead of spinning with
+  /// the composer locked until the app is restarted.
+  void _notePollFailure() {
+    if (++_pollFailures < 45) return;
+    _finishWithError(
+      "lost contact with the server while working. "
+      'Check the connection, then retry.',
+    );
+  }
+
+  void _finishWithError(String error) {
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _taskId = null;
+    _pollFailures = 0;
+    if (!mounted) return;
+    setState(() {
+      _pendingApproval = null;
+      final idx = _messages.lastIndexWhere(
+        (m) => m.role == 'agent' && m.isWorking,
+      );
+      if (idx >= 0) {
+        _messages[idx] = _ChatMsg(
+          role: 'agent',
+          text: 'Error: $error',
+          isError: true,
+        );
+      }
+    });
+    _scrollToBottom();
+  }
+
+  void _retryLast() {
+    if (_taskId != null || _sending || _lastUserText.isEmpty) return;
+    unawaited(_send(retryText: _lastUserText));
   }
 
   void _finishTask(LindaTask task) {
@@ -624,6 +740,7 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     _listenBaseText = _input.text.trim();
     setState(() => _listening = true);
+    _listenStarting = true;
     _startListenWatchdog();
     await _voice.startListening(
       onTranscript: (text, isFinal) {
@@ -639,8 +756,12 @@ class _ChatScreenState extends State<ChatScreen> {
         _showError(message);
       },
     );
-    // If listening failed fast (no permission etc.), the watchdog
-    // sees isListening == false and clears the UI on its next tick.
+    _listenStarting = false;
+    // If listening failed fast (no permission etc.), clear the UI
+    // now; the watchdog covers the recognizer stopping on its own.
+    if (mounted && _listening && !_voice.isListening) {
+      setState(() => _listening = false);
+    }
   }
 
   /// The recognizer stops on its own when the user pauses; poll its
@@ -648,6 +769,11 @@ class _ChatScreenState extends State<ChatScreen> {
   void _startListenWatchdog() {
     _listenWatchdog?.cancel();
     _listenWatchdog = Timer.periodic(const Duration(milliseconds: 300), (_) {
+      // While the recognizer is still initialising, isListening is
+      // false even though listening is about to start — clearing
+      // the UI then left it listening with no indicator, and the
+      // next mic tap started a second session.
+      if (_listenStarting) return;
       if (!_voice.isListening) {
         _listenWatchdog?.cancel();
         _listenWatchdog = null;
@@ -692,71 +818,7 @@ class _ChatScreenState extends State<ChatScreen> {
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (context) {
-        return DraggableScrollableSheet(
-          initialChildSize: 0.7,
-          minChildSize: 0.4,
-          maxChildSize: 0.9,
-          builder: (context, scrollController) {
-            return Container(
-              decoration: BoxDecoration(
-                color: LindaTheme.sheetFor(context),
-                borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
-              ),
-              child: Column(
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        const Text(
-                          'Live steps',
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        IconButton(
-                          icon: const LindaIcon('close', size: 20),
-                          onPressed: () => Navigator.pop(context),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Expanded(
-                    child: _steps.isEmpty
-                        ? Center(
-                            child: Padding(
-                              padding: EdgeInsets.all(24),
-                              child: Text(
-                                'Your agent\'s steps will appear here live.',
-                                style: TextStyle(
-                                  color: LindaTheme.mutedFor(context),
-                                ),
-                                textAlign: TextAlign.center,
-                              ),
-                            ),
-                          )
-                        : ListView.builder(
-                            controller: scrollController,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 4,
-                            ),
-                            itemCount: _steps.length,
-                            itemBuilder: (context, i) {
-                              final s = _steps[i];
-                              return _StepCard(step: s, api: widget.api);
-                            },
-                          ),
-                  ),
-                ],
-              ),
-            );
-          },
-        );
-      },
+      builder: (context) => _StepsSheet(api: widget.api, steps: () => _steps),
     );
   }
 
@@ -773,6 +835,11 @@ class _ChatScreenState extends State<ChatScreen> {
     List<Conversation>? searchResults;
     Timer? searchTimer;
     var searchGen = 0;
+    // The sheet is its own route: an in-flight search (or a
+    // rename/delete refresh) can complete after the user closed
+    // it, and setSheetState then throws "setState after dispose"
+    // (and rebuilt the search field with a disposed controller).
+    var sheetOpen = true;
 
     Future<void> runSearch(
       String q,
@@ -780,16 +847,16 @@ class _ChatScreenState extends State<ChatScreen> {
     ) async {
       final gen = ++searchGen;
       if (q.trim().isEmpty) {
-        setSheetState(() => searchResults = null);
+        if (sheetOpen) setSheetState(() => searchResults = null);
         return;
       }
       try {
         final results = await widget.api.searchConversations(q.trim());
-        if (gen != searchGen) return; // a newer keystroke won
+        if (gen != searchGen || !sheetOpen) return; // newer keystroke / closed
         setSheetState(() => searchResults = results);
       } catch (_) {
         // Older server: filter the loaded titles instead.
-        if (gen != searchGen) return;
+        if (gen != searchGen || !sheetOpen) return;
         final needle = q.trim().toLowerCase();
         setSheetState(
           () => searchResults = _conversations
@@ -804,246 +871,269 @@ class _ChatScreenState extends State<ChatScreen> {
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (sheetContext) {
-        return StatefulBuilder(
-          builder: (sheetContext, setSheetState) {
-            final shown = searchResults ?? _conversations;
-            return DraggableScrollableSheet(
-              initialChildSize: 0.78,
-              minChildSize: 0.4,
-              maxChildSize: 0.92,
-              builder: (context, scrollController) {
-                return Container(
-                  decoration: BoxDecoration(
-                    color: LindaTheme.sheetFor(context),
-                    borderRadius: const BorderRadius.vertical(
-                      top: Radius.circular(24),
-                    ),
-                    border: Border.all(
-                      color: LindaTheme.borderFor(context),
-                      width: 0.75,
-                    ),
-                  ),
-                  child: Column(
-                    children: [
-                      const SizedBox(height: 10),
-                      Container(
-                        width: 42,
-                        height: 4,
-                        decoration: BoxDecoration(
-                          color: LindaTheme.mutedFor(
-                            context,
-                          ).withValues(alpha: 0.35),
-                          borderRadius: BorderRadius.circular(999),
+        return _OwnTextController(
+          controller: searchCtrl,
+          child: StatefulBuilder(
+            builder: (sheetContext, setSheetState) {
+              final shown = searchResults ?? _conversations;
+              // Bounded height, like the steps sheet — unbounded,
+              // the sheet sized itself past the screen.
+              return SizedBox(
+                height: MediaQuery.of(sheetContext).size.height * 0.94,
+                child: DraggableScrollableSheet(
+                  initialChildSize: 0.78,
+                  minChildSize: 0.4,
+                  maxChildSize: 0.92,
+                  builder: (context, scrollController) {
+                    return Container(
+                      decoration: BoxDecoration(
+                        color: LindaTheme.sheetFor(context),
+                        borderRadius: const BorderRadius.vertical(
+                          top: Radius.circular(24),
+                        ),
+                        border: Border.all(
+                          color: LindaTheme.borderFor(context),
+                          width: 0.75,
                         ),
                       ),
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 10, 8, 4),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            const Text(
-                              'Chat history',
-                              style: TextStyle(
-                                fontSize: 17,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: -0.2,
-                              ),
-                            ),
-                            IconButton(
-                              icon: const LindaIcon('close', size: 20),
-                              tooltip: 'Close',
-                              onPressed: () => Navigator.pop(sheetContext),
-                            ),
-                          ],
-                        ),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
-                        child: TextField(
-                          controller: searchCtrl,
-                          autocorrect: false,
-                          decoration: InputDecoration(
-                            hintText: 'Search chats…',
-                            prefixIcon: const Padding(
-                              padding: EdgeInsets.all(12),
-                              child: LindaIcon('search', size: 18),
-                            ),
-                            suffixIcon: query.isEmpty
-                                ? null
-                                : IconButton(
-                                    icon: const LindaIcon('close', size: 16),
-                                    tooltip: 'Clear search',
-                                    onPressed: () {
-                                      searchCtrl.clear();
-                                      query = '';
-                                      searchGen++;
-                                      setSheetState(() => searchResults = null);
-                                    },
-                                  ),
-                            border: OutlineInputBorder(
+                      child: Column(
+                        children: [
+                          const SizedBox(height: 10),
+                          Container(
+                            width: 42,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              color: LindaTheme.mutedFor(
+                                context,
+                              ).withValues(alpha: 0.35),
                               borderRadius: BorderRadius.circular(999),
-                            ),
-                            enabledBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(999),
-                              borderSide: BorderSide(
-                                color: LindaTheme.fieldBorderFor(context),
-                              ),
-                            ),
-                            focusedBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(999),
-                              borderSide: const BorderSide(
-                                color: LindaTheme.accent,
-                                width: 1.5,
-                              ),
-                            ),
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 16,
-                              vertical: 10,
                             ),
                           ),
-                          onChanged: (v) {
-                            query = v;
-                            searchTimer?.cancel();
-                            searchTimer = Timer(
-                              const Duration(milliseconds: 300),
-                              () => unawaited(runSearch(v, setSheetState)),
-                            );
-                            setSheetState(() {});
-                          },
-                        ),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-                        child: SizedBox(
-                          width: double.infinity,
-                          child: FilledButton.icon(
-                            onPressed: () async {
-                              Navigator.pop(sheetContext);
-                              await _newConversation();
-                            },
-                            icon: const LindaIcon(
-                              'plus',
-                              size: 18,
-                              color: Colors.white,
-                            ),
-                            label: const Text('New chat'),
-                          ),
-                        ),
-                      ),
-                      Expanded(
-                        child: shown.isEmpty
-                            ? Center(
-                                child: Padding(
-                                  padding: const EdgeInsets.all(24),
-                                  child: Text(
-                                    query.trim().isEmpty
-                                        ? 'No chats yet — start a new one.'
-                                        : 'No chats match your search.',
-                                    style: TextStyle(
-                                      color: LindaTheme.mutedFor(context),
-                                    ),
-                                    textAlign: TextAlign.center,
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 10, 8, 4),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                const Text(
+                                  'Chat history',
+                                  style: TextStyle(
+                                    fontSize: 17,
+                                    fontWeight: FontWeight.w800,
+                                    letterSpacing: -0.2,
                                   ),
                                 ),
-                              )
-                            : ListView.builder(
-                                controller: scrollController,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 4,
+                                IconButton(
+                                  icon: const LindaIcon('close', size: 20),
+                                  tooltip: 'Close',
+                                  onPressed: () => Navigator.pop(sheetContext),
                                 ),
-                                itemCount: shown.length,
-                                itemBuilder: (context, i) {
-                                  final c = shown[i];
-                                  final active = c.id == _conversationId;
-                                  return Container(
-                                    margin: const EdgeInsets.only(bottom: 8),
-                                    decoration: LindaTheme.glassDecoration(
-                                      context,
-                                      radius: 16,
-                                      accentBorder: active,
-                                    ),
-                                    child: ListTile(
-                                      shape: RoundedRectangleBorder(
-                                        borderRadius: BorderRadius.circular(16),
-                                      ),
-                                      title: Text(
-                                        c.title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          fontWeight: FontWeight.w600,
+                              ],
+                            ),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                            child: TextField(
+                              controller: searchCtrl,
+                              autocorrect: false,
+                              decoration: InputDecoration(
+                                hintText: 'Search chats…',
+                                prefixIcon: const Padding(
+                                  padding: EdgeInsets.all(12),
+                                  child: LindaIcon('search', size: 18),
+                                ),
+                                suffixIcon: query.isEmpty
+                                    ? null
+                                    : IconButton(
+                                        icon: const LindaIcon(
+                                          'close',
+                                          size: 16,
                                         ),
+                                        tooltip: 'Clear search',
+                                        onPressed: () {
+                                          searchCtrl.clear();
+                                          query = '';
+                                          searchGen++;
+                                          setSheetState(
+                                            () => searchResults = null,
+                                          );
+                                        },
                                       ),
-                                      subtitle: Text(
-                                        '${_formatChatDate(c.updatedAt)}'
-                                        '${c.messageCount > 0 ? ' · ${c.messageCount} messages' : ''}',
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                enabledBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(999),
+                                  borderSide: BorderSide(
+                                    color: LindaTheme.fieldBorderFor(context),
+                                  ),
+                                ),
+                                focusedBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(999),
+                                  borderSide: const BorderSide(
+                                    color: LindaTheme.accent,
+                                    width: 1.5,
+                                  ),
+                                ),
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 10,
+                                ),
+                              ),
+                              onChanged: (v) {
+                                query = v;
+                                searchTimer?.cancel();
+                                searchTimer = Timer(
+                                  const Duration(milliseconds: 300),
+                                  () => unawaited(runSearch(v, setSheetState)),
+                                );
+                                setSheetState(() {});
+                              },
+                            ),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                            child: SizedBox(
+                              width: double.infinity,
+                              child: FilledButton.icon(
+                                onPressed: () async {
+                                  Navigator.pop(sheetContext);
+                                  await _newConversation();
+                                },
+                                icon: const LindaIcon(
+                                  'plus',
+                                  size: 18,
+                                  color: Colors.white,
+                                ),
+                                label: const Text('New chat'),
+                              ),
+                            ),
+                          ),
+                          Expanded(
+                            child: shown.isEmpty
+                                ? Center(
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(24),
+                                      child: Text(
+                                        query.trim().isEmpty
+                                            ? 'No chats yet — start a new one.'
+                                            : 'No chats match your search.',
                                         style: TextStyle(
                                           color: LindaTheme.mutedFor(context),
-                                          fontSize: 12,
                                         ),
+                                        textAlign: TextAlign.center,
                                       ),
-                                      trailing: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          IconButton(
-                                            icon: const LindaIcon(
-                                              'edit',
-                                              size: 17,
-                                            ),
-                                            tooltip: 'Rename chat',
-                                            onPressed: () async {
-                                              await _renameConversation(c);
-                                              if (query.trim().isNotEmpty) {
-                                                await runSearch(
-                                                  query,
-                                                  setSheetState,
-                                                );
-                                              } else {
-                                                setSheetState(() {});
-                                              }
-                                            },
-                                          ),
-                                          IconButton(
-                                            icon: const LindaIcon(
-                                              'trash',
-                                              size: 17,
-                                            ),
-                                            tooltip: 'Delete chat',
-                                            onPressed: () async {
-                                              await _deleteConversation(c);
-                                              if (query.trim().isNotEmpty) {
-                                                await runSearch(
-                                                  query,
-                                                  setSheetState,
-                                                );
-                                              } else {
-                                                setSheetState(() {});
-                                              }
-                                            },
-                                          ),
-                                        ],
-                                      ),
-                                      onTap: () async {
-                                        Navigator.pop(sheetContext);
-                                        await _openConversation(c.id);
-                                      },
                                     ),
-                                  );
-                                },
-                              ),
+                                  )
+                                : ListView.builder(
+                                    controller: scrollController,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 4,
+                                    ),
+                                    itemCount: shown.length,
+                                    itemBuilder: (context, i) {
+                                      final c = shown[i];
+                                      final active = c.id == _conversationId;
+                                      return Container(
+                                        margin: const EdgeInsets.only(
+                                          bottom: 8,
+                                        ),
+                                        decoration: LindaTheme.glassDecoration(
+                                          context,
+                                          radius: 16,
+                                          accentBorder: active,
+                                        ),
+                                        child: ListTile(
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              16,
+                                            ),
+                                          ),
+                                          title: Text(
+                                            c.title,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                          subtitle: Text(
+                                            '${_formatChatDate(c.updatedAt)}'
+                                            '${c.messageCount > 0 ? ' · ${c.messageCount} messages' : ''}',
+                                            style: TextStyle(
+                                              color: LindaTheme.mutedFor(
+                                                context,
+                                              ),
+                                              fontSize: 12,
+                                            ),
+                                          ),
+                                          trailing: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              IconButton(
+                                                icon: const LindaIcon(
+                                                  'edit',
+                                                  size: 17,
+                                                ),
+                                                tooltip: 'Rename chat',
+                                                onPressed: () async {
+                                                  await _renameConversation(c);
+                                                  if (!sheetOpen) return;
+                                                  if (query.trim().isNotEmpty) {
+                                                    await runSearch(
+                                                      query,
+                                                      setSheetState,
+                                                    );
+                                                  } else {
+                                                    setSheetState(() {});
+                                                  }
+                                                },
+                                              ),
+                                              IconButton(
+                                                icon: const LindaIcon(
+                                                  'trash',
+                                                  size: 17,
+                                                ),
+                                                tooltip: 'Delete chat',
+                                                onPressed: () async {
+                                                  await _deleteConversation(c);
+                                                  if (!sheetOpen) return;
+                                                  if (query.trim().isNotEmpty) {
+                                                    await runSearch(
+                                                      query,
+                                                      setSheetState,
+                                                    );
+                                                  } else {
+                                                    setSheetState(() {});
+                                                  }
+                                                },
+                                              ),
+                                            ],
+                                          ),
+                                          onTap: () async {
+                                            Navigator.pop(sheetContext);
+                                            await _openConversation(c.id);
+                                          },
+                                        ),
+                                      );
+                                    },
+                                  ),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
-                );
-              },
-            );
-          },
+                    );
+                  },
+                ),
+              );
+            },
+          ),
         );
       },
     );
+    sheetOpen = false;
+    searchGen++; // drop any in-flight search result
     searchTimer?.cancel();
-    searchCtrl.dispose();
+    // searchCtrl is disposed by _OwnTextController on unmount.
   }
 
   @override
@@ -1082,10 +1172,16 @@ class _ChatScreenState extends State<ChatScreen> {
                 msg: m,
                 speaking: _speakingIndex == i,
                 onSpeak: () => _speakMessage(i),
+                // Failed replies get Retry (re-sends the last user
+                // message), like the PWA — hidden while busy.
+                onRetry: m.isError && _taskId == null && !_sending && i > 0
+                    ? _retryLast
+                    : null,
                 fontSize: widget.fontSize,
                 // My own saved messages (not the welcome bubble) get an
                 // edit action while no task is running.
-                onEdit: m.role == 'user' && _taskId == null && i > 0
+                onEdit:
+                    m.role == 'user' && _taskId == null && !_sending && i > 0
                     ? () => _startEdit(i)
                     : null,
               );
@@ -1096,12 +1192,16 @@ class _ChatScreenState extends State<ChatScreen> {
           _ApprovalCard(approval: _pendingApproval!, onDecide: _decideApproval),
         for (final p in _pendingCredentials)
           _SecureCredentialCard(
+            // Keyed: without it, dismissing the WhatsApp card let
+            // its state (typed token included) be reused for the
+            // Instagram card below it.
+            key: ValueKey(p.key),
             api: widget.api,
             pending: p,
             onSaved: _checkMessagingPending,
             onDismiss: () => _dismissPending(p),
           ),
-        _BrowserPanel(api: widget.api),
+        _BrowserPanel(api: widget.api, active: widget.active),
         if (_steps.isNotEmpty || running)
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
@@ -1190,12 +1290,146 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 }
 
+/// Live steps sheet. A modal sheet is its own route — the chat's
+/// setState never rebuilds it, so the old sheet showed a frozen
+/// snapshot while calling itself "Live". This one re-reads the
+/// chat's step list on a timer while it is open.
+/// Owns a TextEditingController created outside a route (dialog /
+/// sheet) and disposes it when the route's widget actually
+/// unmounts. Disposing when the route future completes is too
+/// early — the exit animation keeps rebuilding the TextField and
+/// throws "used after being disposed".
+class _OwnTextController extends StatefulWidget {
+  const _OwnTextController({required this.controller, required this.child});
+
+  final TextEditingController controller;
+  final Widget child;
+
+  @override
+  State<_OwnTextController> createState() => _OwnTextControllerState();
+}
+
+class _OwnTextControllerState extends State<_OwnTextController> {
+  @override
+  void dispose() {
+    widget.controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
+class _StepsSheet extends StatefulWidget {
+  const _StepsSheet({required this.api, required this.steps});
+
+  final ApiClient api;
+  final List<TaskStep> Function() steps;
+
+  @override
+  State<_StepsSheet> createState() => _StepsSheetState();
+}
+
+class _StepsSheetState extends State<_StepsSheet> {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer.periodic(const Duration(milliseconds: 900), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final steps = widget.steps();
+    // Bounded height: an unbounded DraggableScrollableSheet in a
+    // modal bottom sheet sizes itself past the screen, leaving
+    // most of the sheet below the fold.
+    return SizedBox(
+      height: MediaQuery.of(context).size.height * 0.92,
+      child: DraggableScrollableSheet(
+        initialChildSize: 0.7,
+        minChildSize: 0.4,
+        maxChildSize: 0.9,
+        builder: (context, scrollController) {
+          return Container(
+            decoration: BoxDecoration(
+              color: LindaTheme.sheetFor(context),
+              borderRadius: const BorderRadius.vertical(
+                top: Radius.circular(18),
+              ),
+            ),
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'Live steps',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      IconButton(
+                        icon: const LindaIcon('close', size: 20),
+                        onPressed: () => Navigator.pop(context),
+                      ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: steps.isEmpty
+                      ? Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Text(
+                              'Your agent\'s steps will appear here live.',
+                              style: TextStyle(
+                                color: LindaTheme.mutedFor(context),
+                              ),
+                              textAlign: TextAlign.center,
+                            ),
+                          ),
+                        )
+                      : ListView.builder(
+                          controller: scrollController,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 4,
+                          ),
+                          itemCount: steps.length,
+                          itemBuilder: (context, i) {
+                            return _StepCard(step: steps[i], api: widget.api);
+                          },
+                        ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
 class _MessageBubble extends StatelessWidget {
   const _MessageBubble({
     required this.msg,
     required this.onSpeak,
     required this.speaking,
     this.onEdit,
+    this.onRetry,
     this.fontSize = 'medium',
   });
 
@@ -1203,6 +1437,7 @@ class _MessageBubble extends StatelessWidget {
   final VoidCallback onSpeak;
   final bool speaking;
   final VoidCallback? onEdit;
+  final VoidCallback? onRetry;
 
   /// Chat text size from Settings (small / medium / large).
   final String fontSize;
@@ -1366,6 +1601,46 @@ class _MessageBubble extends StatelessWidget {
                         ),
                       ),
                     ),
+                  // Retry badge on a failed reply — same badge
+                  // family, bottom-left corner.
+                  if (!isUser && onRetry != null)
+                    Positioned(
+                      left: -8,
+                      bottom: 2,
+                      child: Container(
+                        width: 30,
+                        height: 30,
+                        decoration: BoxDecoration(
+                          gradient: LindaTheme.accentGradient,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: LindaTheme.borderFor(context),
+                            width: 0.75,
+                          ),
+                          boxShadow: const [
+                            BoxShadow(
+                              color: Color(0x335A6EA0),
+                              blurRadius: 12,
+                              offset: Offset(0, 4),
+                            ),
+                          ],
+                        ),
+                        child: InkWell(
+                          onTap: onRetry,
+                          customBorder: const CircleBorder(),
+                          child: Tooltip(
+                            message: 'Retry',
+                            child: const Center(
+                              child: LindaIcon(
+                                'refresh',
+                                size: 16,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   // Edit badge on my own messages — loads the text into
                   // the composer; sending replaces it (and everything
                   // after it) via truncate. Mirrors the speaker badge
@@ -1493,6 +1768,7 @@ class _ApprovalCard extends StatelessWidget {
 /// chat message. Values are never logged or shown back.
 class _SecureCredentialCard extends StatefulWidget {
   const _SecureCredentialCard({
+    super.key,
     required this.api,
     required this.pending,
     required this.onSaved,
@@ -1560,6 +1836,14 @@ class _SecureCredentialCardState extends State<_SecureCredentialCard> {
     super.initState();
     for (final field in _orderedFields) {
       _controllers[field] = TextEditingController();
+    }
+  }
+
+  @override
+  void didUpdateWidget(_SecureCredentialCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    for (final field in _orderedFields) {
+      _controllers.putIfAbsent(field, TextEditingController.new);
     }
   }
 
@@ -1857,8 +2141,25 @@ class _Composer extends StatelessWidget {
 }
 
 /// Screenshot fetches are cached by URL so step cards don't refetch on
-/// every rebuild (the steps sheet rebuilds on each poll).
+/// every rebuild (the steps sheet rebuilds on each poll). Bounded:
+/// each step's shot URL is unique, so an unbounded cache retained
+/// every screenshot's bytes for the whole session. A failed fetch
+/// is evicted so a later rebuild can retry it.
 final Map<String, Future<Uint8List?>> _shotFutures = {};
+
+Future<Uint8List?> _shotFuture(ApiClient api, String shot) {
+  final existing = _shotFutures[shot];
+  if (existing != null) return existing;
+  if (_shotFutures.length >= 24) {
+    _shotFutures.remove(_shotFutures.keys.first);
+  }
+  final future = api.fetchShot(shot).then((bytes) {
+    if (bytes == null) _shotFutures.remove(shot);
+    return bytes;
+  });
+  _shotFutures[shot] = future;
+  return future;
+}
 
 /// In-chat browser panel — mirrors the PWA: the agent's browser
 /// lives inside the chat. The inline card is a live preview with
@@ -1871,9 +2172,14 @@ final Map<String, Future<Uint8List?>> _shotFutures = {};
 /// ~700ms while open. Coordinates map onto the browser's
 /// 1280x800 viewport.
 class _BrowserPanel extends StatefulWidget {
-  const _BrowserPanel({required this.api});
+  const _BrowserPanel({required this.api, this.active = true});
 
   final ApiClient api;
+
+  /// Poll only while the Chat tab is visible (the PWA pauses its
+  /// browser polling while hidden too — 1 state poll/sec forever
+  /// on other tabs is pure waste).
+  final bool active;
 
   @override
   State<_BrowserPanel> createState() => _BrowserPanelState();
@@ -1895,13 +2201,31 @@ class _BrowserPanelState extends State<_BrowserPanel> {
   bool _pollingState = false;
   bool _fetchingFrame = false;
   bool _stopping = false;
+  bool _togglingControl = false;
+  bool _fullScreenOpen = false;
 
   bool get _controlled => _state?.userControlled ?? false;
   bool get _open => _state?.open ?? false;
+  bool get _shouldPoll => widget.active && !_fullScreenOpen;
 
   @override
   void initState() {
     super.initState();
+    _syncPolling();
+  }
+
+  @override
+  void didUpdateWidget(_BrowserPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active != oldWidget.active) _syncPolling();
+  }
+
+  void _syncPolling() {
+    _stateTimer?.cancel();
+    _frameTimer?.cancel();
+    _stateTimer = null;
+    _frameTimer = null;
+    if (!_shouldPoll) return;
     unawaited(_pollState());
     _stateTimer = Timer.periodic(
       const Duration(seconds: 1),
@@ -1953,8 +2277,28 @@ class _BrowserPanelState extends State<_BrowserPanel> {
   }
 
   Future<void> _toggleControl() async {
-    final s = await widget.api.browserControl(_controlled ? 'release' : 'take');
-    _applyState(s);
+    if (_togglingControl) return; // a double tap sent take+take
+    _togglingControl = true;
+    try {
+      final s = await widget.api.browserControl(
+        _controlled ? 'release' : 'take',
+      );
+      if (!mounted) return;
+      if (s == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              "Couldn't change browser control — check the connection and try again.",
+            ),
+            backgroundColor: LindaTheme.danger,
+          ),
+        );
+        return;
+      }
+      _applyState(s);
+    } finally {
+      _togglingControl = false;
+    }
   }
 
   /// "Stop task": ask the server to stop the running task.
@@ -1978,6 +2322,8 @@ class _BrowserPanelState extends State<_BrowserPanel> {
   /// "Open browser": the full-screen browser view (tabs, address
   /// bar, tap-to-click + direct typing in control mode).
   Future<void> _openBrowser() async {
+    _fullScreenOpen = true;
+    _syncPolling(); // the full-screen view polls; don't double-poll
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         fullscreenDialog: true,
@@ -1988,9 +2334,9 @@ class _BrowserPanelState extends State<_BrowserPanel> {
         ),
       ),
     );
+    _fullScreenOpen = false;
     if (!mounted) return;
-    unawaited(_pollState());
-    unawaited(_fetchFrame());
+    _syncPolling();
   }
 
   @override
@@ -2208,6 +2554,7 @@ class _BrowserFullScreenState extends State<_BrowserFullScreen> {
   bool _pollingState = false;
   bool _fetchingFrame = false;
   bool _stopping = false;
+  bool _togglingControl = false;
 
   final TextEditingController _addressCtrl = TextEditingController();
   final FocusNode _addressFocus = FocusNode();
@@ -2306,15 +2653,32 @@ class _BrowserFullScreenState extends State<_BrowserFullScreen> {
   }
 
   Future<void> _toggleControl() async {
-    final taking = !_controlled;
-    final s = await widget.api.browserControl(taking ? 'take' : 'release');
-    _applyState(s);
-    if (!mounted) return;
-    if (taking && (_state?.userControlled ?? false)) {
-      _hiddenFocus.requestFocus();
-    } else if (!taking) {
-      _hiddenFocus.unfocus();
-      _addressFocus.unfocus();
+    if (_togglingControl) return;
+    _togglingControl = true;
+    try {
+      final taking = !_controlled;
+      final s = await widget.api.browserControl(taking ? 'take' : 'release');
+      if (!mounted) return;
+      if (s == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              "Couldn't change browser control — check the connection and try again.",
+            ),
+            backgroundColor: LindaTheme.danger,
+          ),
+        );
+        return;
+      }
+      _applyState(s);
+      if (taking && (_state?.userControlled ?? false)) {
+        _hiddenFocus.requestFocus();
+      } else if (!taking) {
+        _hiddenFocus.unfocus();
+        _addressFocus.unfocus();
+      }
+    } finally {
+      _togglingControl = false;
     }
   }
 
@@ -2393,12 +2757,16 @@ class _BrowserFullScreenState extends State<_BrowserFullScreen> {
         }
       }
     } else if (value.length < prev.length && prev.startsWith(value)) {
-      for (var i = 0; i < prev.length - value.length; i++) {
+      // Count characters (runes), not UTF-16 units: deleting one
+      // emoji used to send two Backspaces and eat the character
+      // before it in the page.
+      final deleted = prev.runes.length - value.runes.length;
+      for (var i = 0; i < deleted; i++) {
         _sendInput({'type': 'key', 'key': 'Backspace'});
       }
     } else if (value != prev) {
       // Autocorrect / paste-over: erase the old buffer, type the new.
-      for (var i = 0; i < prev.length; i++) {
+      for (var i = 0; i < prev.runes.length; i++) {
         _sendInput({'type': 'key', 'key': 'Backspace'});
       }
       if (value.isNotEmpty) _sendInput({'type': 'type', 'text': value});
@@ -2939,10 +3307,7 @@ class _StepCard extends StatelessWidget {
             if (shot != null && shot.isNotEmpty) ...[
               const SizedBox(height: 8),
               FutureBuilder<Uint8List?>(
-                future: _shotFutures.putIfAbsent(
-                  shot,
-                  () => api.fetchShot(shot),
-                ),
+                future: _shotFuture(api, shot),
                 builder: (context, snap) {
                   final bytes = snap.data;
                   if (bytes == null) return const SizedBox.shrink();

@@ -21,6 +21,7 @@ class SettingsScreen extends StatefulWidget {
     this.onShowTour,
     required this.onConfigChanged,
     this.onOpenChat,
+    this.active = true,
     super.key,
   });
 
@@ -37,6 +38,12 @@ class SettingsScreen extends StatefulWidget {
   final void Function()? onShowTour;
   final void Function(ServerConfig config) onConfigChanged;
   final void Function()? onOpenChat; // switch to the Chat tab (Connect flow)
+
+  /// True while this tab is visible. Becoming visible reloads
+  /// settings/connections/memory (they change from chat too — a
+  /// connection finished in the secure box, a fact Linda saved);
+  /// leaving the tab re-masks a revealed key.
+  final bool active;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -113,8 +120,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _autoSpeak = false; // voice: read replies aloud (default OFF)
   List<ConnectionStatus> _connections = [];
   bool _connectionsLoading = true;
+  bool _connectionsFailed = false;
+  int _connectionsGen = 0;
   List<MemoryFact> _memories = [];
   bool _memoriesLoading = true;
+  bool _memoriesFailed = false;
+  int _memoriesGen = 0;
   bool _memoryBusy = false;
   String? _memoryMessage;
   bool _memoryIsError = false;
@@ -140,17 +151,43 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _loadVoicePrefs();
   }
 
+  @override
+  void didUpdateWidget(SettingsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // After Save, the parent hands back the normalized config —
+    // show the address as it was actually saved (scheme added,
+    // trailing slash dropped) instead of the raw typed text.
+    if (widget.config.baseUrl != oldWidget.config.baseUrl &&
+        ServerConfig.normalizeBaseUrl(_urlCtrl.text) == widget.config.baseUrl) {
+      _urlCtrl.text = widget.config.baseUrl;
+    }
+    if (widget.active && !oldWidget.active) {
+      _load();
+      _loadConnections();
+      _loadMemories();
+    } else if (!widget.active && oldWidget.active && _revealedKey != null) {
+      // Leaving Settings re-masks a revealed key.
+      setState(() => _revealedKey = null);
+    }
+  }
+
   Future<void> _loadMemories() async {
+    final gen = ++_memoriesGen;
     try {
       final list = await widget.api.getMemories();
-      if (!mounted) return;
+      if (!mounted || gen != _memoriesGen) return;
       setState(() {
         _memories = list;
         _memoriesLoading = false;
+        _memoriesFailed = false;
       });
     } catch (_) {
-      if (!mounted) return;
-      setState(() => _memoriesLoading = false);
+      if (!mounted || gen != _memoriesGen) return;
+      // A failed load is not "nothing saved" — say so, with retry.
+      setState(() {
+        _memoriesLoading = false;
+        _memoriesFailed = _memories.isEmpty;
+      });
     }
   }
 
@@ -174,8 +211,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _memoryMessage = 'Saved — Linda will remember it in every chat.';
         _memoryIsError = false;
       });
-      _memoryKeyCtrl.clear();
-      _memoryValueCtrl.clear();
+      // Clear only what was just saved — text typed while the save
+      // was in flight is the next fact, not this one.
+      if (_memoryKeyCtrl.text.trim() == key) _memoryKeyCtrl.clear();
+      if (_memoryValueCtrl.text.trim() == value) _memoryValueCtrl.clear();
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -208,16 +247,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _loadConnections() async {
+    final gen = ++_connectionsGen;
     try {
       final list = await widget.api.getConnections();
-      if (!mounted) return;
+      if (!mounted || gen != _connectionsGen) return;
       setState(() {
         _connections = list;
         _connectionsLoading = false;
+        _connectionsFailed = false;
       });
     } catch (_) {
-      if (!mounted) return;
-      setState(() => _connectionsLoading = false);
+      if (!mounted || gen != _connectionsGen) return;
+      setState(() {
+        _connectionsLoading = false;
+        _connectionsFailed = _connections.isEmpty;
+      });
     }
   }
 
@@ -283,8 +327,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
   }
 
-  Future<void> _load() async {
-    final genAtLoad = _editGen;
+  Future<void> _load({int? genAtLoad}) async {
+    genAtLoad ??= _editGen;
     try {
       final s = await widget.api.getSettings();
       if (!mounted) return;
@@ -385,9 +429,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (!mounted) return;
       setState(() {
         _viewingKey = false;
-        _viewKeyError =
-            "Couldn't show the key — this server may not support "
-            'viewing it yet. It stays masked.';
+        // Same guard as the success path: no stale error under a
+        // provider the user switched to meanwhile.
+        if (_provider == provider) {
+          _viewKeyError =
+              "Couldn't show the key — this server may not support "
+              'viewing it yet. It stays masked.';
+        }
       });
     }
   }
@@ -419,6 +467,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     );
     if (ok != true || !mounted) return;
+    final genAtRemove = _editGen;
     setState(() => _removingKey = true);
     try {
       await widget.api.updateSettings({'${provider}_api_key': ''});
@@ -430,7 +479,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _message = '$label key removed.';
         _messageIsError = false;
       });
-      await _load();
+      await _load(genAtLoad: genAtRemove);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -458,9 +507,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return;
     }
     final maxSteps = int.tryParse(_maxStepsCtrl.text.trim());
-    if (maxSteps == null || maxSteps < 1 || maxSteps > 50) {
+    if (_settings != null &&
+        (maxSteps == null || maxSteps < 1 || maxSteps > 50)) {
       setState(() {
         _message = 'Max steps must be between 1 and 50.';
+        _messageIsError = true;
+      });
+      return;
+    }
+    if (_settings != null && _modelCtrl.text.trim().isEmpty) {
+      setState(() {
+        _message = 'Model name cannot be empty.';
         _messageIsError = true;
       });
       return;
@@ -472,9 +529,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     // Server connection lives in secure storage on this phone only.
     final config = ServerConfig(baseUrl: url, apiToken: _tokenCtrl.text.trim());
-    await config.save();
+    try {
+      await config.save();
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _message = "Couldn't save the server connection on this phone.";
+        _messageIsError = true;
+      });
+      return;
+    }
     widget.api.updateConfig(config);
     widget.onConfigChanged(config);
+    if (!mounted) return;
+
+    if (_settings == null) {
+      // Settings never loaded (server was unreachable at open), so
+      // the form is showing defaults — writing them would overwrite
+      // the server's real provider/model/approval settings. Save
+      // only the connection, load the real settings, and let the
+      // user review before saving again.
+      await _load();
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        if (_settings != null) {
+          _message =
+              'Connection saved — settings loaded. Review them, then tap Save settings.';
+          _messageIsError = false;
+        }
+      });
+      return;
+    }
 
     // The rest goes to the server (same as the PWA). The key/model
     // fields always belong to the selected provider.
@@ -482,7 +569,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       'provider': _provider,
       'approval_mode': _approval,
       'browser_headless': _browser == 'headless',
-      'max_agent_steps': maxSteps,
+      'max_agent_steps': maxSteps ?? 15,
       '${_provider}_model': _modelCtrl.text.trim(),
     };
     if (_keyCtrl.text.trim().isNotEmpty) {
@@ -862,6 +949,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           'Pick whose key you paste below. Gemini, Groq and OpenRouter have free tiers; Claude and ChatGPT need paid credits.',
         ),
         DropdownButtonFormField<String>(
+          // Keyed by provider: initialValue alone does not follow a
+          // programmatic switch (pasting a gsk_ key auto-switches
+          // to Groq, but the dropdown kept showing Gemini).
+          key: ValueKey('provider-$_provider'),
           initialValue: _provider,
           decoration: const InputDecoration(),
           items: const [
@@ -1035,9 +1126,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
         if (_connectionsLoading)
           const Center(child: CircularProgressIndicator())
         else if (_connections.isEmpty)
-          Text(
-            "Couldn't load connections — is the server running?",
-            style: TextStyle(color: LindaTheme.mutedFor(context), fontSize: 13),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  _connectionsFailed
+                      ? "Couldn't load connections — is the server running?"
+                      : 'No connections reported by the server.',
+                  style: TextStyle(
+                    color: LindaTheme.mutedFor(context),
+                    fontSize: 13,
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: _loadConnections,
+                child: const Text('Retry'),
+              ),
+            ],
           )
         else
           ..._connections.map(_connectionRow),
@@ -1049,6 +1155,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
         const SizedBox(height: 10),
         if (_memoriesLoading)
           const Center(child: CircularProgressIndicator())
+        else if (_memoriesFailed && _memories.isEmpty)
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  "Couldn't load saved facts — is the server running?",
+                  style: TextStyle(
+                    color: LindaTheme.mutedFor(context),
+                    fontSize: 13,
+                  ),
+                ),
+              ),
+              TextButton(onPressed: _loadMemories, child: const Text('Retry')),
+            ],
+          )
         else if (_memories.isEmpty)
           Text(
             'Nothing saved yet — tell Linda "mera naam … hai, yaad rakh lo" in chat, or add a fact below.',
