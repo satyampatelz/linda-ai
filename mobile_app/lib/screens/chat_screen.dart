@@ -97,16 +97,6 @@ class _ChatScreenState extends State<ChatScreen> {
   String _listenBaseText = '';
   Timer? _listenWatchdog;
 
-  // In-chat search: the find bar searches the open chat's bubbles.
-  // Matches are (message index, start offset) pairs; the current one
-  // is highlighted stronger and scrolled into view via per-message
-  // keys. New messages re-run the search so matches stay live.
-  bool _findOpen = false;
-  final TextEditingController _findCtrl = TextEditingController();
-  final Map<int, GlobalKey> _msgKeys = {};
-  List<({int msg, int start})> _findMatches = [];
-  int _findCurrent = -1;
-
   @override
   void initState() {
     super.initState();
@@ -115,19 +105,40 @@ class _ChatScreenState extends State<ChatScreen> {
     _checkMessagingPending();
   }
 
-  /// Open the most recently active side chat (created server-side on
-  /// first run) and restore its transcript below the welcome bubble,
-  /// so reopening the app shows the same chat. Failures are silent —
-  /// the chat just starts fresh with the welcome.
+  /// First open always starts a fresh new chat — the last old chat
+  /// is NOT reopened. Old chats stay untouched in history; the fresh
+  /// chat is created server-side by its first message, so opening
+  /// the app never litters history with empty chats.
   Future<void> _initConversations() async {
+    _conversationId = null;
     await _loadConversations();
+    final draft = await DraftPrefs.loadDraft(null);
     if (!mounted) return;
-    if (_conversations.isNotEmpty) {
-      await _openConversation(_conversations.first.id, silent: true);
-    } else {
-      await _loadChatHistory(null);
-      await _loadConversations();
+    if (draft != null && _input.text.isEmpty) {
+      setState(() => _input.text = draft);
     }
+  }
+
+  /// Open a fresh, empty new chat (nothing created server-side yet).
+  void _openFreshChat() {
+    _flushDraft();
+    _historyLoadGen++; // drop any in-flight history load
+    setState(() {
+      _conversationId = null;
+      _editingHistoryIndex = null;
+      _steps = [];
+      _pendingApproval = null;
+      _messages
+        ..clear()
+        ..add(_welcome());
+    });
+    unawaited(
+      DraftPrefs.loadDraft(null).then((draft) {
+        if (mounted && draft != null && _input.text.isEmpty) {
+          setState(() => _input.text = draft);
+        }
+      }),
+    );
   }
 
   Future<void> _loadConversations() async {
@@ -251,13 +262,8 @@ class _ChatScreenState extends State<ChatScreen> {
       _showError('Wait for the current task to finish, or stop it first.');
       return;
     }
-    try {
-      final id = await widget.api.createConversation();
-      await _loadConversations();
-      await _openConversation(id);
-    } catch (e) {
-      _handleApiError(e);
-    }
+    _input.clear();
+    _openFreshChat();
   }
 
   Future<void> _deleteConversation(Conversation c) async {
@@ -287,30 +293,59 @@ class _ChatScreenState extends State<ChatScreen> {
       await widget.api.deleteConversation(c.id);
       await _loadConversations();
       if (c.id == _conversationId) {
-        if (_conversations.isNotEmpty) {
-          await _openConversation(_conversations.first.id);
-        } else {
-          await _newConversation();
-        }
+        // Deleted the open chat — land on a fresh new chat.
+        _input.clear();
+        _openFreshChat();
       }
     } catch (e) {
       _handleApiError(e);
     }
   }
 
-  /// Pin or unpin a side chat — pinned chats stay on top of the list.
-  /// An older server without POST /conversations/{id}/pin answers 404:
-  /// show a snackbar and leave the list as it is, never crash.
-  Future<void> _togglePin(Conversation c) async {
+  /// Rename a side chat from the history list. The dialog is
+  /// prefilled with the current title; saving PATCHes the server
+  /// and refreshes the list. An older server without the endpoint
+  /// shows a snackbar instead of crashing.
+  Future<void> _renameConversation(Conversation c) async {
+    final controller = TextEditingController(text: c.title);
+    final title = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Rename chat'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLength: 80,
+          textInputAction: TextInputAction.done,
+          decoration: const InputDecoration(hintText: 'Chat name'),
+          onSubmitted: (v) => Navigator.pop(dialogContext, v.trim()),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () =>
+                Navigator.pop(dialogContext, controller.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (title == null || title.isEmpty || title == c.title || !mounted) {
+      return;
+    }
     try {
-      await widget.api.pinConversation(c.id, !c.pinned);
+      await widget.api.renameConversation(c.id, title);
       await _loadConversations();
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            "Pinning needs a newer server — this server doesn't support it yet.",
+            "Couldn't rename — this server doesn't support it yet.",
           ),
           backgroundColor: LindaTheme.amber,
         ),
@@ -372,75 +407,8 @@ class _ChatScreenState extends State<ChatScreen> {
     _draftTimer?.cancel();
     unawaited(_voice.dispose());
     _input.dispose();
-    _findCtrl.dispose();
     _scroll.dispose();
     super.dispose();
-  }
-
-  // ---- In-chat search ----
-  void _runFind() {
-    final query = _findCtrl.text.trim();
-    final matches = <({int msg, int start})>[];
-    if (query.isNotEmpty) {
-      final q = query.toLowerCase();
-      for (var i = 0; i < _messages.length; i++) {
-        final text = _messages[i].text.toLowerCase();
-        var idx = text.indexOf(q);
-        while (idx != -1) {
-          matches.add((msg: i, start: idx));
-          idx = text.indexOf(q, idx + q.length);
-        }
-      }
-    }
-    setState(() {
-      _findMatches = matches;
-      _findCurrent = matches.isEmpty ? -1 : 0;
-    });
-    _scrollToFindCurrent();
-  }
-
-  void _stepFind(int dir) {
-    if (_findMatches.isEmpty) return;
-    setState(() {
-      _findCurrent =
-          (_findCurrent + dir + _findMatches.length) % _findMatches.length;
-    });
-    _scrollToFindCurrent();
-  }
-
-  void _scrollToFindCurrent() {
-    if (_findCurrent < 0 || _findCurrent >= _findMatches.length) return;
-    final msgIndex = _findMatches[_findCurrent].msg;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final ctx = _msgKeys[msgIndex]?.currentContext;
-      if (ctx != null && mounted) {
-        Scrollable.ensureVisible(
-          ctx,
-          duration: const Duration(milliseconds: 300),
-          alignment: 0.3,
-        );
-      }
-    });
-  }
-
-  void _openFind() {
-    setState(() => _findOpen = true);
-    if (_findCtrl.text.trim().isNotEmpty) _runFind();
-  }
-
-  void _closeFind() {
-    setState(() {
-      _findOpen = false;
-      _findMatches = [];
-      _findCurrent = -1;
-    });
-    _findCtrl.clear();
-  }
-
-  String get _findCountText {
-    if (_findCtrl.text.trim().isEmpty) return '';
-    if (_findMatches.isEmpty) return 'No matches';
-    return '${_findCurrent + 1} of ${_findMatches.length}';
   }
 
   void _scrollToBottom() {
@@ -517,9 +485,11 @@ class _ChatScreenState extends State<ChatScreen> {
       final (taskId, conversationId) = await widget.api.startChat(
         text,
         conversationId: _conversationId,
+        newConversation: _conversationId == null,
       );
       if (!mounted) return;
       if (conversationId != null) _conversationId = conversationId;
+      unawaited(_loadConversations()); // fresh chat now in history
       _taskId = taskId;
       setState(() => _sending = false);
       _startPolling();
@@ -790,51 +760,160 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  /// Chats sheet (side chats): switch, start a new chat, or delete one.
-  void _openChatsSheet() {
+  /// Chat history sheet: tap an old chat to open it, rename or
+  /// delete it from the list, and search — the search box lives
+  /// INSIDE this history sheet only (there is no search UI on the
+  /// chat screen itself). Search asks the server
+  /// (GET /conversations/search: title or message text); on an
+  /// older server it falls back to filtering titles locally.
+  Future<void> _openChatsSheet() async {
     unawaited(_loadConversations());
-    showModalBottomSheet<void>(
+    final searchCtrl = TextEditingController();
+    var query = '';
+    List<Conversation>? searchResults;
+    Timer? searchTimer;
+    var searchGen = 0;
+
+    Future<void> runSearch(
+      String q,
+      void Function(void Function()) setSheetState,
+    ) async {
+      final gen = ++searchGen;
+      if (q.trim().isEmpty) {
+        setSheetState(() => searchResults = null);
+        return;
+      }
+      try {
+        final results = await widget.api.searchConversations(q.trim());
+        if (gen != searchGen) return; // a newer keystroke won
+        setSheetState(() => searchResults = results);
+      } catch (_) {
+        // Older server: filter the loaded titles instead.
+        if (gen != searchGen) return;
+        final needle = q.trim().toLowerCase();
+        setSheetState(
+          () => searchResults = _conversations
+              .where((c) => c.title.toLowerCase().contains(needle))
+              .toList(),
+        );
+      }
+    }
+
+    await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (sheetContext) {
         return StatefulBuilder(
           builder: (sheetContext, setSheetState) {
+            final shown = searchResults ?? _conversations;
             return DraggableScrollableSheet(
-              initialChildSize: 0.7,
+              initialChildSize: 0.78,
               minChildSize: 0.4,
-              maxChildSize: 0.9,
+              maxChildSize: 0.92,
               builder: (context, scrollController) {
                 return Container(
                   decoration: BoxDecoration(
                     color: LindaTheme.sheetFor(context),
-                    borderRadius: BorderRadius.vertical(
-                      top: Radius.circular(18),
+                    borderRadius: const BorderRadius.vertical(
+                      top: Radius.circular(24),
+                    ),
+                    border: Border.all(
+                      color: LindaTheme.borderFor(context),
+                      width: 0.75,
                     ),
                   ),
                   child: Column(
                     children: [
+                      const SizedBox(height: 10),
+                      Container(
+                        width: 42,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: LindaTheme.mutedFor(
+                            context,
+                          ).withValues(alpha: 0.35),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                      ),
                       Padding(
-                        padding: const EdgeInsets.all(16),
+                        padding: const EdgeInsets.fromLTRB(16, 10, 8, 4),
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
                             const Text(
-                              'Chats',
+                              'Chat history',
                               style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w700,
+                                fontSize: 17,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: -0.2,
                               ),
                             ),
                             IconButton(
                               icon: const LindaIcon('close', size: 20),
+                              tooltip: 'Close',
                               onPressed: () => Navigator.pop(sheetContext),
                             ),
                           ],
                         ),
                       ),
                       Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                        padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                        child: TextField(
+                          controller: searchCtrl,
+                          autocorrect: false,
+                          decoration: InputDecoration(
+                            hintText: 'Search chats…',
+                            prefixIcon: const Padding(
+                              padding: EdgeInsets.all(12),
+                              child: LindaIcon('search', size: 18),
+                            ),
+                            suffixIcon: query.isEmpty
+                                ? null
+                                : IconButton(
+                                    icon: const LindaIcon('close', size: 16),
+                                    tooltip: 'Clear search',
+                                    onPressed: () {
+                                      searchCtrl.clear();
+                                      query = '';
+                                      searchGen++;
+                                      setSheetState(() => searchResults = null);
+                                    },
+                                  ),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(999),
+                              borderSide: BorderSide(
+                                color: LindaTheme.fieldBorderFor(context),
+                              ),
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(999),
+                              borderSide: const BorderSide(
+                                color: LindaTheme.accent,
+                                width: 1.5,
+                              ),
+                            ),
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 10,
+                            ),
+                          ),
+                          onChanged: (v) {
+                            query = v;
+                            searchTimer?.cancel();
+                            searchTimer = Timer(
+                              const Duration(milliseconds: 300),
+                              () => unawaited(runSearch(v, setSheetState)),
+                            );
+                            setSheetState(() {});
+                          },
+                        ),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
                         child: SizedBox(
                           width: double.infinity,
                           child: FilledButton.icon(
@@ -852,12 +931,14 @@ class _ChatScreenState extends State<ChatScreen> {
                         ),
                       ),
                       Expanded(
-                        child: _conversations.isEmpty
+                        child: shown.isEmpty
                             ? Center(
                                 child: Padding(
-                                  padding: EdgeInsets.all(24),
+                                  padding: const EdgeInsets.all(24),
                                   child: Text(
-                                    'No chats yet — start a new one.',
+                                    query.trim().isEmpty
+                                        ? 'No chats yet — start a new one.'
+                                        : 'No chats match your search.',
                                     style: TextStyle(
                                       color: LindaTheme.mutedFor(context),
                                     ),
@@ -871,42 +952,28 @@ class _ChatScreenState extends State<ChatScreen> {
                                   horizontal: 12,
                                   vertical: 4,
                                 ),
-                                itemCount: _conversations.length,
+                                itemCount: shown.length,
                                 itemBuilder: (context, i) {
-                                  final c = _conversations[i];
+                                  final c = shown[i];
                                   final active = c.id == _conversationId;
-                                  return Card(
+                                  return Container(
                                     margin: const EdgeInsets.only(bottom: 8),
-                                    color: active
-                                        ? (LindaTheme.isDark(context)
-                                              ? const Color(0xFF2A3358)
-                                              : const Color(0xFFEEF2FF))
-                                        : null,
+                                    decoration: LindaTheme.glassDecoration(
+                                      context,
+                                      radius: 16,
+                                      accentBorder: active,
+                                    ),
                                     child: ListTile(
-                                      title: Row(
-                                        children: [
-                                          if (c.pinned)
-                                            const Padding(
-                                              padding: EdgeInsets.only(
-                                                right: 6,
-                                              ),
-                                              child: LindaIcon(
-                                                'pin',
-                                                size: 14,
-                                                color: LindaTheme.accent,
-                                              ),
-                                            ),
-                                          Expanded(
-                                            child: Text(
-                                              c.title,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                fontWeight: FontWeight.w600,
-                                              ),
-                                            ),
-                                          ),
-                                        ],
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(16),
+                                      ),
+                                      title: Text(
+                                        c.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.w600,
+                                        ),
                                       ),
                                       subtitle: Text(
                                         '${_formatChatDate(c.updatedAt)}'
@@ -920,32 +987,39 @@ class _ChatScreenState extends State<ChatScreen> {
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
                                           IconButton(
-                                            icon: LindaIcon(
-                                              'pin',
-                                              size: 18,
-                                              color: c.pinned
-                                                  ? LindaTheme.accent
-                                                  : LindaTheme.mutedFor(
-                                                      context,
-                                                    ),
+                                            icon: const LindaIcon(
+                                              'edit',
+                                              size: 17,
                                             ),
-                                            tooltip: c.pinned
-                                                ? 'Unpin chat'
-                                                : 'Pin chat',
+                                            tooltip: 'Rename chat',
                                             onPressed: () async {
-                                              await _togglePin(c);
-                                              setSheetState(() {});
+                                              await _renameConversation(c);
+                                              if (query.trim().isNotEmpty) {
+                                                await runSearch(
+                                                  query,
+                                                  setSheetState,
+                                                );
+                                              } else {
+                                                setSheetState(() {});
+                                              }
                                             },
                                           ),
                                           IconButton(
                                             icon: const LindaIcon(
                                               'trash',
-                                              size: 18,
+                                              size: 17,
                                             ),
                                             tooltip: 'Delete chat',
                                             onPressed: () async {
                                               await _deleteConversation(c);
-                                              setSheetState(() {});
+                                              if (query.trim().isNotEmpty) {
+                                                await runSearch(
+                                                  query,
+                                                  setSheetState,
+                                                );
+                                              } else {
+                                                setSheetState(() {});
+                                              }
                                             },
                                           ),
                                         ],
@@ -968,6 +1042,8 @@ class _ChatScreenState extends State<ChatScreen> {
         );
       },
     );
+    searchTimer?.cancel();
+    searchCtrl.dispose();
   }
 
   @override
@@ -981,8 +1057,8 @@ class _ChatScreenState extends State<ChatScreen> {
             children: [
               ActionChip(
                 avatar: const LindaIcon('chat', size: 18),
-                label: const Text('Chats'),
-                onPressed: _openChatsSheet,
+                label: const Text('Chat history'),
+                onPressed: () => unawaited(_openChatsSheet()),
                 backgroundColor: LindaTheme.glassStrongFor(context),
               ),
               const SizedBox(width: 8),
@@ -992,70 +1068,9 @@ class _ChatScreenState extends State<ChatScreen> {
                 onPressed: () => unawaited(_newConversation()),
                 backgroundColor: LindaTheme.glassStrongFor(context),
               ),
-              const SizedBox(width: 8),
-              ActionChip(
-                avatar: const LindaIcon('search', size: 18),
-                label: const Text('Search'),
-                onPressed: _openFind,
-                backgroundColor: LindaTheme.glassStrongFor(context),
-              ),
             ],
           ),
         ),
-        if (_findOpen)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                color: LindaTheme.glassStrongFor(context),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: LindaTheme.borderFor(context),
-                  width: 0.75,
-                ),
-              ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _findCtrl,
-                      autofocus: true,
-                      decoration: const InputDecoration(
-                        hintText: 'Search in this chat…',
-                        border: InputBorder.none,
-                        isDense: true,
-                      ),
-                      onChanged: (_) => _runFind(),
-                      onSubmitted: (_) => _stepFind(1),
-                    ),
-                  ),
-                  Text(
-                    _findCountText,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: LindaTheme.mutedFor(context),
-                    ),
-                  ),
-                  IconButton(
-                    icon: const LindaIcon('chevron_up', size: 20),
-                    tooltip: 'Previous match',
-                    onPressed: () => _stepFind(-1),
-                  ),
-                  IconButton(
-                    icon: const LindaIcon('chevron_down', size: 20),
-                    tooltip: 'Next match',
-                    onPressed: () => _stepFind(1),
-                  ),
-                  IconButton(
-                    icon: const LindaIcon('close', size: 16),
-                    tooltip: 'Close search',
-                    onPressed: _closeFind,
-                  ),
-                ],
-              ),
-            ),
-          ),
         Expanded(
           child: ListView.builder(
             controller: _scroll,
@@ -1063,30 +1078,16 @@ class _ChatScreenState extends State<ChatScreen> {
             itemCount: _messages.length,
             itemBuilder: (context, i) {
               final m = _messages[i];
-              // The current find match inside this bubble (its start
-              // offset), or null when the current match is elsewhere.
-              int? currentStart;
-              if (_findOpen &&
-                  _findCurrent >= 0 &&
-                  _findCurrent < _findMatches.length &&
-                  _findMatches[_findCurrent].msg == i) {
-                currentStart = _findMatches[_findCurrent].start;
-              }
-              return Container(
-                key: _msgKeys.putIfAbsent(i, () => GlobalKey()),
-                child: _MessageBubble(
-                  msg: m,
-                  speaking: _speakingIndex == i,
-                  onSpeak: () => _speakMessage(i),
-                  fontSize: widget.fontSize,
-                  findQuery: _findOpen ? _findCtrl.text.trim() : '',
-                  currentMatchStart: currentStart,
-                  // My own saved messages (not the welcome bubble) get an
-                  // edit action while no task is running.
-                  onEdit: m.role == 'user' && _taskId == null && i > 0
-                      ? () => _startEdit(i)
-                      : null,
-                ),
+              return _MessageBubble(
+                msg: m,
+                speaking: _speakingIndex == i,
+                onSpeak: () => _speakMessage(i),
+                fontSize: widget.fontSize,
+                // My own saved messages (not the welcome bubble) get an
+                // edit action while no task is running.
+                onEdit: m.role == 'user' && _taskId == null && i > 0
+                    ? () => _startEdit(i)
+                    : null,
               );
             },
           ),
@@ -1196,8 +1197,6 @@ class _MessageBubble extends StatelessWidget {
     required this.speaking,
     this.onEdit,
     this.fontSize = 'medium',
-    this.findQuery = '',
-    this.currentMatchStart,
   });
 
   final _ChatMsg msg;
@@ -1208,51 +1207,10 @@ class _MessageBubble extends StatelessWidget {
   /// Chat text size from Settings (small / medium / large).
   final String fontSize;
 
-  /// In-chat search: the query to highlight ("" = no search) and the
-  /// start offset of the current match inside this bubble, if any.
-  final String findQuery;
-  final int? currentMatchStart;
-
-  /// Message text as spans: plain when not searching, amber
-  /// highlights on every match and orange on the current one.
-  List<TextSpan> _highlightSpans(String text, TextStyle base) {
-    if (findQuery.isEmpty) {
-      return [TextSpan(text: text, style: base)];
-    }
-    final lower = text.toLowerCase();
-    final q = findQuery.toLowerCase();
-    final spans = <TextSpan>[];
-    var pos = 0;
-    var idx = lower.indexOf(q);
-    while (idx != -1) {
-      if (idx > pos) {
-        spans.add(TextSpan(text: text.substring(pos, idx), style: base));
-      }
-      final isCurrent = currentMatchStart != null && idx == currentMatchStart;
-      spans.add(
-        TextSpan(
-          text: text.substring(idx, idx + q.length),
-          style: base.copyWith(
-            backgroundColor: isCurrent
-                ? const Color(0xFFF59E0B)
-                : const Color(0x73FBBF24),
-            color: isCurrent ? Colors.white : base.color,
-          ),
-        ),
-      );
-      pos = idx + q.length;
-      idx = lower.indexOf(q, pos);
-    }
-    if (pos < text.length) {
-      spans.add(TextSpan(text: text.substring(pos), style: base));
-    }
-    return spans;
-  }
-
   @override
   Widget build(BuildContext context) {
     final isUser = msg.role == 'user';
-    return Align(
+    final bubble = Align(
       alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -1269,17 +1227,17 @@ class _MessageBubble extends StatelessWidget {
                       maxWidth: MediaQuery.of(context).size.width * 0.86,
                     ),
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 13,
-                      vertical: 10,
+                      horizontal: 15,
+                      vertical: 11,
                     ),
                     decoration: BoxDecoration(
                       gradient: isUser ? LindaTheme.userBubbleGradient : null,
                       color: isUser ? null : LindaTheme.agentBubbleFor(context),
                       borderRadius: BorderRadius.only(
-                        topLeft: const Radius.circular(18),
-                        topRight: const Radius.circular(18),
-                        bottomLeft: Radius.circular(isUser ? 18 : 5),
-                        bottomRight: Radius.circular(isUser ? 5 : 18),
+                        topLeft: const Radius.circular(20),
+                        topRight: const Radius.circular(20),
+                        bottomLeft: Radius.circular(isUser ? 20 : 6),
+                        bottomRight: Radius.circular(isUser ? 6 : 20),
                       ),
                       border: Border.all(
                         color: LindaTheme.borderFor(context),
@@ -1340,19 +1298,16 @@ class _MessageBubble extends StatelessWidget {
                             ],
                           )
                         else
-                          RichText(
-                            text: TextSpan(
-                              children: _highlightSpans(
-                                msg.text,
-                                TextStyle(
-                                  fontSize: LindaTheme.chatFontSize(fontSize),
-                                  color: isUser
-                                      ? Colors.white
-                                      : (msg.isError
-                                            ? LindaTheme.danger
-                                            : LindaTheme.textFor(context)),
-                                ),
-                              ),
+                          Text(
+                            msg.text,
+                            style: TextStyle(
+                              fontSize: LindaTheme.chatFontSize(fontSize),
+                              height: 1.45,
+                              color: isUser
+                                  ? Colors.white
+                                  : (msg.isError
+                                        ? LindaTheme.danger
+                                        : LindaTheme.textFor(context)),
                             ),
                           ),
                         if (msg.isWorking && msg.stepLine != null) ...[
@@ -1452,6 +1407,22 @@ class _MessageBubble extends StatelessWidget {
           ),
         ],
       ),
+    );
+    // Gentle one-shot entrance (fade + rise) when a bubble first
+    // appears; skipped when the system asks for reduced motion.
+    if (MediaQuery.of(context).disableAnimations) return bubble;
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: 1),
+      duration: const Duration(milliseconds: 280),
+      curve: Curves.easeOutCubic,
+      builder: (context, t, child) => Opacity(
+        opacity: t,
+        child: Transform.translate(
+          offset: Offset(0, 6 * (1 - t)),
+          child: child,
+        ),
+      ),
+      child: bubble,
     );
   }
 }
@@ -1772,18 +1743,14 @@ class _Composer extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: EdgeInsets.fromLTRB(
-        12,
+      margin: EdgeInsets.fromLTRB(
         10,
-        12,
+        4,
+        10,
         10 + MediaQuery.of(context).padding.bottom,
       ),
-      decoration: BoxDecoration(
-        color: LindaTheme.glassFor(context),
-        border: Border(
-          top: BorderSide(color: LindaTheme.borderFor(context), width: 0.75),
-        ),
-      ),
+      padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
+      decoration: LindaTheme.glassDecoration(context, radius: 30),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.end,
         children: [
@@ -1893,13 +1860,16 @@ class _Composer extends StatelessWidget {
 /// every rebuild (the steps sheet rebuilds on each poll).
 final Map<String, Future<Uint8List?>> _shotFutures = {};
 
-/// In-chat browser panel (v0.11) — mirrors the PWA: the agent's browser
-/// lives inside the chat. Three buttons: "Open browser" (full-screen
-/// live view), "Stop task" (stop the running task), "Take control"
-/// (hands the browser to the user — taps + typing forwarded into the
-/// page, agent waits), "Give back to Linda" returns it. Polls
-/// /browser/state every second and refreshes the frame ~700ms while
-/// open. Coordinates map onto the browser's 1280x800 viewport.
+/// In-chat browser panel — mirrors the PWA: the agent's browser
+/// lives inside the chat. The inline card is a live preview with
+/// three actions: "Open browser" (the full-screen browser view),
+/// "Stop task", and "Take control" / "Give back to Linda". There
+/// is deliberately NO Screenshot button, NO Bookmark button and NO
+/// Type/Send/Enter row: in control mode the user taps and types
+/// directly in the full-screen page (see _BrowserFullScreen).
+/// Polls /browser/state every second and refreshes the frame
+/// ~700ms while open. Coordinates map onto the browser's
+/// 1280x800 viewport.
 class _BrowserPanel extends StatefulWidget {
   const _BrowserPanel({required this.api});
 
@@ -1925,11 +1895,6 @@ class _BrowserPanelState extends State<_BrowserPanel> {
   bool _pollingState = false;
   bool _fetchingFrame = false;
   bool _stopping = false;
-  final TextEditingController _typeController = TextEditingController();
-
-  // Saved browser pages (GET /browser/bookmarks) — loaded once at
-  // startup and after every save/delete/open.
-  List<Bookmark> _bookmarks = [];
 
   bool get _controlled => _state?.userControlled ?? false;
   bool get _open => _state?.open ?? false;
@@ -1938,7 +1903,6 @@ class _BrowserPanelState extends State<_BrowserPanel> {
   void initState() {
     super.initState();
     unawaited(_pollState());
-    unawaited(_loadBookmarks());
     _stateTimer = Timer.periodic(
       const Duration(seconds: 1),
       (_) => unawaited(_pollState()),
@@ -1952,7 +1916,6 @@ class _BrowserPanelState extends State<_BrowserPanel> {
   void dispose() {
     _stateTimer?.cancel();
     _frameTimer?.cancel();
-    _typeController.dispose();
     super.dispose();
   }
 
@@ -1989,86 +1952,6 @@ class _BrowserPanelState extends State<_BrowserPanel> {
     unawaited(_fetchFrame());
   }
 
-  Future<void> _loadBookmarks() async {
-    try {
-      final list = await widget.api.getBookmarks();
-      if (!mounted) return;
-      setState(() => _bookmarks = list);
-    } catch (_) {
-      // bookmarks are a bonus — the panel works without them
-    }
-  }
-
-  /// "Bookmark": save the page currently open in the panel. Same URL
-  /// twice just updates the title — no duplicates.
-  Future<void> _saveBookmark() async {
-    final url = _state?.url ?? '';
-    if (url.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('No page is open to bookmark yet.')),
-      );
-      return;
-    }
-    var title = url;
-    try {
-      final u = Uri.parse(url);
-      title = u.host + u.path;
-    } catch (_) {
-      title = url;
-    }
-    try {
-      await widget.api.saveBookmark(url, title);
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Bookmarked')));
-      await _loadBookmarks();
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text("Couldn't save the bookmark: $e"),
-          backgroundColor: LindaTheme.danger,
-        ),
-      );
-    }
-  }
-
-  /// Reopen a saved page in the agent browser — it shows live in the
-  /// panel, like a page the agent opened itself.
-  Future<void> _openBookmark(Bookmark b) async {
-    final s = await widget.api.openBrowserUrl(b.url);
-    if (!mounted) return;
-    if (s != null) {
-      _applyState(s);
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Opened ${b.title}')));
-    } else {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text("Couldn't open that page."),
-          backgroundColor: LindaTheme.danger,
-        ),
-      );
-    }
-  }
-
-  Future<void> _deleteBookmark(Bookmark b) async {
-    try {
-      await widget.api.deleteBookmark(b.id);
-      await _loadBookmarks();
-    } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text("Couldn't remove the bookmark."),
-          backgroundColor: LindaTheme.danger,
-        ),
-      );
-    }
-  }
-
   Future<void> _toggleControl() async {
     final s = await widget.api.browserControl(_controlled ? 'release' : 'take');
     _applyState(s);
@@ -2092,60 +1975,22 @@ class _BrowserPanelState extends State<_BrowserPanel> {
     );
   }
 
-  /// "Open browser": the live view, full screen (tap to close).
+  /// "Open browser": the full-screen browser view (tabs, address
+  /// bar, tap-to-click + direct typing in control mode).
   Future<void> _openBrowser() async {
-    if (_frame == null) await _fetchFrame();
-    if (!mounted) return;
-    final frame = _frame;
-    if (frame == null) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Loading the live view…')));
-      return;
-    }
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => Dialog.fullscreen(
-        backgroundColor: const Color(0xD10F1223),
-        child: GestureDetector(
-          onTap: () => Navigator.of(dialogContext).pop(),
-          child: Center(
-            child: Padding(
-              padding: const EdgeInsets.all(18),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: Image.memory(frame, fit: BoxFit.contain),
-              ),
-            ),
-          ),
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (context) => _BrowserFullScreen(
+          api: widget.api,
+          initialState: _state,
+          initialFrame: _frame,
         ),
       ),
     );
-  }
-
-  Future<void> _sendInput(Map<String, dynamic> input) async {
-    final s = await widget.api.browserInput(input);
-    _applyState(s);
-  }
-
-  void _onTap(TapDownDetails details, Size size) {
-    if (!_controlled || size.width == 0 || size.height == 0) return;
-    final x = (details.localPosition.dx / size.width * _viewportW).clamp(
-      0.0,
-      _viewportW,
-    );
-    final y = (details.localPosition.dy / size.height * _viewportH).clamp(
-      0.0,
-      _viewportH,
-    );
-    unawaited(_sendInput({'type': 'click', 'x': x, 'y': y}));
-  }
-
-  void _sendType() {
-    final text = _typeController.text;
-    if (text.isEmpty) return;
-    _typeController.clear();
-    unawaited(_sendInput({'type': 'type', 'text': text}));
+    if (!mounted) return;
+    unawaited(_pollState());
+    unawaited(_fetchFrame());
   }
 
   @override
@@ -2155,28 +2000,17 @@ class _BrowserPanelState extends State<_BrowserPanel> {
     final controlled = state.userControlled;
     return Container(
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-      decoration: BoxDecoration(
-        color: LindaTheme.glassStrongFor(context),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(
-          color: controlled ? LindaTheme.accent : LindaTheme.borderFor(context),
-          width: controlled ? 1.5 : 0.75,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: controlled
-                ? LindaTheme.accent.withValues(alpha: 0.35)
-                : const Color(0x235A6EA0),
-            blurRadius: controlled ? 16 : 8,
-            offset: const Offset(0, 3),
-          ),
-        ],
+      decoration: LindaTheme.glassDecoration(
+        context,
+        radius: 18,
+        accentBorder: controlled,
       ),
+      clipBehavior: Clip.antiAlias,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(11, 8, 11, 6),
+            padding: const EdgeInsets.fromLTRB(12, 9, 12, 6),
             child: Row(
               children: [
                 Container(
@@ -2195,7 +2029,7 @@ class _BrowserPanelState extends State<_BrowserPanel> {
                     'Browser — live',
                     style: TextStyle(
                       fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
+                      fontWeight: FontWeight.w700,
                     ),
                   ),
                 ),
@@ -2213,7 +2047,7 @@ class _BrowserPanelState extends State<_BrowserPanel> {
             ),
           ),
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
             decoration: BoxDecoration(
               color: LindaTheme.isDark(context)
                   ? const Color(0x8C1B2340)
@@ -2235,18 +2069,23 @@ class _BrowserPanelState extends State<_BrowserPanel> {
               ),
             ),
           ),
+          // Live preview — tap to open the full-screen browser.
           LayoutBuilder(
             builder: (context, constraints) {
               final w = constraints.maxWidth;
               final h = w * _viewportH / _viewportW;
               return GestureDetector(
-                onTapDown: (d) => _onTap(d, Size(w, h)),
+                onTap: () => unawaited(_openBrowser()),
                 child: SizedBox(
                   width: w,
                   height: h,
                   child: _frame == null
                       ? const Center(child: CircularProgressIndicator())
-                      : Image.memory(_frame!, fit: BoxFit.fill),
+                      : Image.memory(
+                          _frame!,
+                          fit: BoxFit.fill,
+                          gaplessPlayback: true,
+                        ),
                 ),
               );
             },
@@ -2308,103 +2147,740 @@ class _BrowserPanelState extends State<_BrowserPanel> {
                     ),
                   ),
                 ),
-                const SizedBox(width: 7),
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: () => unawaited(_saveBookmark()),
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 4,
-                        vertical: 10,
-                      ),
-                    ),
-                    child: const FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Text('Bookmark'),
-                    ),
-                  ),
-                ),
               ],
             ),
           ),
-          if (_bookmarks.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(11, 0, 11, 11),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Divider(height: 1),
-                  const SizedBox(height: 6),
-                  Text(
-                    'Saved pages',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      color: LindaTheme.mutedFor(context),
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  ..._bookmarks.map(
-                    (b) => Row(
-                      children: [
-                        Expanded(
-                          child: TextButton(
-                            onPressed: () => unawaited(_openBookmark(b)),
-                            style: TextButton.styleFrom(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 2,
-                                vertical: 2,
-                              ),
-                              alignment: Alignment.centerLeft,
-                            ),
-                            child: Text(
-                              b.title.isNotEmpty ? b.title : b.url,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 13),
-                            ),
-                          ),
-                        ),
-                        IconButton(
-                          icon: const LindaIcon('close', size: 14),
-                          tooltip: 'Remove bookmark',
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(),
-                          onPressed: () => unawaited(_deleteBookmark(b)),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
           if (controlled)
             Padding(
-              padding: const EdgeInsets.fromLTRB(11, 0, 11, 11),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _typeController,
-                      decoration: const InputDecoration(
-                        hintText: 'Type into the browser…',
-                        isDense: true,
-                      ),
-                      onSubmitted: (_) => _sendType(),
-                    ),
-                  ),
-                  const SizedBox(width: 7),
-                  FilledButton(onPressed: _sendType, child: const Text('Send')),
-                  const SizedBox(width: 7),
-                  OutlinedButton(
-                    onPressed: () =>
-                        unawaited(_sendInput({'type': 'key', 'key': 'Enter'})),
-                    child: const Text('Enter'),
-                  ),
-                ],
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 11),
+              child: Text(
+                'You have control — open the browser to tap and type '
+                'directly in the page.',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: LindaTheme.mutedFor(context),
+                ),
               ),
             ),
         ],
+      ),
+    );
+  }
+}
+
+/// Full-screen browser view: tab bar (switch / close / + new tab),
+/// back / forward / reload, an address bar that is editable in
+/// control mode, the live page, and Take control / Give back to
+/// Linda pinned at the bottom. Minimize (top corner) returns to
+/// the chat — the browser itself stays open on the server.
+///
+/// Direct typing approach: there is no Type/Send/Enter row. In
+/// control mode a hidden (invisible, 1px) text field holds the
+/// keyboard focus; tapping the page forwards the click AND focuses
+/// that field, so the phone keyboard types "into the page". Each
+/// change is diffed against the previous buffer: added text is
+/// forwarded as {type: type}, deletions as Backspace keys, and
+/// the keyboard's send/enter action as an Enter key. Inputs are
+/// queued in order so fast typing cannot arrive reordered.
+class _BrowserFullScreen extends StatefulWidget {
+  const _BrowserFullScreen({
+    required this.api,
+    required this.initialState,
+    required this.initialFrame,
+  });
+
+  final ApiClient api;
+  final BrowserState? initialState;
+  final Uint8List? initialFrame;
+
+  @override
+  State<_BrowserFullScreen> createState() => _BrowserFullScreenState();
+}
+
+class _BrowserFullScreenState extends State<_BrowserFullScreen> {
+  static const double _viewportW = 1280;
+  static const double _viewportH = 800;
+
+  BrowserState? _state;
+  Uint8List? _frame;
+  Timer? _stateTimer;
+  Timer? _frameTimer;
+  bool _pollingState = false;
+  bool _fetchingFrame = false;
+  bool _stopping = false;
+
+  final TextEditingController _addressCtrl = TextEditingController();
+  final FocusNode _addressFocus = FocusNode();
+
+  // Hidden keyboard-capture field (see class doc).
+  final TextEditingController _hiddenCtrl = TextEditingController();
+  final FocusNode _hiddenFocus = FocusNode();
+  String _typedPrev = '';
+  bool _resettingTyped = false;
+
+  // Scroll forwarding: accumulate drag distance, send debounced.
+  double _scrollAccum = 0;
+  Timer? _scrollTimer;
+
+  // Inputs run one after another, in the order the user made them.
+  Future<void> _inputChain = Future<void>.value();
+
+  bool get _controlled => _state?.userControlled ?? false;
+  bool get _open => _state?.open ?? false;
+
+  @override
+  void initState() {
+    super.initState();
+    _state = widget.initialState;
+    _frame = widget.initialFrame;
+    _addressCtrl.text = _state?.url ?? '';
+    unawaited(_pollState());
+    if (_open) unawaited(_fetchFrame());
+    _stateTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => unawaited(_pollState()),
+    );
+    _frameTimer = Timer.periodic(const Duration(milliseconds: 700), (_) {
+      if (_open) unawaited(_fetchFrame());
+    });
+    if (_controlled) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _hiddenFocus.requestFocus();
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _stateTimer?.cancel();
+    _frameTimer?.cancel();
+    _scrollTimer?.cancel();
+    _addressCtrl.dispose();
+    _addressFocus.dispose();
+    _hiddenCtrl.dispose();
+    _hiddenFocus.dispose();
+    super.dispose();
+  }
+
+  void _applyState(BrowserState? s) {
+    if (!mounted || s == null) return;
+    setState(() => _state = s);
+    // Keep the address bar in sync while the user is not editing it.
+    if (!_addressFocus.hasFocus && _addressCtrl.text != s.url) {
+      _addressCtrl.text = s.url;
+    }
+    if (s.open) unawaited(_fetchFrame());
+  }
+
+  Future<void> _pollState() async {
+    if (_pollingState) return;
+    _pollingState = true;
+    try {
+      _applyState(await widget.api.browserState());
+    } finally {
+      _pollingState = false;
+    }
+  }
+
+  Future<void> _fetchFrame() async {
+    if (_fetchingFrame) return;
+    _fetchingFrame = true;
+    try {
+      final bytes = await widget.api.fetchShot(
+        '/browser/shot?t=${DateTime.now().millisecondsSinceEpoch}',
+      );
+      if (!mounted || bytes == null) return;
+      setState(() => _frame = bytes);
+    } finally {
+      _fetchingFrame = false;
+    }
+  }
+
+  /// Queue one /browser/input call after the previous ones, so a
+  /// click, then typing, then Enter land in that order.
+  void _sendInput(Map<String, dynamic> input) {
+    _inputChain = _inputChain.then((_) async {
+      _applyState(await widget.api.browserInput(input));
+    });
+    unawaited(_inputChain);
+  }
+
+  Future<void> _toggleControl() async {
+    final taking = !_controlled;
+    final s = await widget.api.browserControl(taking ? 'take' : 'release');
+    _applyState(s);
+    if (!mounted) return;
+    if (taking && (_state?.userControlled ?? false)) {
+      _hiddenFocus.requestFocus();
+    } else if (!taking) {
+      _hiddenFocus.unfocus();
+      _addressFocus.unfocus();
+    }
+  }
+
+  Future<void> _stopTask() async {
+    if (_stopping) return;
+    setState(() => _stopping = true);
+    final res = await widget.api.browserStop();
+    if (!mounted) return;
+    setState(() => _stopping = false);
+    final message =
+        (res?['message'] as String?) ??
+        "The stop request didn't reach the server — try again.";
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: res?['ok'] == true ? null : LindaTheme.danger,
+      ),
+    );
+  }
+
+  void _onTapPage(TapDownDetails details, Size size) {
+    if (!_controlled) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Linda is browsing — tap Take control to tap and type '
+            'in the page yourself.',
+          ),
+        ),
+      );
+      return;
+    }
+    if (size.width == 0 || size.height == 0) return;
+    final x = (details.localPosition.dx / size.width * _viewportW).clamp(
+      0.0,
+      _viewportW,
+    );
+    final y = (details.localPosition.dy / size.height * _viewportH).clamp(
+      0.0,
+      _viewportH,
+    );
+    _sendInput({'type': 'click', 'x': x, 'y': y});
+    // The same tap brings up the keyboard for direct typing.
+    _hiddenFocus.requestFocus();
+  }
+
+  void _onDragPage(DragUpdateDetails details) {
+    if (!_controlled) return;
+    // Dragging up scrolls the page down (positive dy), like a
+    // finger swipe on a real browser.
+    _scrollAccum += -details.delta.dy * 2;
+    _scrollTimer?.cancel();
+    _scrollTimer = Timer(const Duration(milliseconds: 120), () {
+      final dy = _scrollAccum;
+      _scrollAccum = 0;
+      if (dy != 0 && _controlled) {
+        _sendInput({'type': 'scroll', 'dy': dy});
+      }
+    });
+  }
+
+  /// Diff the hidden field against its previous buffer and forward
+  /// the change into the page (see class doc).
+  void _onTyped(String value) {
+    if (_resettingTyped || !_controlled) return;
+    final prev = _typedPrev;
+    if (value.length > prev.length && value.startsWith(prev)) {
+      final added = value.substring(prev.length);
+      final parts = added.split('\n');
+      for (var i = 0; i < parts.length; i++) {
+        if (parts[i].isNotEmpty) {
+          _sendInput({'type': 'type', 'text': parts[i]});
+        }
+        if (i < parts.length - 1) {
+          _sendInput({'type': 'key', 'key': 'Enter'});
+        }
+      }
+    } else if (value.length < prev.length && prev.startsWith(value)) {
+      for (var i = 0; i < prev.length - value.length; i++) {
+        _sendInput({'type': 'key', 'key': 'Backspace'});
+      }
+    } else if (value != prev) {
+      // Autocorrect / paste-over: erase the old buffer, type the new.
+      for (var i = 0; i < prev.length; i++) {
+        _sendInput({'type': 'key', 'key': 'Backspace'});
+      }
+      if (value.isNotEmpty) _sendInput({'type': 'type', 'text': value});
+    }
+    _typedPrev = value;
+    if (value.length > 240) {
+      // Keep the hidden buffer short; the page already has the text.
+      _resettingTyped = true;
+      _hiddenCtrl.clear();
+      _typedPrev = '';
+      _resettingTyped = false;
+    }
+  }
+
+  void _onTypedSubmitted(String _) {
+    if (!_controlled) return;
+    _sendInput({'type': 'key', 'key': 'Enter'});
+    _resettingTyped = true;
+    _hiddenCtrl.clear();
+    _typedPrev = '';
+    _resettingTyped = false;
+    _hiddenFocus.requestFocus();
+  }
+
+  void _navigate(String address) {
+    final text = address.trim();
+    if (!_controlled || text.isEmpty) return;
+    _sendInput({'type': 'navigate', 'text': text});
+    _addressFocus.unfocus();
+    _hiddenFocus.requestFocus();
+  }
+
+  Widget _navButton({
+    required Widget icon,
+    required String tooltip,
+    required VoidCallback? onPressed,
+  }) {
+    return IconButton(
+      icon: icon,
+      tooltip: tooltip,
+      onPressed: onPressed,
+      visualDensity: VisualDensity.compact,
+    );
+  }
+
+  Widget _tabBar(BuildContext context) {
+    final state = _state;
+    final tabs = state?.tabs ?? const <BrowserTab>[];
+    return SizedBox(
+      height: 40,
+      child: Row(
+        children: [
+          Expanded(
+            child: tabs.isEmpty
+                ? Align(
+                    alignment: Alignment.centerLeft,
+                    child: _tabChip(
+                      context,
+                      label: (state?.title.isNotEmpty ?? false)
+                          ? state!.title
+                          : 'Browser',
+                      active: true,
+                      onTap: null,
+                      onClose: null,
+                    ),
+                  )
+                : ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 2),
+                    itemCount: tabs.length,
+                    separatorBuilder: (context, i) => const SizedBox(width: 6),
+                    itemBuilder: (context, i) {
+                      final tab = tabs[i];
+                      final active =
+                          tab.active ||
+                          (state?.activeTabId != null &&
+                              tab.id == state!.activeTabId);
+                      return _tabChip(
+                        context,
+                        label: tab.label,
+                        active: active,
+                        onTap: _controlled && !active
+                            ? () => _sendInput({
+                                'type': 'switch_tab',
+                                'tab_id': tab.rawId,
+                              })
+                            : null,
+                        onClose: _controlled && tabs.length > 1
+                            ? () => _sendInput({
+                                'type': 'close_tab',
+                                'tab_id': tab.rawId,
+                              })
+                            : null,
+                      );
+                    },
+                  ),
+          ),
+          const SizedBox(width: 6),
+          Container(
+            decoration: LindaTheme.glassDecoration(context, radius: 999),
+            child: IconButton(
+              icon: const LindaIcon('plus', size: 18),
+              tooltip: 'New tab',
+              visualDensity: VisualDensity.compact,
+              onPressed: _controlled
+                  ? () => _sendInput({'type': 'new_tab'})
+                  : null,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _tabChip(
+    BuildContext context, {
+    required String label,
+    required bool active,
+    required VoidCallback? onTap,
+    required VoidCallback? onClose,
+  }) {
+    return Container(
+      constraints: const BoxConstraints(maxWidth: 170),
+      decoration: BoxDecoration(
+        gradient: active ? LindaTheme.userBubbleGradient : null,
+        color: active ? null : LindaTheme.glassStrongFor(context),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: active ? Colors.transparent : LindaTheme.borderFor(context),
+          width: 0.75,
+        ),
+        boxShadow: LindaTheme.glassShadow(context),
+      ),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(12),
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(11, 8, onClose == null ? 11 : 4, 8),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: active ? Colors.white : LindaTheme.textFor(context),
+                  ),
+                ),
+              ),
+              if (onClose != null)
+                InkWell(
+                  onTap: onClose,
+                  customBorder: const CircleBorder(),
+                  child: Padding(
+                    padding: const EdgeInsets.all(3),
+                    child: LindaIcon(
+                      'close',
+                      size: 12,
+                      color: active
+                          ? Colors.white
+                          : LindaTheme.mutedFor(context),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = _state;
+    final controlled = _controlled;
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      body: LindaBackground(
+        child: SafeArea(
+          child: Column(
+            children: [
+              // Header: title + status, minimize in the top corner.
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 10, 8, 4),
+                child: Row(
+                  children: [
+                    const LindaLogo(size: 30),
+                    const SizedBox(width: 9),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Text(
+                            'Browser',
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: -0.2,
+                            ),
+                          ),
+                          Text(
+                            controlled
+                                ? 'You have control'
+                                : 'Linda is browsing…',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: controlled
+                                  ? LindaTheme.accent
+                                  : LindaTheme.mutedFor(context),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Container(
+                      decoration: LindaTheme.glassDecoration(
+                        context,
+                        radius: 999,
+                      ),
+                      child: IconButton(
+                        icon: const LindaIcon('close', size: 18),
+                        tooltip: 'Minimize',
+                        onPressed: () => Navigator.of(context).pop(),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+                child: _tabBar(context),
+              ),
+              // Back / forward / reload + address bar (editable in
+              // control mode only).
+              Padding(
+                padding: const EdgeInsets.fromLTRB(6, 0, 12, 10),
+                child: Row(
+                  children: [
+                    _navButton(
+                      // Custom chevron rotated to point left/right.
+                      icon: Transform.rotate(
+                        angle: 1.5707963,
+                        child: LindaIcon(
+                          'chevron_down',
+                          size: 20,
+                          color: controlled
+                              ? null
+                              : LindaTheme.mutedFor(context),
+                        ),
+                      ),
+                      tooltip: 'Back',
+                      onPressed: controlled
+                          ? () => _sendInput({'type': 'back'})
+                          : null,
+                    ),
+                    _navButton(
+                      icon: Transform.rotate(
+                        angle: -1.5707963,
+                        child: LindaIcon(
+                          'chevron_down',
+                          size: 20,
+                          color: controlled
+                              ? null
+                              : LindaTheme.mutedFor(context),
+                        ),
+                      ),
+                      tooltip: 'Forward',
+                      onPressed: controlled
+                          ? () => _sendInput({'type': 'forward'})
+                          : null,
+                    ),
+                    _navButton(
+                      icon: LindaIcon(
+                        'refresh',
+                        size: 19,
+                        color: controlled ? null : LindaTheme.mutedFor(context),
+                      ),
+                      tooltip: 'Reload',
+                      onPressed: controlled
+                          ? () => _sendInput({'type': 'reload'})
+                          : null,
+                    ),
+                    Expanded(
+                      child: TextField(
+                        controller: _addressCtrl,
+                        focusNode: _addressFocus,
+                        readOnly: !controlled,
+                        keyboardType: TextInputType.url,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        textInputAction: TextInputAction.go,
+                        style: const TextStyle(fontSize: 13),
+                        decoration: InputDecoration(
+                          hintText: controlled
+                              ? 'Type an address, then Go…'
+                              : 'Take control to type an address',
+                          isDense: true,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(999),
+                            borderSide: BorderSide(
+                              color: LindaTheme.fieldBorderFor(context),
+                            ),
+                          ),
+                          focusedBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(999),
+                            borderSide: const BorderSide(
+                              color: LindaTheme.accent,
+                              width: 1.5,
+                            ),
+                          ),
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 10,
+                          ),
+                        ),
+                        onSubmitted: _navigate,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              // The live page. Tap = click (control mode), drag =
+              // scroll. The hidden typing field sits under it.
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Center(
+                    child: state == null || !state.open
+                        ? Text(
+                            'The browser is not open right now.',
+                            style: TextStyle(
+                              color: LindaTheme.mutedFor(context),
+                            ),
+                            textAlign: TextAlign.center,
+                          )
+                        : AspectRatio(
+                            aspectRatio: _viewportW / _viewportH,
+                            child: LayoutBuilder(
+                              builder: (context, constraints) {
+                                final size = Size(
+                                  constraints.maxWidth,
+                                  constraints.maxHeight,
+                                );
+                                return GestureDetector(
+                                  onTapDown: (d) => _onTapPage(d, size),
+                                  onVerticalDragUpdate: _onDragPage,
+                                  child: Container(
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(16),
+                                      border: Border.all(
+                                        color: controlled
+                                            ? LindaTheme.accent
+                                            : LindaTheme.borderFor(context),
+                                        width: controlled ? 1.5 : 0.75,
+                                      ),
+                                      boxShadow: LindaTheme.glassShadow(
+                                        context,
+                                      ),
+                                    ),
+                                    clipBehavior: Clip.antiAlias,
+                                    child: _frame == null
+                                        ? const Center(
+                                            child: CircularProgressIndicator(),
+                                          )
+                                        : Image.memory(
+                                            _frame!,
+                                            fit: BoxFit.fill,
+                                            gaplessPlayback: true,
+                                          ),
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                  ),
+                ),
+              ),
+              // Hidden keyboard-capture field for direct typing.
+              SizedBox(
+                height: 1,
+                child: Opacity(
+                  opacity: 0,
+                  child: TextField(
+                    controller: _hiddenCtrl,
+                    focusNode: _hiddenFocus,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    textInputAction: TextInputAction.send,
+                    decoration: const InputDecoration(
+                      border: InputBorder.none,
+                      isDense: true,
+                    ),
+                    onChanged: _onTyped,
+                    onSubmitted: _onTypedSubmitted,
+                  ),
+                ),
+              ),
+              if (controlled)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 6, 14, 0),
+                  child: Text(
+                    'Tap the page to click, then just type — your '
+                    'keyboard types into the page. Drag to scroll.',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: LindaTheme.mutedFor(context),
+                    ),
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              // Bottom bar: Stop task + Take control / Give back.
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+                child: Row(
+                  children: [
+                    OutlinedButton(
+                      onPressed: _stopping
+                          ? null
+                          : () => unawaited(_stopTask()),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: LindaTheme.danger,
+                        side: const BorderSide(color: LindaTheme.danger),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 13,
+                        ),
+                      ),
+                      child: Text(_stopping ? '…' : 'Stop task'),
+                    ),
+                    const SizedBox(width: 8),
+                    if (controlled) ...[
+                      OutlinedButton(
+                        onPressed: () {
+                          if (_hiddenFocus.hasFocus) {
+                            _hiddenFocus.unfocus();
+                          } else {
+                            _hiddenFocus.requestFocus();
+                          }
+                        },
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 13,
+                          ),
+                        ),
+                        child: const Text('Keyboard'),
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                    Expanded(
+                      child: FilledButton(
+                        onPressed: () => unawaited(_toggleControl()),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: controlled
+                              ? LindaTheme.green
+                              : LindaTheme.accent,
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                        ),
+                        child: Text(
+                          controlled ? 'Give back to Linda' : 'Take control',
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

@@ -103,6 +103,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _testIsError = false;
   String? _message;
   bool _messageIsError = false;
+  // Saved-key View/Hide: the revealed key lives ONLY in this
+  // state after the user's explicit View tap — never stored,
+  // never logged, cleared on Hide / provider switch / save.
+  String? _revealedKey;
+  bool _viewingKey = false;
+  bool _removingKey = false;
+  String? _viewKeyError;
   bool _autoSpeak = false; // voice: read replies aloud (default OFF)
   List<ConnectionStatus> _connections = [];
   bool _connectionsLoading = true;
@@ -265,6 +272,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _markEdited();
     setState(() {
       _provider = provider;
+      _revealedKey = null;
+      _viewKeyError = null;
       if (!keepKey) _keyCtrl.clear();
       _keySet = s?.providerKeySet[provider] ?? false;
       _keyMasked = s?.providerKeyMasked[provider] ?? '';
@@ -286,8 +295,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
           // the form from the server. Otherwise the fields keep the
           // user's newer edits — a slow load used to wipe them with
           // the saved values.
-          _provider =
-              _providers.containsKey(s.provider) ? s.provider : 'gemini';
+          _provider = _providers.containsKey(s.provider)
+              ? s.provider
+              : 'gemini';
           _keySet = s.keySet;
           _keyMasked = s.keyMasked;
           _modelCtrl.text = s.model;
@@ -349,6 +359,95 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  /// "View" on the saved key: one explicit tap fetches it
+  /// (POST /settings/view-key) and shows it until Hide. Nothing
+  /// is fetched before that tap.
+  Future<void> _viewKey() async {
+    final provider = _provider;
+    setState(() {
+      _viewingKey = true;
+      _viewKeyError = null;
+    });
+    try {
+      final key = await widget.api.viewProviderKey(provider);
+      if (!mounted) return;
+      if (_provider != provider) {
+        // Switched provider mid-fetch: never show one provider's
+        // key under another provider's name.
+        setState(() => _viewingKey = false);
+        return;
+      }
+      setState(() {
+        _viewingKey = false;
+        _revealedKey = key;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _viewingKey = false;
+        _viewKeyError =
+            "Couldn't show the key — this server may not support "
+            'viewing it yet. It stays masked.';
+      });
+    }
+  }
+
+  /// Remove the saved key — only after an explicit Confirm in the
+  /// dialog. Cancel keeps the key exactly as it was. A saved key
+  /// otherwise stays saved until another key is pasted + saved.
+  Future<void> _removeKey() async {
+    final provider = _provider;
+    final label = _providers[provider]?.label ?? 'Gemini';
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Remove saved key?'),
+        content: Text(
+          'Remove the saved $label API key? Linda won\'t be able to '
+          'chat with $label until a new key is saved.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Confirm remove'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() => _removingKey = true);
+    try {
+      await widget.api.updateSettings({'${provider}_api_key': ''});
+      if (!mounted) return;
+      setState(() {
+        _removingKey = false;
+        _revealedKey = null;
+        _viewKeyError = null;
+        _message = '$label key removed.';
+        _messageIsError = false;
+      });
+      await _load();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _removingKey = false;
+        _message = e.toString();
+        _messageIsError = true;
+      });
+    }
+  }
+
+  void _hideKey() {
+    setState(() {
+      _revealedKey = null;
+      _viewKeyError = null;
+    });
+  }
+
   Future<void> _save() async {
     final url = _urlCtrl.text.trim();
     if (url.isEmpty) {
@@ -401,6 +500,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _saving = false;
         _message = 'Settings saved — applied without a restart.';
         _messageIsError = false;
+        _revealedKey = null;
+        _viewKeyError = null;
         if (!editedDuringSave) _keyCtrl.clear();
       });
       if (!editedDuringSave) await _load();
@@ -416,10 +517,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Widget _section(String title) {
     return Padding(
-      padding: const EdgeInsets.only(top: 18, bottom: 8),
-      child: Text(
-        title,
-        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+      padding: const EdgeInsets.only(top: 22, bottom: 8),
+      child: Row(
+        children: [
+          Container(
+            width: 4,
+            height: 18,
+            decoration: BoxDecoration(
+              gradient: LindaTheme.accentGradient,
+              borderRadius: BorderRadius.circular(999),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            title,
+            style: const TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w800,
+              letterSpacing: -0.2,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -449,143 +567,211 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  /// One Connections row: name + status pill + detail + Connect/Manage.
-  /// WhatsApp/Instagram connect through the chat secure box (tell Linda
-  /// to watch the platform's messages); Gmail needs the one-time
-  /// terminal auth — both are shown in a dialog, nothing is faked.
-  Widget _connectionRow(ConnectionStatus c) {
-    final Color pillBg;
-    final Color pillFg;
-    final String pillLabel;
+  (Color, Color, String) _connectionPill(ConnectionStatus c) {
     switch (c.status) {
       case 'connected':
-        pillBg = const Color(0xFFDCFCE7);
-        pillFg = LindaTheme.green;
-        pillLabel = 'Connected';
+        return (const Color(0xFFDCFCE7), LindaTheme.green, 'Connected');
       case 'incomplete':
-        pillBg = const Color(0xFFFEF3C7);
-        pillFg = LindaTheme.amber;
-        pillLabel = 'Setup incomplete';
+        return (const Color(0xFFFEF3C7), LindaTheme.amber, 'Setup incomplete');
       default:
-        pillBg = const Color(0xFFF1F5F9);
-        pillFg = LindaTheme.mutedFor(context);
-        pillLabel = 'Not connected';
+        return (
+          LindaTheme.isDark(context)
+              ? const Color(0xFF2A3358)
+              : const Color(0xFFF1F5F9),
+          LindaTheme.mutedFor(context),
+          'Not connected',
+        );
     }
+  }
+
+  Widget _statusPill(ConnectionStatus c) {
+    final (bg, fg, label) = _connectionPill(c);
     return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       decoration: BoxDecoration(
-        color: LindaTheme.glassStrongFor(context),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: LindaTheme.borderFor(context)),
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x145A6EA0),
-            blurRadius: 2,
-            offset: Offset(0, 1),
-          ),
-          BoxShadow(
-            color: Color(0x1F5A6EA0),
-            blurRadius: 14,
-            offset: Offset(0, 4),
-          ),
-        ],
+        color: bg,
+        borderRadius: BorderRadius.circular(999),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                c.name,
-                style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 4,
-                ),
-                decoration: BoxDecoration(
-                  color: pillBg,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Text(
-                  pillLabel,
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                    color: pillFg,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          if (c.detail.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 5),
-              child: Text(
-                c.detail,
-                style: TextStyle(
-                  color: LindaTheme.mutedFor(context),
-                  fontSize: 12,
-                ),
-              ),
-            ),
-          const SizedBox(height: 9),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: OutlinedButton(
-              onPressed: () => _showConnectDialog(c),
-              child: Text(c.status == 'connected' ? 'Manage' : 'Connect'),
-            ),
-          ),
-        ],
+      child: Text(
+        label,
+        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: fg),
       ),
     );
   }
 
-  void _showConnectDialog(ConnectionStatus c) {
-    final String body;
-    final List<Widget> actions = [
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('Close'),
+  /// One row in Settings > Connections: name + status pill only.
+  /// Tapping opens that connection's detail sheet — the detail
+  /// (and Connect/Manage) lives there, not inline in the list.
+  /// Connections appear ONLY here in Settings, nowhere else.
+  Widget _connectionRow(ConnectionStatus c) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      decoration: LindaTheme.glassDecoration(context, radius: 16),
+      child: ListTile(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Text(
+          c.name,
+          style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+        ),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _statusPill(c),
+            const SizedBox(width: 4),
+            Transform.rotate(
+              angle: -1.5707963,
+              child: LindaIcon(
+                'chevron_down',
+                size: 18,
+                color: LindaTheme.mutedFor(context),
+              ),
+            ),
+          ],
+        ),
+        onTap: () => _showConnectionDetail(c),
       ),
-    ];
+    );
+  }
+
+  /// Connection detail (tap a row in Settings > Connections):
+  /// status, what the server reports, the fix hint, and how to
+  /// connect. WhatsApp/Instagram connect through the chat secure
+  /// box (tell Linda to watch the platform's messages); Gmail
+  /// needs the one-time terminal auth — nothing is faked.
+  void _showConnectionDetail(ConnectionStatus c) {
+    final String howTo;
     if (c.id == 'gmail') {
-      body =
+      howTo =
           'One-time setup: in the project folder (venv active) run:\n\n'
           'python -m backend.app.gmail.auth\n\n'
           "Google's consent screen opens — click Allow once. "
           'Full steps are in GMAIL_SETUP.md.';
     } else {
       final String platform = c.id == 'whatsapp' ? 'WhatsApp' : 'Instagram';
-      body =
+      howTo =
           "In chat, tell Linda: 'watch my $platform messages' — "
           "she'll open the secure box for the token. Auto-reply "
           'starts as soon as you save it.';
-      actions.insert(
-        0,
-        TextButton(
-          onPressed: () {
-            Navigator.pop(context);
-            widget.onOpenChat?.call();
-          },
-          child: const Text('Go to chat'),
-        ),
-      );
     }
-    showDialog<void>(
+    showModalBottomSheet<void>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text('Connect ${c.name}'),
-        content: Text(body),
-        actions: actions,
-      ),
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) {
+        return Container(
+          decoration: BoxDecoration(
+            color: LindaTheme.sheetFor(sheetContext),
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+            border: Border.all(
+              color: LindaTheme.borderFor(sheetContext),
+              width: 0.75,
+            ),
+          ),
+          padding: EdgeInsets.fromLTRB(
+            18,
+            12,
+            18,
+            18 + MediaQuery.of(sheetContext).padding.bottom,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(
+                  width: 42,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: LindaTheme.mutedFor(
+                      sheetContext,
+                    ).withValues(alpha: 0.35),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      c.name,
+                      style: const TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.2,
+                      ),
+                    ),
+                  ),
+                  _statusPill(c),
+                  IconButton(
+                    icon: const LindaIcon('close', size: 18),
+                    tooltip: 'Close',
+                    onPressed: () => Navigator.pop(sheetContext),
+                  ),
+                ],
+              ),
+              if (c.detail.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Text(
+                  c.detail,
+                  style: TextStyle(
+                    color: LindaTheme.mutedFor(sheetContext),
+                    fontSize: 13,
+                    height: 1.45,
+                  ),
+                ),
+              ],
+              if (c.hint.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: LindaTheme.isDark(sheetContext)
+                        ? const Color(0xFF3A2F10)
+                        : const Color(0xFFFEF3C7),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    c.hint,
+                    style: const TextStyle(fontSize: 12.5, height: 1.4),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              Text(
+                c.status == 'connected' ? 'Manage' : 'How to connect',
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                howTo,
+                style: TextStyle(
+                  color: LindaTheme.mutedFor(sheetContext),
+                  fontSize: 13,
+                  height: 1.45,
+                ),
+              ),
+              if (c.id != 'gmail') ...[
+                const SizedBox(height: 14),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    onPressed: () {
+                      Navigator.pop(sheetContext);
+                      widget.onOpenChat?.call();
+                    },
+                    child: const Text('Go to chat'),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        );
+      },
     );
   }
 
@@ -705,6 +891,76 @@ class _SettingsScreenState extends State<SettingsScreen> {
           '${_providers[_provider]?.label ?? 'Gemini'} API key',
           _providers[_provider]?.hint,
         ),
+        if (_keySet) ...[
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
+            decoration: LindaTheme.glassDecoration(context, radius: 14),
+            child: Row(
+              children: [
+                const LindaIcon('lock', size: 17),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Saved key',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      if (_revealedKey != null)
+                        SelectableText(
+                          _revealedKey!,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontFamily: 'monospace',
+                          ),
+                        )
+                      else
+                        Text(
+                          // Masked by default: eight dots, never the
+                          // real key, until View is tapped.
+                          '••••••••'
+                          '${_keyMasked.isNotEmpty ? '  ($_keyMasked)' : ''}',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: LindaTheme.mutedFor(context),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                TextButton(
+                  onPressed: _viewingKey
+                      ? null
+                      : (_revealedKey != null ? _hideKey : _viewKey),
+                  child: Text(
+                    _viewingKey
+                        ? 'Loading…'
+                        : (_revealedKey != null ? 'Hide' : 'View'),
+                  ),
+                ),
+                TextButton(
+                  onPressed: _removingKey ? null : _removeKey,
+                  child: Text(_removingKey ? 'Removing…' : 'Remove'),
+                ),
+              ],
+            ),
+          ),
+          if (_viewKeyError != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                _viewKeyError!,
+                style: const TextStyle(color: LindaTheme.danger, fontSize: 12),
+              ),
+            ),
+          const SizedBox(height: 10),
+        ],
         TextField(
           key: const Key('providerApiKeyField'),
           controller: _keyCtrl,
@@ -722,9 +978,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
             }
           },
           decoration: InputDecoration(
-            hintText: _keySet ? 'Key set: $_keyMasked' : 'No key set yet',
+            hintText: _keySet
+                ? 'Paste a new key to replace the saved one'
+                : 'Paste your API key',
           ),
         ),
+        if (_keySet)
+          Padding(
+            padding: const EdgeInsets.only(top: 5),
+            child: Text(
+              'To replace the key: clear this field, paste the new '
+              'key, then tap Save settings. Leaving it empty keeps '
+              'the saved key.',
+              style: TextStyle(
+                color: LindaTheme.mutedFor(context),
+                fontSize: 12,
+              ),
+            ),
+          ),
         const SizedBox(height: 10),
         Align(
           alignment: Alignment.centerLeft,
@@ -757,7 +1028,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         _section('Connections'),
         Text(
-          'WhatsApp and Instagram auto-reply, and Gmail reading — what is connected right now. Tokens are never shown here.',
+          'WhatsApp, Instagram and Gmail — tap one to see its detail and how to connect. Tokens are never shown here.',
           style: TextStyle(color: LindaTheme.mutedFor(context), fontSize: 13),
         ),
         const SizedBox(height: 10),

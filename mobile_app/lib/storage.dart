@@ -23,18 +23,12 @@ class ServerConfig {
   }
 
   static Future<ServerConfig> load() async {
-    try {
-      final url = await _storage.read(key: _urlKey);
-      final token = await _storage.read(key: _tokenKey);
-      return ServerConfig(
-        baseUrl: (url == null || url.isEmpty) ? defaultBaseUrl : url,
-        apiToken: token ?? '',
-      );
-    } catch (_) {
-      // Corrupt/unavailable secure storage must not hang the splash;
-      // fall back to defaults so Settings can repair the connection.
-      return ServerConfig(baseUrl: defaultBaseUrl, apiToken: '');
-    }
+    final url = await _storage.read(key: _urlKey);
+    final token = await _storage.read(key: _tokenKey);
+    return ServerConfig(
+      baseUrl: (url == null || url.isEmpty) ? defaultBaseUrl : url,
+      apiToken: token ?? '',
+    );
   }
 
   Future<void> save() async {
@@ -135,6 +129,7 @@ class TourPrefs {
     } catch (_) {}
   }
 }
+
 /// Saved as the user types (debounced), restored when the chat is
 /// reopened, cleared when the message is sent.
 class DraftPrefs {
@@ -142,8 +137,7 @@ class DraftPrefs {
 
   static const _storage = FlutterSecureStorage();
 
-  static String _key(int? conversationId) =>
-      'draft_${conversationId ?? 'new'}';
+  static String _key(int? conversationId) => 'draft_${conversationId ?? 'new'}';
 
   static Future<String?> loadDraft(int? conversationId) async {
     try {

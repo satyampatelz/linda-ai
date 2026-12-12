@@ -6,10 +6,9 @@ import '../theme.dart';
 /// Tasks tab — recent tasks from GET /tasks, tap for detail
 /// (steps + result). Pull down to refresh.
 class TasksScreen extends StatefulWidget {
-  const TasksScreen({required this.api, this.refreshToken = 0, super.key});
+  const TasksScreen({required this.api, super.key});
 
   final ApiClient api;
-  final int refreshToken;
 
   @override
   State<TasksScreen> createState() => _TasksScreenState();
@@ -25,12 +24,6 @@ class _TasksScreenState extends State<TasksScreen> {
   void initState() {
     super.initState();
     _load();
-  }
-
-  @override
-  void didUpdateWidget(covariant TasksScreen oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.refreshToken != widget.refreshToken) _load();
   }
 
   Future<void> _load() async {
@@ -110,31 +103,21 @@ class _TasksScreenState extends State<TasksScreen> {
             children: [
               Text(_error!, textAlign: TextAlign.center),
               const SizedBox(height: 12),
-              FilledButton(
-                onPressed: _load,
-                child: const Text('Try again'),
-              ),
+              FilledButton(onPressed: _load, child: const Text('Try again')),
             ],
           ),
         ),
       );
     }
     if (_tasks.isEmpty && _history.isEmpty) {
-      return RefreshIndicator(
-        onRefresh: _load,
-        child: ListView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          children: [
-            SizedBox(height: MediaQuery.of(context).size.height * 0.35),
-            Padding(
-              padding: const EdgeInsets.all(24),
-              child: Text(
-                'No tasks yet.\nAsk for something in Chat — it will show up here.',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: LindaTheme.mutedFor(context)),
-              ),
-            ),
-          ],
+      return Center(
+        child: Padding(
+          padding: EdgeInsets.all(24),
+          child: Text(
+            'No tasks yet.\nAsk for something in Chat — it will show up here.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: LindaTheme.mutedFor(context)),
+          ),
         ),
       );
     }
@@ -189,18 +172,11 @@ class _TasksScreenState extends State<TasksScreen> {
                     ),
                   ),
                   onTap: () {
-                    Navigator.of(context)
-                        .push(
-                          MaterialPageRoute<bool>(
-                            builder: (_) => _TaskDetailScreen(
-                              task: t,
-                              api: widget.api,
-                            ),
-                          ),
-                        )
-                        .then((resumed) {
-                      if (resumed == true) _load();
-                    });
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => _TaskDetailScreen(task: t),
+                      ),
+                    );
                   },
                 ),
               );
@@ -265,44 +241,13 @@ class _TasksScreenState extends State<TasksScreen> {
   }
 }
 
-class _TaskDetailScreen extends StatefulWidget {
-  const _TaskDetailScreen({required this.task, required this.api});
+class _TaskDetailScreen extends StatelessWidget {
+  const _TaskDetailScreen({required this.task});
 
   final LindaTask task;
-  final ApiClient api;
-
-  @override
-  State<_TaskDetailScreen> createState() => _TaskDetailScreenState();
-}
-
-class _TaskDetailScreenState extends State<_TaskDetailScreen> {
-  bool _resuming = false;
-
-  /// Resume this stopped task from where it stopped, then go back
-  /// to the list (it refreshes and shows the task running again).
-  Future<void> _resume() async {
-    setState(() => _resuming = true);
-    try {
-      await widget.api.resumeTask(widget.task.id);
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Resuming from where it stopped…'),
-        ),
-      );
-      Navigator.of(context).pop(true);
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _resuming = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.toString())),
-      );
-    }
-  }
 
   @override
   Widget build(BuildContext context) {
-    final task = widget.task;
     return Scaffold(
       extendBodyBehindAppBar: true,
       appBar: AppBar(title: const Text('Task detail')),
@@ -364,23 +309,6 @@ class _TaskDetailScreenState extends State<_TaskDetailScreen> {
                         Text(
                           task.error!,
                           style: const TextStyle(color: LindaTheme.danger),
-                        ),
-                      ],
-                      // Resume only shows on a stopped task — it picks
-                      // the work up from where it stopped.
-                      if (task.status == 'stopped') ...[
-                        const SizedBox(height: 12),
-                        FilledButton(
-                          onPressed: _resuming ? null : _resume,
-                          child: _resuming
-                              ? const SizedBox(
-                                  width: 16,
-                                  height: 16,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : const Text('Resume'),
                         ),
                       ],
                     ],
