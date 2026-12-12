@@ -159,6 +159,9 @@ def set_messaging(platform: str, enabled: bool) -> str:
 
     already_off = not store.get_platform_enabled(platform)
     store.set_platform_enabled(platform, False)
+    # An explicit OFF also cancels any outstanding secure-box request,
+    # so a later credential save can't silently turn it back on.
+    store.clear_pending_credential(platform)
     logger.info("%s auto-reply disabled from chat", platform)
     if already_off:
         return f"{name} auto-reply is already off."
@@ -178,17 +181,24 @@ def complete_setup(platform: str) -> dict:
     platform = _normalize(platform)
     if not platform:
         return {"enabled": False, "still_missing": []}
+    # Auto-enable only when the user actually asked to turn it on
+    # (a pending secure-box request exists) or it is already on.
+    # Saving credentials after an explicit "turn off" must not
+    # silently re-enable auto-reply.
+    had_pending = store.get_pending_credential(platform) is not None
+    was_enabled = store.get_platform_enabled(platform)
     still = missing_fields(platform)
     if still:
         store.set_pending_credential(platform, still)
     else:
         store.clear_pending_credential(platform)
-    if not _missing_keys(platform):
+    if not _missing_keys(platform) and (had_pending or was_enabled):
         store.set_platform_enabled(platform, True)
         logger.info("%s auto-reply auto-enabled (credentials complete)",
                     platform)
         return {"enabled": True, "still_missing": still}
-    return {"enabled": False, "still_missing": still}
+    return {"enabled": was_enabled and not _missing_keys(platform),
+            "still_missing": still}
 
 
 def get_messaging_status() -> str:

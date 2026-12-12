@@ -49,6 +49,9 @@ def read_gmail(query: str = "", max_results: int = 5) -> str:
         service = gmail_client.get_service()
     except gmail_client.GmailNotConfigured as e:
         return str(e)
+    except RuntimeError as e:
+        logger.warning("read_gmail failed: %s", e)
+        return str(e)
     try:
         messages = gmail_client.search_messages(
             service, query or "in:inbox", max_results=max_results)
@@ -71,6 +74,9 @@ def get_otp_code(sender: str, minutes: int = 10) -> str | None:
         service = gmail_client.get_service()
     except gmail_client.GmailNotConfigured:
         return None
+    # RuntimeError (Gmail unreachable) propagates: the browser OTP
+    # fill turns it into a clean message instead of claiming the
+    # code must be an SMS OTP.
     found = gmail_otp.find_otp_code(service, sender, minutes=minutes)
     return found["code"] if found else None
 
@@ -84,7 +90,14 @@ def find_otp(sender: str, minutes: int = 10) -> str:
         service = gmail_client.get_service()
     except gmail_client.GmailNotConfigured as e:
         return str(e)
-    found = gmail_otp.find_otp_code(service, sender, minutes=minutes)
+    except RuntimeError as e:
+        logger.warning("find_otp failed: %s", e)
+        return str(e)
+    try:
+        found = gmail_otp.find_otp_code(service, sender, minutes=minutes)
+    except RuntimeError as e:
+        logger.warning("find_otp failed: %s", e)
+        return str(e)
     if not found:
         return (
             f"No OTP email from '{sender}' in the last {minutes} minutes — "
