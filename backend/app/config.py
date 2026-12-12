@@ -9,13 +9,45 @@ import os
 import threading
 from pathlib import Path
 
-from dotenv import load_dotenv, set_key
+from dotenv import dotenv_values, load_dotenv, set_key
 
 # Project root: linda-ai/ (this file lives at backend/app/config.py)
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 # Where settings live. LINDA_ENV_FILE lets tests point at a temp file.
 ENV_PATH = Path(os.getenv("LINDA_ENV_FILE", str(BASE_DIR / ".env")))
+
+# Every env key refresh() reads. The process-environment values are
+# snapshotted BEFORE .env is loaded: refresh() must tell "set in the
+# real environment" (cloud deploy) apart from "was in .env last time".
+# The old refresh used load_dotenv(override=True) + os.getenv, so
+# hand-deleting a key line from .env never took effect — the value
+# stayed in os.environ and the "deleted" API key kept working (and
+# Settings > View still revealed it) until a restart.
+_KNOWN_ENV_KEYS = (
+    "MODEL_PROVIDER", "GEMINI_API_KEY", "GEMINI_MODEL",
+    "GROQ_API_KEY", "GROQ_MODEL", "OPENROUTER_API_KEY",
+    "OPENROUTER_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL",
+    "OPENAI_API_KEY", "OPENAI_MODEL", "APPROVAL_MODE",
+    "BROWSER_HEADLESS", "MAX_AGENT_STEPS", "API_TOKEN",
+    "WHATSAPP_TOKEN", "WHATSAPP_PHONE_NUMBER_ID",
+    "WHATSAPP_VERIFY_TOKEN", "WHATSAPP_APP_SECRET",
+    "INSTAGRAM_TOKEN", "INSTAGRAM_PAGE_ID",
+    "INSTAGRAM_VERIFY_TOKEN", "INSTAGRAM_APP_SECRET",
+)
+_PROCESS_ENV = {k: os.environ[k] for k in _KNOWN_ENV_KEYS
+                if k in os.environ}
+
+
+def _read_env_file() -> dict:
+    """The .env file's current values as a dict ({} when unreadable —
+    a directory named .env or bad permissions must not block startup;
+    process-env values and defaults then apply)."""
+    try:
+        values = dotenv_values(ENV_PATH)
+    except Exception:  # noqa: BLE001 — startup must not die on this
+        return {}
+    return {k: (v or "") for k, v in values.items() if k}
 
 
 def _heal_env_encoding() -> None:
@@ -145,8 +177,13 @@ def detect_provider_hint(key: str):
 
 def _int_env(name: str, default: int) -> int:
     """Read an int from the environment, falling back safely on junk."""
+    return _int_value(os.getenv(name), default)
+
+
+def _int_value(value, default: int) -> int:
+    """Parse an int from a raw env value, falling back safely on junk."""
     try:
-        return int(os.getenv(name, str(default)))
+        return int(str(value).strip())
     except (TypeError, ValueError):
         return default
 
@@ -238,75 +275,101 @@ class Settings:
         """Re-read .env and update all settings live. No restart needed.
 
         The .env file is the source of truth for the Settings UI, so it
-        overrides process env vars here. Keys absent from .env keep their
-        current (environment) values.
+        overrides process env vars here. A key absent from .env falls
+        back to the value the process started with (cloud deploy env
+        vars) — never to a stale value an earlier .env load left in
+        os.environ, so hand-deleting a key line from .env really
+        removes that key.
         """
-        load_dotenv(ENV_PATH, override=True)
-        provider = os.getenv("MODEL_PROVIDER", "gemini").strip().lower()
+        file_values = _read_env_file()
+
+        def env(name, default=""):
+            if name in file_values:
+                return file_values[name]
+            return _PROCESS_ENV.get(name, default)
+
+        # Keep os.environ truthful too (child processes inherit it):
+        # file value when present, else the original process value,
+        # else absent.
+        for name in _KNOWN_ENV_KEYS:
+            if name in file_values:
+                os.environ[name] = file_values[name]
+            elif name in _PROCESS_ENV:
+                os.environ[name] = _PROCESS_ENV[name]
+            else:
+                os.environ.pop(name, None)
+        provider = env("MODEL_PROVIDER", "gemini").strip().lower()
         # An unknown provider name in .env (typo, old value) must never
         # break startup — fall back to Gemini, the default.
         self.provider = provider if provider in PROVIDERS else "gemini"
-        self.gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        self.gemini_api_key = env("GEMINI_API_KEY", "").strip()
         # Free-tier model (verified Nov 2026). If Google ever rejects this id,
         # try gemini-3.8-flash or gemini-3.5-flash-lite — both also have a free tier.
-        self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
-        self.groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
-        self.groq_model = os.getenv(
+        self.gemini_model = (env("GEMINI_MODEL", "gemini-2.5-flash").strip()
+                             or PROVIDERS["gemini"]["default_model"])
+        self.groq_api_key = env("GROQ_API_KEY", "").strip()
+        self.groq_model = (env(
             "GROQ_MODEL", PROVIDERS["groq"]["default_model"]).strip()
-        self.openrouter_api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-        self.openrouter_model = os.getenv(
+            or PROVIDERS["groq"]["default_model"])
+        self.openrouter_api_key = env("OPENROUTER_API_KEY", "").strip()
+        self.openrouter_model = (env(
             "OPENROUTER_MODEL", PROVIDERS["openrouter"]["default_model"]).strip()
-        self.anthropic_api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
-        self.anthropic_model = os.getenv(
+            or PROVIDERS["openrouter"]["default_model"])
+        self.anthropic_api_key = env("ANTHROPIC_API_KEY", "").strip()
+        self.anthropic_model = (env(
             "ANTHROPIC_MODEL", PROVIDERS["anthropic"]["default_model"]).strip()
-        self.openai_api_key = os.getenv("OPENAI_API_KEY", "").strip()
-        self.openai_model = os.getenv(
+            or PROVIDERS["anthropic"]["default_model"])
+        self.openai_api_key = env("OPENAI_API_KEY", "").strip()
+        self.openai_model = (env(
             "OPENAI_MODEL", PROVIDERS["openai"]["default_model"]).strip()
+            or PROVIDERS["openai"]["default_model"])
         # "auto" (default): every action runs immediately, no prompts.
         # "ask": external actions (git push/clone, Kaggle submit) pause and
         # wait for a one-click Approve/Reject in the UI. Nothing else is
         # ever blocked.
-        approval = os.getenv("APPROVAL_MODE", "auto").strip().lower()
+        approval = env("APPROVAL_MODE", "auto").strip().lower()
         self.approval_mode = approval if approval in ("auto", "ask") else "auto"
         # Headless (panel mode) by default: the browser lives inside the
         # chat as a live panel with a "Take control" button, so no
         # separate window pops up. Settings can switch it back to a
         # visible on-screen window.
-        self.browser_headless = (
-            os.getenv("BROWSER_HEADLESS", "true").strip().lower() == "true"
-        )
+        headless = env("BROWSER_HEADLESS", "true").strip().lower()
+        # Empty or unrecognised = the default (headless panel mode);
+        # only an explicit false-ish value opens a visible window.
+        self.browser_headless = headless not in (
+            "false", "0", "no", "off")
         # Same 1-50 range the Settings UI enforces — a hand-edited .env
         # must not make tasks effectively unbounded (or zero-step).
-        self.max_steps = max(1, min(50, _int_env("MAX_AGENT_STEPS", 15)))
+        self.max_steps = max(1, min(50, _int_value(env("MAX_AGENT_STEPS"), 15)))
         # Server API token — env-only, never in the Settings UI.
-        self.api_token = os.getenv("API_TOKEN", "").strip()
+        self.api_token = env("API_TOKEN", "").strip()
         # WhatsApp / Instagram auto-reply (v0.6). Tokens/secrets are
         # env-only (v0.7) — read from .env, never settable from the UI.
-        self.whatsapp_token = os.getenv("WHATSAPP_TOKEN", "").strip()
-        self.whatsapp_phone_number_id = os.getenv(
+        self.whatsapp_token = env("WHATSAPP_TOKEN", "").strip()
+        self.whatsapp_phone_number_id = env(
             "WHATSAPP_PHONE_NUMBER_ID", "").strip()
-        self.whatsapp_verify_token = os.getenv(
+        self.whatsapp_verify_token = env(
             "WHATSAPP_VERIFY_TOKEN", "").strip()
-        self.whatsapp_app_secret = os.getenv("WHATSAPP_APP_SECRET", "").strip()
-        self.instagram_token = os.getenv("INSTAGRAM_TOKEN", "").strip()
-        self.instagram_page_id = os.getenv("INSTAGRAM_PAGE_ID", "").strip()
-        self.instagram_verify_token = os.getenv(
+        self.whatsapp_app_secret = env("WHATSAPP_APP_SECRET", "").strip()
+        self.instagram_token = env("INSTAGRAM_TOKEN", "").strip()
+        self.instagram_page_id = env("INSTAGRAM_PAGE_ID", "").strip()
+        self.instagram_verify_token = env(
             "INSTAGRAM_VERIFY_TOKEN", "").strip()
-        self.instagram_app_secret = os.getenv("INSTAGRAM_APP_SECRET", "").strip()
+        self.instagram_app_secret = env("INSTAGRAM_APP_SECRET", "").strip()
 
     def provider_label(self, provider: str | None = None) -> str:
         """Display name of a provider id ("Groq"); unknown ids echo back."""
-        pid = (provider or self.provider or "gemini").strip().lower()
+        pid = str(provider or self.provider or "gemini").strip().lower()
         return PROVIDERS.get(pid, {}).get("label", pid)
 
     def key_for(self, provider: str) -> str:
         """The saved API key for a provider id ("" when none is set)."""
-        pid = (provider or "").strip().lower()
+        pid = str(provider or "").strip().lower()
         return getattr(self, f"{pid}_api_key", "") if pid in PROVIDERS else ""
 
     def model_for(self, provider: str) -> str:
         """The model id for a provider id (its default when unset)."""
-        pid = (provider or "").strip().lower()
+        pid = str(provider or "").strip().lower()
         if pid not in PROVIDERS:
             return PROVIDERS["gemini"]["default_model"]
         return getattr(self, f"{pid}_model", "") or PROVIDERS[pid]["default_model"]

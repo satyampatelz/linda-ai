@@ -57,7 +57,7 @@ class ApprovalManager:
         if action not in EXTERNAL_ACTIONS or self.is_auto:
             return True
 
-        approval_id = uuid.uuid4().hex[:8]
+        approval_id = uuid.uuid4().hex[:16]
         event = threading.Event()
         record = {
             "id": approval_id,
@@ -71,7 +71,25 @@ class ApprovalManager:
         with self._lock:
             self._pending[approval_id] = record
 
-        decided = event.wait(timeout=timeout)
+        # Wait in slices: if the user switches approval mode to
+        # "auto" while this waits, the action may proceed at once —
+        # it used to sit out the full timeout despite auto mode.
+        deadline = time.monotonic() + max(0, timeout)
+        decided = False
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if event.wait(timeout=min(0.5, remaining)):
+                decided = True
+                break
+            if self.is_auto:
+                with self._lock:
+                    rec = self._pending.get(approval_id)
+                    if rec is not None and rec.get("decision") is None:
+                        rec["decision"] = True
+                decided = True
+                break
 
         with self._lock:
             record = self._pending.pop(approval_id, record)
