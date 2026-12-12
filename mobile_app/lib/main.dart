@@ -139,6 +139,8 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   int _tab = 0;
   bool _online = false;
+  bool _keySet = false; // active brain has a saved key, from /health
+  bool _checkingHealth = false;
   String _providerLabel = 'Gemini'; // active brain, from /health
   Timer? _healthTimer;
 
@@ -178,21 +180,28 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _refreshHealth() async {
+    if (_checkingHealth) return; // one check at a time
+    _checkingHealth = true;
     try {
       final health = await widget.api.getHealth();
       if (!mounted) return;
       // Premium header: "<Brain> • Online" under the name while the
-      // server answers; the green Ready pill shows the same state.
+      // server answers; the pill shows the same state. Server up
+      // but no brain key saved is "No key" (amber), not "Ready" —
+      // chat cannot work yet, like the PWA header.
       setState(() {
         _online = true;
-        _providerLabel =
-            (health['provider_label'] as String?) ?? _providerLabel;
+        _keySet = health['key_set'] == true;
+        final label = health['provider_label'];
+        if (label is String && label.isNotEmpty) _providerLabel = label;
       });
     } catch (_) {
       if (!mounted) return;
       setState(() {
         _online = false;
       });
+    } finally {
+      _checkingHealth = false;
     }
   }
 
@@ -226,7 +235,11 @@ class _HomeScreenState extends State<HomeScreen> {
                 children: [
                   const Text('Linda'),
                   Text(
-                    _online ? '$_providerLabel • Online' : 'Offline',
+                    !_online
+                        ? 'Offline'
+                        : _keySet
+                        ? '$_providerLabel • Online'
+                        : '$_providerLabel • No key',
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w400,
@@ -241,23 +254,35 @@ class _HomeScreenState extends State<HomeScreen> {
               curve: Curves.easeOut,
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
               decoration: BoxDecoration(
-                color: _online
+                color: _online && _keySet
                     ? const Color(0xFFDCFCE7)
+                    : _online
+                    ? const Color(0xFFFEF3C7)
                     : LindaTheme.glassStrongFor(context),
                 borderRadius: BorderRadius.circular(999),
                 border: Border.all(
-                  color: _online
+                  color: _online && _keySet
                       ? const Color(0xFFBBF7D0)
+                      : _online
+                      ? const Color(0xFFFDE68A)
                       : LindaTheme.borderFor(context),
                 ),
                 boxShadow: LindaTheme.glassShadow(context),
               ),
               child: Text(
-                _online ? '● Ready' : '● Offline',
+                !_online
+                    ? '● Offline'
+                    : _keySet
+                    ? '● Ready'
+                    : '● No key',
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w600,
-                  color: _online ? LindaTheme.green : LindaTheme.danger,
+                  color: !_online
+                      ? LindaTheme.danger
+                      : _keySet
+                      ? LindaTheme.green
+                      : LindaTheme.amber,
                 ),
               ),
             ),
@@ -273,8 +298,9 @@ class _HomeScreenState extends State<HomeScreen> {
                 api: widget.api,
                 onAuthError: _onAuthError,
                 fontSize: widget.fontSize,
+                active: _tab == 0,
               ),
-              TasksScreen(api: widget.api),
+              TasksScreen(api: widget.api, active: _tab == 1),
               SettingsScreen(
                 api: widget.api,
                 config: widget.config,
@@ -288,8 +314,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   _refreshHealth();
                 },
                 onOpenChat: () => setState(() => _tab = 0),
+                active: _tab == 2,
               ),
-              StatusScreen(api: widget.api),
+              StatusScreen(api: widget.api, active: _tab == 3),
             ],
           ),
         ),

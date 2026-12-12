@@ -18,6 +18,18 @@ class ApiException implements Exception {
   String toString() => message;
 }
 
+// Tolerant field readers: a server payload with an unexpected type
+// (a number where a string was expected, a stray entry in a list)
+// must degrade to an empty value, never throw a cast error that
+// the UI then mistakes for "server unreachable" — or, in the task
+// poll, retries forever.
+String _str(Object? v) => v == null ? '' : v.toString();
+String? _strOrNull(Object? v) => v?.toString();
+int _int(Object? v) => v is num ? v.toInt() : int.tryParse(_str(v)) ?? 0;
+Map<String, dynamic>? _map(Object? v) => v is Map<String, dynamic> ? v : null;
+List<Map<String, dynamic>> _mapList(Object? v) =>
+    v is List ? v.whereType<Map<String, dynamic>>().toList() : const [];
+
 // ---------------------------------------------------------------------------
 // Models — mirror the FastAPI JSON exactly (see backend/app/main.py).
 // ---------------------------------------------------------------------------
@@ -33,12 +45,12 @@ class TaskStep {
 
   factory TaskStep.fromJson(Map<String, dynamic> j) {
     return TaskStep(
-      n: (j['n'] as num?)?.toInt() ?? 0,
-      action: (j['action'] as String?) ?? '',
-      thought: (j['thought'] as String?) ?? '',
-      result: (j['result'] as String?) ?? '',
+      n: _int(j['n']),
+      action: _str(j['action']),
+      thought: _str(j['thought']),
+      result: _str(j['result']),
       // Browser steps carry a live screenshot URL ("/browser/shot?t=...").
-      shot: j['shot'] as String?,
+      shot: _strOrNull(j['shot']),
     );
   }
 
@@ -64,8 +76,8 @@ class BrowserTab {
   factory BrowserTab.fromJson(Map<String, dynamic> j) {
     return BrowserTab(
       rawId: j['id'],
-      url: (j['url'] as String?) ?? '',
-      title: (j['title'] as String?) ?? '',
+      url: _str(j['url']),
+      title: _str(j['title']),
       active: j['active'] == true,
     );
   }
@@ -101,13 +113,10 @@ class BrowserState {
   factory BrowserState.fromJson(Map<String, dynamic> j) {
     return BrowserState(
       open: j['open'] == true,
-      url: (j['url'] as String?) ?? '',
-      title: (j['title'] as String?) ?? '',
+      url: _str(j['url']),
+      title: _str(j['title']),
       userControlled: j['user_controlled'] == true,
-      tabs: ((j['tabs'] as List?) ?? [])
-          .whereType<Map<String, dynamic>>()
-          .map(BrowserTab.fromJson)
-          .toList(),
+      tabs: _mapList(j['tabs']).map(BrowserTab.fromJson).toList(),
       activeTabId: j['active_tab']?.toString(),
     );
   }
@@ -125,8 +134,8 @@ class PendingApproval {
 
   factory PendingApproval.fromJson(Map<String, dynamic> j) {
     return PendingApproval(
-      action: (j['action'] as String?) ?? '',
-      detail: (j['detail'] as String?) ?? '',
+      action: _str(j['action']),
+      detail: _str(j['detail']),
     );
   }
 
@@ -140,10 +149,7 @@ class ChatHistoryMessage {
   ChatHistoryMessage({required this.role, required this.text});
 
   factory ChatHistoryMessage.fromJson(Map<String, dynamic> j) {
-    return ChatHistoryMessage(
-      role: (j['role'] as String?) ?? '',
-      text: (j['text'] as String?) ?? '',
-    );
+    return ChatHistoryMessage(role: _str(j['role']), text: _str(j['text']));
   }
 
   final String role; // user | agent
@@ -162,11 +168,11 @@ class Conversation {
 
   factory Conversation.fromJson(Map<String, dynamic> j) {
     return Conversation(
-      id: (j['id'] as num?)?.toInt() ?? 0,
-      title: (j['title'] as String?) ?? 'New chat',
-      createdAt: (j['created_at'] as String?) ?? '',
-      updatedAt: (j['updated_at'] as String?) ?? '',
-      messageCount: (j['message_count'] as num?)?.toInt() ?? 0,
+      id: _int(j['id']),
+      title: j['title'] == null ? 'New chat' : _str(j['title']),
+      createdAt: _str(j['created_at']),
+      updatedAt: _str(j['updated_at']),
+      messageCount: _int(j['message_count']),
     );
   }
 
@@ -192,24 +198,21 @@ class LindaTask {
   });
 
   factory LindaTask.fromJson(Map<String, dynamic> j) {
-    final partial = j['partial'] as Map<String, dynamic>?;
+    final partial = _map(j['partial']);
+    final approval = _map(j['pending_approval']);
     return LindaTask(
-      id: (j['id'] as String?) ?? '',
-      message: (j['message'] as String?) ?? '',
-      status: (j['status'] as String?) ?? '',
-      steps: ((j['steps'] as List?) ?? [])
-          .map((s) => TaskStep.fromJson(s as Map<String, dynamic>))
-          .toList(),
-      result: j['result'] as String?,
-      error: j['error'] as String?,
-      createdAt: (j['created_at'] as String?) ?? '',
-      pendingApproval: j['pending_approval'] == null
+      id: _str(j['id']),
+      message: _str(j['message']),
+      status: _str(j['status']),
+      steps: _mapList(j['steps']).map(TaskStep.fromJson).toList(),
+      result: _strOrNull(j['result']),
+      error: _strOrNull(j['error']),
+      createdAt: _str(j['created_at']),
+      pendingApproval: approval == null
           ? null
-          : PendingApproval.fromJson(
-              j['pending_approval'] as Map<String, dynamic>,
-            ),
-      partialKind: partial?['kind'] as String?,
-      partialText: partial?['text'] as String?,
+          : PendingApproval.fromJson(approval),
+      partialKind: _strOrNull(partial?['kind']),
+      partialText: _strOrNull(partial?['text']),
     );
   }
 
@@ -238,9 +241,9 @@ class MemoryFact {
 
   factory MemoryFact.fromJson(Map<String, dynamic> j) {
     return MemoryFact(
-      key: (j['key'] as String?) ?? '',
-      value: (j['value'] as String?) ?? '',
-      updatedAt: (j['updated_at'] as String?) ?? '',
+      key: _str(j['key']),
+      value: _str(j['value']),
+      updatedAt: _str(j['updated_at']),
     );
   }
 
@@ -260,11 +263,11 @@ class ConnectionStatus {
 
   factory ConnectionStatus.fromJson(Map<String, dynamic> j) {
     return ConnectionStatus(
-      id: (j['id'] as String?) ?? '',
-      name: (j['name'] as String?) ?? '',
-      status: (j['status'] as String?) ?? 'not_connected',
-      detail: (j['detail'] as String?) ?? '',
-      hint: (j['hint'] as String?) ?? '',
+      id: _str(j['id']),
+      name: _str(j['name']),
+      status: j['status'] == null ? 'not_connected' : _str(j['status']),
+      detail: _str(j['detail']),
+      hint: _str(j['hint']),
     );
   }
 
@@ -289,11 +292,11 @@ class TaskHistoryEntry {
 
   factory TaskHistoryEntry.fromJson(Map<String, dynamic> j) {
     return TaskHistoryEntry(
-      id: (j['id'] as String?) ?? '',
-      task: (j['task'] as String?) ?? '',
-      result: (j['result'] as String?) ?? '',
-      status: (j['status'] as String?) ?? '',
-      createdAt: (j['created_at'] as String?) ?? '',
+      id: _str(j['id']),
+      task: _str(j['task']),
+      result: _str(j['result']),
+      status: _str(j['status']),
+      createdAt: _str(j['created_at']),
     );
   }
 
@@ -315,11 +318,11 @@ class HealthCheck {
 
   factory HealthCheck.fromJson(Map<String, dynamic> j) {
     return HealthCheck(
-      id: (j['id'] as String?) ?? '',
-      label: (j['label'] as String?) ?? '',
-      status: (j['status'] as String?) ?? '',
-      detail: (j['detail'] as String?) ?? '',
-      hint: (j['hint'] as String?) ?? '',
+      id: _str(j['id']),
+      label: _str(j['label']),
+      status: _str(j['status']),
+      detail: _str(j['detail']),
+      hint: _str(j['hint']),
     );
   }
 
@@ -343,11 +346,11 @@ class HealthDetailed {
 
   factory HealthDetailed.fromJson(Map<String, dynamic> j) {
     return HealthDetailed(
-      allOk: j['all_ok'] as bool? ?? false,
-      checks: ((j['checks'] as List?) ?? [])
-          .map((c) => HealthCheck.fromJson(c as Map<String, dynamic>))
-          .toList(),
-      uptimeSeconds: (j['uptime_seconds'] as num?)?.toInt(),
+      allOk: j['all_ok'] == true,
+      checks: _mapList(j['checks']).map(HealthCheck.fromJson).toList(),
+      uptimeSeconds: j['uptime_seconds'] == null
+          ? null
+          : _int(j['uptime_seconds']),
     );
   }
 
@@ -377,55 +380,59 @@ class AppSettings {
   });
 
   factory AppSettings.fromJson(Map<String, dynamic> j) {
-    final provider = (j['provider'] as String?) ?? 'gemini';
+    final provider = j['provider'] == null ? 'gemini' : _str(j['provider']);
     // Per-provider fields ("groq_key_set", ...); older servers only
     // send the gemini_* fields, so fall back to those.
     final keySet =
-        (j['${provider}_key_set'] as bool?) ??
-        (j['key_set'] as bool?) ??
-        (j['gemini_key_set'] as bool?) ??
-        false;
-    final keyMasked =
-        (j['${provider}_key_masked'] as String?) ??
-        (j['key_masked'] as String?) ??
-        (j['gemini_api_key_masked'] as String?) ??
-        '';
-    final model =
-        (j['model'] as String?) ??
-        (j['${provider}_model'] as String?) ??
-        (j['gemini_model'] as String?) ??
-        '';
+        (j['${provider}_key_set'] ?? j['key_set'] ?? j['gemini_key_set']) ==
+        true;
+    final keyMasked = _str(
+      j['${provider}_key_masked'] ??
+          j['key_masked'] ??
+          j['gemini_api_key_masked'],
+    );
+    final model = _str(
+      j['model'] ?? j['${provider}_model'] ?? j['gemini_model'],
+    );
     // Per-provider state, so the Settings screen can switch providers
     // without another round-trip (older servers send gemini_* only).
     const ids = ['gemini', 'groq', 'openrouter', 'anthropic', 'openai'];
     final providerKeySet = <String, bool>{
       for (final id in ids)
-        id: (j['${id}_key_set'] as bool?) ?? (id == 'gemini' ? keySet : false),
+        id: j['${id}_key_set'] == null
+            ? (id == 'gemini' ? keySet : false)
+            : j['${id}_key_set'] == true,
     };
     final providerKeyMasked = <String, String>{
       for (final id in ids)
-        id:
-            (j['${id}_key_masked'] as String?) ??
-            (id == 'gemini' ? keyMasked : ''),
+        id: j['${id}_key_masked'] == null
+            ? (id == 'gemini' ? keyMasked : '')
+            : _str(j['${id}_key_masked']),
     };
     final providerModels = <String, String>{
-      for (final id in ids) id: (j['${id}_model'] as String?) ?? '',
+      for (final id in ids) id: _str(j['${id}_model']),
     };
     return AppSettings(
       provider: provider,
-      providerLabel: (j['provider_label'] as String?) ?? provider,
+      providerLabel: j['provider_label'] == null
+          ? provider
+          : _str(j['provider_label']),
       model: model,
       keySet: keySet,
       keyMasked: keyMasked,
       providerKeySet: providerKeySet,
       providerKeyMasked: providerKeyMasked,
       providerModels: providerModels,
-      geminiModel: (j['gemini_model'] as String?) ?? '',
-      geminiKeySet: (j['gemini_key_set'] as bool?) ?? false,
-      geminiKeyMasked: (j['gemini_api_key_masked'] as String?) ?? '',
-      approvalMode: (j['approval_mode'] as String?) ?? 'auto',
-      browserHeadless: (j['browser_headless'] as bool?) ?? false,
-      maxAgentSteps: (j['max_agent_steps'] as num?)?.toInt() ?? 15,
+      geminiModel: _str(j['gemini_model']),
+      geminiKeySet: j['gemini_key_set'] == true,
+      geminiKeyMasked: _str(j['gemini_api_key_masked']),
+      approvalMode: j['approval_mode'] == null
+          ? 'auto'
+          : _str(j['approval_mode']),
+      browserHeadless: j['browser_headless'] == true,
+      maxAgentSteps: j['max_agent_steps'] == null
+          ? 15
+          : _int(j['max_agent_steps']),
     );
   }
 
@@ -457,8 +464,10 @@ class MessagingPending {
 
   factory MessagingPending.fromJson(Map<String, dynamic> j) {
     return MessagingPending(
-      platform: (j['platform'] as String?) ?? '',
-      fields: ((j['fields'] as List?) ?? []).map((f) => f.toString()).toList(),
+      platform: _str(j['platform']),
+      fields: j['fields'] is List
+          ? (j['fields'] as List).map((f) => f.toString()).toList()
+          : const [],
     );
   }
 
@@ -478,11 +487,11 @@ class CredentialsResult {
 
   factory CredentialsResult.fromJson(Map<String, dynamic> j) {
     return CredentialsResult(
-      enabled: (j['enabled'] as bool?) ?? false,
-      stillMissing: ((j['still_missing'] as List?) ?? [])
-          .map((f) => f.toString())
-          .toList(),
-      message: (j['message'] as String?) ?? 'Saved.',
+      enabled: j['enabled'] == true,
+      stillMissing: j['still_missing'] is List
+          ? (j['still_missing'] as List).map((f) => f.toString()).toList()
+          : const [],
+      message: j['message'] == null ? 'Saved.' : _str(j['message']),
     );
   }
 
@@ -525,8 +534,11 @@ class ApiClient {
   /// Best-effort: returns null on any failure instead of throwing.
   Future<Uint8List?> fetchShot(String path) async {
     try {
+      final uri = path.startsWith('http://') || path.startsWith('https://')
+          ? Uri.parse(path)
+          : _uri(path);
       final resp = await http
-          .get(_uri(path), headers: _headers)
+          .get(uri, headers: _headers)
           .timeout(const Duration(seconds: 15));
       if (resp.statusCode != 200) return null;
       return resp.bodyBytes;
@@ -587,7 +599,20 @@ class ApiClient {
 
   dynamic _decode(http.Response resp) {
     final body = resp.body.isEmpty ? '{}' : resp.body;
-    final data = jsonDecode(body);
+    dynamic data;
+    try {
+      data = jsonDecode(body);
+    } catch (_) {
+      // Not JSON at all (a proxy/login page, a captive portal...).
+      // Keep the status code so a 401 still routes to Settings
+      // instead of reading as "server unreachable".
+      throw ApiException(
+        resp.statusCode >= 400
+            ? 'Server error (${resp.statusCode}).'
+            : 'The server sent an unexpected reply — check the Server URL in Settings.',
+        statusCode: resp.statusCode,
+      );
+    }
     if (resp.statusCode >= 400) {
       final detail = (data is Map && data['detail'] is String)
           ? data['detail'] as String
@@ -667,7 +692,7 @@ class ApiClient {
 
   Future<Map<String, dynamic>> getHealth() async {
     final data = await _get('/health');
-    return data as Map<String, dynamic>;
+    return _map(data) ?? {};
   }
 
   Future<HealthDetailed> getHealthDetailed() async {
@@ -680,9 +705,7 @@ class ApiClient {
   /// Saved facts (Settings "What Linda remembers about you").
   Future<List<MemoryFact>> getMemories() async {
     final data = await _get('/memory') as Map<String, dynamic>;
-    return ((data['memories'] as List?) ?? [])
-        .map((m) => MemoryFact.fromJson(m as Map<String, dynamic>))
-        .toList();
+    return _mapList(data['memories']).map(MemoryFact.fromJson).toList();
   }
 
   /// Save/update one fact; returns the refreshed list.
@@ -690,9 +713,7 @@ class ApiClient {
     final data =
         await _post('/memory', {'key': key, 'value': value})
             as Map<String, dynamic>;
-    return ((data['memories'] as List?) ?? [])
-        .map((m) => MemoryFact.fromJson(m as Map<String, dynamic>))
-        .toList();
+    return _mapList(data['memories']).map(MemoryFact.fromJson).toList();
   }
 
   /// Forget one fact; returns the refreshed list.
@@ -700,16 +721,14 @@ class ApiClient {
     final data =
         await _delete('/memory/${Uri.encodeComponent(key)}')
             as Map<String, dynamic>;
-    return ((data['memories'] as List?) ?? [])
-        .map((m) => MemoryFact.fromJson(m as Map<String, dynamic>))
-        .toList();
+    return _mapList(data['memories']).map(MemoryFact.fromJson).toList();
   }
 
   Future<List<ConnectionStatus>> getConnections() async {
     final data = await _get('/connections') as Map<String, dynamic>;
-    return ((data['connections'] as List?) ?? [])
-        .map((c) => ConnectionStatus.fromJson(c as Map<String, dynamic>))
-        .toList();
+    return _mapList(
+      data['connections'],
+    ).map(ConnectionStatus.fromJson).toList();
   }
 
   Future<AppSettings> getSettings() async {
@@ -775,9 +794,7 @@ class ApiClient {
   /// All side chats, most recently active first (server order).
   Future<List<Conversation>> getConversations() async {
     final data = await _get('/conversations') as Map<String, dynamic>;
-    return ((data['conversations'] as List?) ?? [])
-        .map((c) => Conversation.fromJson(c as Map<String, dynamic>))
-        .toList();
+    return _mapList(data['conversations']).map(Conversation.fromJson).toList();
   }
 
   /// Rename a side chat (PATCH /conversations/{id} {title}).
@@ -798,9 +815,7 @@ class ApiClient {
     final data =
         await _get('/conversations/search?q=${Uri.encodeQueryComponent(query)}')
             as Map<String, dynamic>;
-    return ((data['conversations'] as List?) ?? [])
-        .map((c) => Conversation.fromJson(c as Map<String, dynamic>))
-        .toList();
+    return _mapList(data['conversations']).map(Conversation.fromJson).toList();
   }
 
   /// Cut a chat's transcript back to its first [keep] messages,
@@ -836,9 +851,9 @@ class ApiClient {
         ? '/chat/history'
         : '/chat/history?conversation_id=$conversationId';
     final data = await _get(path) as Map<String, dynamic>;
-    final messages = ((data['messages'] as List?) ?? [])
-        .map((m) => ChatHistoryMessage.fromJson(m as Map<String, dynamic>))
-        .toList();
+    final messages = _mapList(
+      data['messages'],
+    ).map(ChatHistoryMessage.fromJson).toList();
     return (messages, (data['conversation_id'] as num?)?.toInt());
   }
 
@@ -849,9 +864,7 @@ class ApiClient {
 
   Future<List<LindaTask>> getTasks() async {
     final data = await _get('/tasks') as Map<String, dynamic>;
-    return ((data['tasks'] as List?) ?? [])
-        .map((t) => LindaTask.fromJson(t as Map<String, dynamic>))
-        .toList();
+    return _mapList(data['tasks']).map(LindaTask.fromJson).toList();
   }
 
   /// Finished tasks from the saved log (GET /tasks/history) — the
@@ -860,9 +873,7 @@ class ApiClient {
   Future<List<TaskHistoryEntry>> getTaskHistory({int limit = 50}) async {
     final data =
         await _get('/tasks/history?limit=$limit') as Map<String, dynamic>;
-    return ((data['tasks'] as List?) ?? [])
-        .map((t) => TaskHistoryEntry.fromJson(t as Map<String, dynamic>))
-        .toList();
+    return _mapList(data['tasks']).map(TaskHistoryEntry.fromJson).toList();
   }
 
   Future<void> approveTask(String taskId, bool approve) async {
@@ -875,9 +886,7 @@ class ApiClient {
 
   Future<List<MessagingPending>> getMessagingPending() async {
     final data = await _get('/messaging/pending') as Map<String, dynamic>;
-    return ((data['pending'] as List?) ?? [])
-        .map((p) => MessagingPending.fromJson(p as Map<String, dynamic>))
-        .toList();
+    return _mapList(data['pending']).map(MessagingPending.fromJson).toList();
   }
 
   Future<CredentialsResult> saveMessagingCredentials(

@@ -4,7 +4,25 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 /// (Android Keystore). Never leaves the device except as the
 /// Authorization header to the user's own server.
 class ServerConfig {
-  ServerConfig({required this.baseUrl, required this.apiToken});
+  ServerConfig({required String baseUrl, required this.apiToken})
+    : baseUrl = normalizeBaseUrl(baseUrl);
+
+  /// Forgive how people actually type a server address: surrounding
+  /// spaces, a trailing slash, or no scheme at all ("192.168.1.5:8000"
+  /// for the laptop on Wi-Fi) all become a usable absolute URL.
+  /// Without this, a scheme-less address made every request fail
+  /// with "can't reach the server" even though the server was up.
+  static String normalizeBaseUrl(String url) {
+    var u = url.trim();
+    while (u.endsWith('/')) {
+      u = u.substring(0, u.length - 1);
+    }
+    if (u.isEmpty) return defaultBaseUrl;
+    if (!u.startsWith('http://') && !u.startsWith('https://')) {
+      u = 'http://$u';
+    }
+    return u;
+  }
 
   static const String defaultBaseUrl = 'http://127.0.0.1:8000';
 
@@ -23,12 +41,19 @@ class ServerConfig {
   }
 
   static Future<ServerConfig> load() async {
-    final url = await _storage.read(key: _urlKey);
-    final token = await _storage.read(key: _tokenKey);
-    return ServerConfig(
-      baseUrl: (url == null || url.isEmpty) ? defaultBaseUrl : url,
-      apiToken: token ?? '',
-    );
+    try {
+      final url = await _storage.read(key: _urlKey);
+      final token = await _storage.read(key: _tokenKey);
+      return ServerConfig(
+        baseUrl: (url == null || url.isEmpty) ? defaultBaseUrl : url,
+        apiToken: token ?? '',
+      );
+    } catch (_) {
+      // Secure storage unavailable (keystore hiccup): fall back to
+      // the defaults instead of leaving the app on the splash screen
+      // forever — Settings can still fix the address.
+      return ServerConfig(baseUrl: defaultBaseUrl, apiToken: '');
+    }
   }
 
   Future<void> save() async {
