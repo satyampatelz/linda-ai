@@ -24,19 +24,38 @@ from backend.app.config import PROVIDERS, settings
 
 
 def _port_free(host: str, port: int) -> bool:
-    """True if nothing is already listening on host:port."""
-    probe = socket.socket()
+    """True if nothing is already listening on host:port.
+
+    Resolves the host first so an IPv6 HOST (::1) or a hostname
+    probes the right address family — the old AF_INET-only probe
+    reported every IPv6 setup as "port already in use". An
+    unresolvable HOST raises ValueError with a plain message instead
+    of the same misleading port message."""
     try:
-        probe.bind((host, port))
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
-        return False
-    finally:
-        probe.close()
+        raise ValueError(
+            f"HOST={host!r} in .env doesn't look like a valid "
+            "address. Use 127.0.0.1 (laptop only) or 0.0.0.0 "
+            "(phone on same Wi-Fi).")
+    for family, socktype, proto, _canon, sockaddr in infos:
+        probe = socket.socket(family, socktype, proto)
+        try:
+            probe.bind(sockaddr)
+        except OSError:
+            return False
+        finally:
+            probe.close()
     return True
 
 
 if __name__ == "__main__":
-    if not _port_free(settings.host, settings.port):
+    try:
+        port_free = _port_free(settings.host, settings.port)
+    except ValueError as e:
+        print(f"Linda can't start: {e}")
+        sys.exit(1)
+    if not port_free:
         print(f"Linda can't start: port {settings.port} is already in use.")
         print("Linda is probably already running — open "
               f"http://127.0.0.1:{settings.port} in your browser.")
