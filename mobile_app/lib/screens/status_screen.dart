@@ -4,15 +4,15 @@ import '../api.dart';
 import '../theme.dart';
 
 /// Status tab — one clean panel: server uptime + overall health,
-/// model in use, token/config status, connections summary, then the
-/// GET /health/detailed checks with Hinglish fix hints. Same sources
+/// model in use, token/config status, then the
+/// GET /health/detailed checks with Hinglish fix hints. Connections
+/// live only in Settings > Connections, not here. Same sources
 /// as the PWA Status panel; nothing is invented — a row is left out
 /// when the server doesn't send that value yet.
 class StatusScreen extends StatefulWidget {
-  const StatusScreen({required this.api, this.refreshToken = 0, super.key});
+  const StatusScreen({required this.api, super.key});
 
   final ApiClient api;
-  final int refreshToken;
 
   @override
   State<StatusScreen> createState() => _StatusScreenState();
@@ -21,8 +21,6 @@ class StatusScreen extends StatefulWidget {
 class _StatusScreenState extends State<StatusScreen> {
   HealthDetailed? _detailed;
   AppSettings? _settings;
-  List<ConnectionStatus> _connections = [];
-  bool _connectionsFailed = false;
   bool _loading = true;
   String? _error;
 
@@ -32,12 +30,6 @@ class _StatusScreenState extends State<StatusScreen> {
     _load();
   }
 
-  @override
-  void didUpdateWidget(covariant StatusScreen oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.refreshToken != widget.refreshToken) _load();
-  }
-
   Future<void> _load() async {
     setState(() {
       _loading = true;
@@ -45,8 +37,6 @@ class _StatusScreenState extends State<StatusScreen> {
     });
     HealthDetailed? detailed;
     AppSettings? settings;
-    List<ConnectionStatus> connections = [];
-    var connectionsFailed = false;
     try {
       detailed = await widget.api.getHealthDetailed();
     } catch (e) {
@@ -57,25 +47,17 @@ class _StatusScreenState extends State<StatusScreen> {
       });
       return;
     }
-    // Settings + connections are extra sections — if either fails,
-    // that section shows "Couldn't load" instead of failing the
-    // whole panel.
+    // Settings is an extra section — if it fails, that section
+    // shows "Couldn't load" instead of failing the whole panel.
     try {
       settings = await widget.api.getSettings();
     } catch (_) {
       settings = null;
     }
-    try {
-      connections = await widget.api.getConnections();
-    } catch (_) {
-      connectionsFailed = true;
-    }
     if (!mounted) return;
     setState(() {
       _detailed = detailed;
       _settings = settings;
-      _connections = connections;
-      _connectionsFailed = connectionsFailed;
       _loading = false;
     });
   }
@@ -136,57 +118,6 @@ class _StatusScreenState extends State<StatusScreen> {
     );
   }
 
-  /// One Connections summary row: name + status pill.
-  Widget _connectionRow(ConnectionStatus c) {
-    final Color pillBg;
-    final Color pillFg;
-    final String pillLabel;
-    switch (c.status) {
-      case 'connected':
-        pillBg = LindaTheme.isDark(context) ? const Color(0xFF14532D) : const Color(0xFFD1FAE5);
-        pillFg = LindaTheme.green;
-        pillLabel = 'Connected';
-      case 'incomplete':
-        pillBg = LindaTheme.isDark(context) ? const Color(0xFF451A03) : const Color(0xFFFEF3C7);
-        pillFg = LindaTheme.amber;
-        pillLabel = 'Setup incomplete';
-      default:
-        pillBg = LindaTheme.isDark(context)
-            ? const Color(0xFF0A2E22)
-            : const Color(0xFFEEF8F1);
-        pillFg = LindaTheme.mutedFor(context);
-        pillLabel = 'Not connected';
-    }
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 3),
-      child: Row(
-        children: [
-          Expanded(
-            child: Text(
-              c.name,
-              style: TextStyle(color: LindaTheme.mutedFor(context)),
-            ),
-          ),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: BoxDecoration(
-              color: pillBg,
-              borderRadius: BorderRadius.circular(999),
-            ),
-            child: Text(
-              pillLabel,
-              style: TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
-                color: pillFg,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     if (_loading) {
@@ -201,10 +132,7 @@ class _StatusScreenState extends State<StatusScreen> {
             children: [
               Text(_error!, textAlign: TextAlign.center),
               const SizedBox(height: 12),
-              FilledButton(
-                onPressed: _load,
-                child: const Text('Try again'),
-              ),
+              FilledButton(onPressed: _load, child: const Text('Try again')),
             ],
           ),
         ),
@@ -231,9 +159,7 @@ class _StatusScreenState extends State<StatusScreen> {
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          allOk
-                              ? 'Linda is ready'
-                              : 'Some checks failed',
+                          allOk ? 'Linda is ready' : 'Some checks failed',
                           style: const TextStyle(
                             fontSize: 16,
                             fontWeight: FontWeight.w700,
@@ -251,10 +177,7 @@ class _StatusScreenState extends State<StatusScreen> {
                   ),
                   _sectionTitle('Server'),
                   if (detailed.uptimeSeconds != null)
-                    _row(
-                      'Uptime',
-                      _formatUptime(detailed.uptimeSeconds!),
-                    ),
+                    _row('Uptime', _formatUptime(detailed.uptimeSeconds!)),
                   _row(
                     'Health',
                     allOk ? 'All checks passing' : 'Some checks failing',
@@ -265,8 +188,8 @@ class _StatusScreenState extends State<StatusScreen> {
                     settings == null
                         ? "Couldn't load"
                         : (settings.model.isNotEmpty
-                            ? '${settings.providerLabel} (${settings.model})'
-                            : settings.providerLabel),
+                              ? '${settings.providerLabel} (${settings.model})'
+                              : settings.providerLabel),
                   ),
                   _row(
                     '${settings?.providerLabel ?? 'Brain'} key',
@@ -299,25 +222,6 @@ class _StatusScreenState extends State<StatusScreen> {
                         ? 'Headless'
                         : 'Visible',
                   ),
-                  _sectionTitle('Connections'),
-                  if (_connectionsFailed)
-                    Text(
-                      "Couldn't load connections — is the server running?",
-                      style: TextStyle(
-                        color: LindaTheme.mutedFor(context),
-                        fontSize: 13,
-                      ),
-                    )
-                  else if (_connections.isEmpty)
-                    Text(
-                      'No connections configured yet.',
-                      style: TextStyle(
-                        color: LindaTheme.mutedFor(context),
-                        fontSize: 13,
-                      ),
-                    )
-                  else
-                    ..._connections.map(_connectionRow),
                   _sectionTitle('Health checks'),
                   if (detailed.checks.isEmpty)
                     Text(
