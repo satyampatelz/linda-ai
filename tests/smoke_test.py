@@ -656,7 +656,7 @@ def test_pwa_voice_wiring():
                  "Listening…", "autoSpeakEnabled"):
         assert want in js, f"app.js missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
+    assert "linda-shell-v35" in sw, "service worker cache not bumped to v35"
     # The Flutter app declares the voice packages.
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "speech_to_text:" in pubspec, "pubspec missing speech_to_text"
@@ -1842,7 +1842,7 @@ def test_pwa_streaming_wiring():
     css = (static / "style.css").read_text()
     assert ".stream-cursor" in css
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
+    assert "linda-shell-v35" in sw, "service worker cache not bumped to v35"
 
 
 def test_flutter_streaming_wiring():
@@ -2757,7 +2757,7 @@ def test_browser_panel_buttons_wiring():
                  ".browser-control-btn"):
         assert want in css, f"style.css missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
+    assert "linda-shell-v35" in sw, "service worker cache not bumped to v35"
     dart = "".join(
         p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
     )
@@ -2816,14 +2816,15 @@ def test_pwa_retry_button():
     """A failed/error agent reply carries a retry button (PWA) that
     re-sends the last user message: addBubble attaches it (hidden) on
     agent messages; finishTaskUI, the send-failure path and history
-    rendering unhide it only for error replies; the click calls
-    sendMessage(lastUserText) and is blocked while a task runs.
+    rendering unhide it only for error replies; the click re-sends that bubble's own
+    user message (dataset.retryText, not the newest one) and is
+    blocked while a task runs.
     History restore also seeds lastUserText so retry works after a
     reload."""
     static = ROOT / "backend" / "static"
     js = (static / "app.js").read_text()
     for want in ("attachRetryButton", "lastUserText",
-                 "sendMessage(lastUserText)", ".retry-btn",
+                 "sendMessage(retryText)", "dataset.retryText", ".retry-btn",
                  'task.status === "error"'):
         assert want in js, f"app.js missing {want}"
     css = (static / "style.css").read_text()
@@ -5127,7 +5128,7 @@ def test_pwa_header_logo():
     assert ".logo {" in css and "object-fit: cover" in css, \
         "style.css .logo is not image-ready"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
+    assert "linda-shell-v35" in sw, "service worker cache not bumped to v35"
     dart = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
     assert "Image.asset(" in dart and "'assets/icon.png'" in dart, \
         "Flutter LindaLogo does not use the app icon asset"
@@ -5920,7 +5921,7 @@ def test_pwa_install_splash():
         assert want in css, f"style.css missing {want}"
     # The service worker cache is bumped to v30 with this batch.
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
+    assert "linda-shell-v35" in sw, "service worker cache not bumped to v35"
 
 
 def test_pwa_health_panel():
@@ -6060,7 +6061,7 @@ def test_service_worker_never_caches_api():
     old handler cached API GETs at first load, so a list fetched once
     kept showing its first (stale) answer after a reload."""
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
+    assert "linda-shell-v35" in sw, "service worker cache not bumped to v35"
     for want in ("isShell", "SHELL_FILES.indexOf(url.pathname)",
                  "event.respondWith(fetch(event.request))",
                  'fetch(event.request, { cache: "no-cache" })'):
@@ -6100,7 +6101,7 @@ def test_pwa_backup():
     assert "function backupMsg(text, isError)" in js, \
         "app.js missing the backupMsg helper"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
+    assert "linda-shell-v35" in sw, "service worker cache not bumped to v35"
 
 
 
@@ -6472,7 +6473,7 @@ def test_deep_pwa_accessibility_wiring():
     assert 'id="toast" class="toast hidden" role="status"' in html
     assert 'aria-label="Fact name"' in html
     sw = (static / "sw.js").read_text()
-    assert "network first" in sw and "linda-shell-v34" in sw
+    assert "network first" in sw and "linda-shell-v35" in sw
 
 
 
@@ -7999,6 +8000,43 @@ def test_round3_webhook_rate_limit():
         store.set_platform_enabled("whatsapp", orig_enabled)
 
 
+
+def test_error_hunt_2026_12_12_regressions():
+    """Regressions from the 2026-12-12 error hunt (backend + PWA)."""
+    from backend.app.gmail.otp import extract_otp
+    from backend.app.tools.code_run import child_env
+
+    # OTP: a longer digit run is not a code; a year before the real
+    # code must not hide it.
+    assert extract_otp("Your OTP is 123456789012") is None
+    assert extract_otp("code expires 2026, OTP: 1234") == "1234"
+
+    # run_python children must not inherit Linda's secrets.
+    env = child_env()
+    for name in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY",
+                 "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
+        assert name not in env, f"{name} leaked to code child env"
+
+    client = _client()
+    # Manual memory save redacts OTPs like the agent path does, and a
+    # key containing "/" can be deleted again.
+    r = client.post("/memory", json={"key": "audit/otp",
+                                     "value": "my OTP is 482916 ok"})
+    assert r.status_code == 200, r.text
+    facts = {f["key"]: f["value"]
+             for f in client.get("/memory").json()["memories"]}
+    assert "482916" not in facts.get("audit/otp", ""), facts
+    r = client.delete("/memory/audit/otp")
+    assert r.status_code == 200, r.text
+
+    # PWA wiring: send-in-flight guard, per-bubble retry text, and the
+    # v35 service-worker shell.
+    js = (ROOT / "backend" / "static" / "app.js").read_text()
+    assert "taskBusy" in js and "retryText" in js
+    sw = (ROOT / "backend" / "static" / "sw.js").read_text()
+    assert "linda-shell-v35" in sw
+
+
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--only":
@@ -8229,6 +8267,8 @@ if __name__ == "__main__":
     check("round3_git_url_masking", test_round3_git_url_masking)
     check("round3_file_url_denylist", test_round3_file_url_denylist)
     check("round3_webhook_rate_limit", test_round3_webhook_rate_limit)
+    check("error_hunt_2026_12_12",
+          test_error_hunt_2026_12_12_regressions)
 
     print()
     print(f"PASSED: {len(PASSED)}  FAILED: {len(FAILED)}  SKIPPED: {len(SKIPPED)}")
