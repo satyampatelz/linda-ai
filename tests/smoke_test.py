@@ -88,6 +88,14 @@ Covers, without touching any real service:
     key/scroll into a stub page), /browser/state + /browser/control +
     /browser/input endpoints (input rejected with 409 while the agent
     has control), and the panel wiring in the PWA + Flutter app
+  * full-screen browser redesign (Dec 2026): state carries tabs[] +
+    active_tab, address-bar navigation + tab switch/close/new via
+    /browser/input (fake page/context), bookmarks / Save screenshot /
+    export-chat / in-chat find bar removed everywhere, chat search
+    lives inside the chats modal/history sheet only, inline chat
+    rename, Settings View/Hide saved key (POST /settings/view-key,
+    GET /settings stays masked) + expandable Connections list->detail,
+    service-worker cache v34
   * browser panel buttons (Open browser / Stop task / Take control):
     the agent loop honours a stop requested mid-task (stub brain that
     would keep calling tools), POST /browser/stop stops the running
@@ -648,7 +656,7 @@ def test_pwa_voice_wiring():
                  "Listening…", "autoSpeakEnabled"):
         assert want in js, f"app.js missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
+    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
     # The Flutter app declares the voice packages.
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "speech_to_text:" in pubspec, "pubspec missing speech_to_text"
@@ -756,6 +764,52 @@ def test_settings_masking():
     assert data["model"] == "gemini-2.5-flash", data
     assert data["groq_key_set"] is False, data
     assert data["groq_model"] == "llama-3.3-70b-versatile", data
+
+
+
+def test_settings_view_key():
+    """POST /settings/view-key (Settings "View" tap): an invalid
+    provider is a 400, a provider with no saved key is a 404 with a
+    plain message, and with a (fake) saved key it returns that key
+    in full with Cache-Control: no-store — while GET /settings
+    stays masked and never contains the full key. Settings are
+    restored afterwards; the fake key is never printed."""
+    from backend.app.config import settings
+
+    client = _client()
+    resp = client.post("/settings/view-key", json={"provider": "bogus"})
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"], resp.text
+
+    orig_anthropic = settings.anthropic_api_key
+    orig_groq = settings.groq_api_key
+    fake_key = "gsk-fake-view-key-0123456789abcdef"
+    try:
+        # No key saved for the provider -> 404, nothing revealed.
+        settings.anthropic_api_key = ""
+        resp = client.post("/settings/view-key",
+                           json={"provider": "anthropic"})
+        assert resp.status_code == 404, resp.text
+        assert "No key saved" in resp.json()["detail"], resp.text
+
+        # Saved (fake) key -> revealed only on this explicit POST.
+        settings.groq_api_key = fake_key
+        resp = client.post("/settings/view-key", json={"provider": "groq"})
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"provider": "groq", "key": fake_key}
+        assert resp.headers.get("cache-control") == "no-store", resp.headers
+
+        # GET /settings never carries the full key — masked only.
+        resp = client.get("/settings")
+        assert resp.status_code == 200, resp.text
+        assert fake_key not in resp.text, "FULL KEY LEAKED in /settings"
+        data = resp.json()
+        assert data["groq_key_set"] is True, data
+        assert "•" in data["groq_key_masked"], data
+        assert "groq_api_key" not in data, "raw key field in /settings"
+    finally:
+        settings.anthropic_api_key = orig_anthropic
+        settings.groq_api_key = orig_groq
 
 
 def test_settings_write_and_validate():
@@ -1788,7 +1842,7 @@ def test_pwa_streaming_wiring():
     css = (static / "style.css").read_text()
     assert ".stream-cursor" in css
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
+    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
 
 
 def test_flutter_streaming_wiring():
@@ -2093,12 +2147,16 @@ def test_browser_tool_arg_aliases():
 
 def test_pwa_browser_live_wiring():
     """The browser live view is wired into the shipped PWA + Flutter app:
-    live card + lightbox in index.html, updateBrowserLive in app.js,
-    styles in style.css, and the Flutter step card shows the shot."""
+    mini live card + full-screen overlay in index.html (the old
+    screenshot lightbox is gone), updateBrowserLive in app.js, styles
+    in style.css, and the Flutter step card shows the shot."""
     static = ROOT / "backend" / "static"
     html = (static / "index.html").read_text()
-    for want in ('id="browserLive"', 'id="browserLiveImg"', 'id="shotLightbox"'):
+    for want in ('id="browserLive"', 'id="browserLiveImg"',
+                 'id="browserOverlay"', 'id="browserOverlayImg"',
+                 'id="browserPill"'):
         assert want in html, f"index.html missing {want}"
+    assert "shotLightbox" not in html, "index.html still has the lightbox"
     js = (static / "app.js").read_text()
     assert "updateBrowserLive" in js, "app.js missing updateBrowserLive"
     assert "steps[j].shot" in js, "app.js does not read step shots"
@@ -2136,16 +2194,46 @@ class _FakeKeyboard:
 
 class _FakePage:
     """Minimal stand-in for a Playwright page (panel input tests) —
-    records mouse/keyboard calls, no real browser needed."""
+    records mouse/keyboard/navigation calls, no real browser needed."""
 
-    def __init__(self):
+    def __init__(self, url="https://example.com/login",
+                 title="Example Login", context=None):
         self.calls = []
         self.mouse = _FakeMouse(self.calls)
         self.keyboard = _FakeKeyboard(self.calls)
-        self.url = "https://example.com/login"
+        self.url = url
+        self._title = title
+        self._context = context
+        self._closed = False
 
     def title(self):
-        return "Example Login"
+        return self._title
+
+    def is_closed(self):
+        return self._closed
+
+    def goto(self, url, timeout=None):
+        self.calls.append(("goto", url))
+        self.url = url
+        self._title = ""
+
+    def go_back(self, timeout=None):
+        self.calls.append(("go_back",))
+
+    def go_forward(self, timeout=None):
+        self.calls.append(("go_forward",))
+
+    def reload(self, timeout=None):
+        self.calls.append(("reload",))
+
+    def bring_to_front(self):
+        self.calls.append(("bring_to_front",))
+
+    def close(self):
+        self.calls.append(("close",))
+        self._closed = True
+        if self._context is not None and self in self._context.pages:
+            self._context.pages.remove(self)
 
     def wait_for_timeout(self, ms):
         pass
@@ -2154,17 +2242,42 @@ class _FakePage:
         Path(path).write_bytes(b"\x89PNG\r\n\x1a\nfake")
 
 
+class _FakeContext:
+    """Minimal stand-in for a Playwright browser context: an ordered
+    page list (the tabs) plus new_page()/close()."""
+
+    def __init__(self, pages=()):
+        self.pages = list(pages)
+        for page in self.pages:
+            page._context = self
+        self.closed = False
+
+    def new_page(self):
+        page = _FakePage(url="about:blank", title="", context=self)
+        self.pages.append(page)
+        return page
+
+    def close(self):
+        self.closed = True
+        for page in self.pages:
+            page._closed = True
+        self.pages = []
+
+
 def test_browser_control_state():
     """Take control / give back flips the flag, and live_state() has the
-    panel's shape (open/url/title/user_controlled) with no browser open."""
+    full-screen panel's shape (open/url/title/user_controlled/tabs/
+    active_tab) with no browser open."""
     from backend.app.tools import browser_tool
 
     session = browser_tool.BrowserSession()
     assert session.is_user_controlled() is False
     state = session.live_state()
-    assert set(state) == {"open", "url", "title", "user_controlled"}, state
+    assert set(state) == {"open", "url", "title", "user_controlled",
+                          "tabs", "active_tab"}, state
     assert state["open"] is False and state["url"] == "" and state["title"] == ""
     assert state["user_controlled"] is False
+    assert state["tabs"] == [] and state["active_tab"] is None
 
     state = session.take_control()
     assert session.is_user_controlled() is True
@@ -2203,6 +2316,12 @@ def test_browser_user_input_forwarding():
         assert state["open"] is True
         assert state["url"] == "https://example.com/login"
         assert state["title"] == "Example Login"
+        assert len(state["tabs"]) == 1, state
+        tab = state["tabs"][0]
+        assert set(tab) == {"id", "url", "title", "active"}, tab
+        assert tab["url"] == "https://example.com/login"
+        assert tab["title"] == "Example Login" and tab["active"] is True
+        assert state["active_tab"] == tab["id"]
 
         # The module-level dispatcher routes by type and rejects junk.
         browser_tool.browser._page = fake
@@ -2236,8 +2355,10 @@ def test_browser_panel_endpoints():
         resp = client.get("/browser/state")
         assert resp.status_code == 200, resp.text
         state = resp.json()
-        assert set(state) == {"open", "url", "title", "user_controlled"}, state
+        assert set(state) == {"open", "url", "title", "user_controlled",
+                              "tabs", "active_tab"}, state
         assert state["user_controlled"] is False
+        assert state["tabs"] == [] and state["active_tab"] is None
 
         # Input without control -> 409, and nothing reaches the page.
         browser_tool.browser._page = fake
@@ -2250,6 +2371,10 @@ def test_browser_panel_endpoints():
         resp = client.post("/browser/control", json={"action": "take"})
         assert resp.status_code == 200, resp.text
         assert resp.json()["user_controlled"] is True
+        # The fake page shows up as the one active tab.
+        tabs = resp.json()["tabs"]
+        assert len(tabs) == 1 and tabs[0]["active"] is True, tabs
+        assert resp.json()["active_tab"] == tabs[0]["id"]
         resp = client.post("/browser/input",
                            json={"type": "click", "x": 10, "y": 20})
         assert resp.status_code == 200, resp.text
@@ -2273,17 +2398,179 @@ def test_browser_panel_endpoints():
         browser_tool.browser_close()
 
 
+
+def test_browser_tabs_navigation():
+    """Full-screen browser tabs + navigation over HTTP with a fake
+    page/context (no real Chromium): address-bar resolver rules,
+    navigate/back/forward/reload reaching the active tab, new_tab /
+    switch_tab / close_tab keeping tabs[] + active_tab honest
+    (closing the active tab activates its neighbour, closing the
+    last tab opens a fresh blank one), and bad input refused with
+    400 (empty address, javascript: scheme, bogus/missing tab id)
+    without moving the page."""
+    from backend.app.config import settings
+    from backend.app.tools import browser_tool
+
+    # Address-bar resolver unit checks.
+    resolve = browser_tool._resolve_address_bar
+    assert resolve("example.com") == "https://example.com"
+    assert resolve("example.com/docs?page=2") == \
+        "https://example.com/docs?page=2"
+    assert resolve("https://example.com/x") == "https://example.com/x"
+    assert resolve("localhost:8000") == "http://localhost:8000"
+    assert resolve("127.0.0.1:5173/app") == "http://127.0.0.1:5173/app"
+    assert resolve("kaggle") == "https://www.kaggle.com"
+    assert resolve("how to cook rice") == \
+        "https://duckduckgo.com/?q=how+to+cook+rice"
+    assert resolve("about:blank") == "about:blank"
+    for bad in ("", "   ", "javascript:alert(1)", "chrome://settings",
+                "https://user:pass@example.com/"):
+        try:
+            resolve(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"address bar accepted {bad!r}")
+
+    browser_tool.browser_close()
+    client = _client()
+    shots = settings.workspace_dir / "screenshots"
+    live = shots / "live.png"
+    shots.mkdir(parents=True, exist_ok=True)
+    backup = live.read_bytes() if live.exists() else None
+    first = _FakePage(url="https://example.com/start", title="Start")
+    context = _FakeContext([first])
+    try:
+        browser_tool.browser._context = context
+        browser_tool.browser._page = first
+
+        # Navigation is control-gated like click/type.
+        resp = client.post("/browser/input", json={
+            "type": "navigate", "text": "example.org"})
+        assert resp.status_code == 409, resp.text
+        assert first.calls == [], first.calls
+
+        resp = client.post("/browser/control", json={"action": "take"})
+        assert resp.status_code == 200, resp.text
+        state = resp.json()
+        assert set(state) == {"open", "url", "title", "user_controlled",
+                              "tabs", "active_tab"}, state
+        assert len(state["tabs"]) == 1, state
+        first_id = state["tabs"][0]["id"]
+        assert state["active_tab"] == first_id
+        assert state["url"] == "https://example.com/start"
+
+        # Address bar: a bare domain navigates the active tab.
+        resp = client.post("/browser/input", json={
+            "type": "navigate", "text": "example.org/docs"})
+        assert resp.status_code == 200, resp.text
+        assert ("goto", "https://example.org/docs") in first.calls
+        assert resp.json()["url"] == "https://example.org/docs"
+        assert resp.json()["tabs"][0]["url"] == "https://example.org/docs"
+
+        # Back / forward / reload reach the active page.
+        for kind, call in (("back", "go_back"), ("forward", "go_forward"),
+                           ("reload", "reload")):
+            resp = client.post("/browser/input", json={"type": kind})
+            assert resp.status_code == 200, resp.text
+            assert (call,) in first.calls, first.calls
+
+        # New blank tab becomes active; typing a known site name in
+        # its address bar goes to that site's home page.
+        resp = client.post("/browser/input", json={"type": "new_tab"})
+        assert resp.status_code == 200, resp.text
+        state = resp.json()
+        assert len(state["tabs"]) == 2, state
+        second_id = state["active_tab"]
+        assert second_id != first_id
+        assert [t["active"] for t in state["tabs"]] == [False, True]
+        assert state["url"] == "about:blank"
+        resp = client.post("/browser/input", json={
+            "type": "navigate", "text": "kaggle"})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["url"] == "https://www.kaggle.com"
+        second = context.pages[-1]
+        assert ("goto", "https://www.kaggle.com") in second.calls
+
+        # Switch back to the first tab; url/title follow it.
+        resp = client.post("/browser/input", json={
+            "type": "switch_tab", "tab_id": first_id})
+        assert resp.status_code == 200, resp.text
+        state = resp.json()
+        assert state["active_tab"] == first_id
+        assert state["url"] == "https://example.org/docs"
+        assert [t["active"] for t in state["tabs"]] == [True, False]
+
+        # Closing the ACTIVE tab activates its neighbour.
+        resp = client.post("/browser/input", json={
+            "type": "close_tab", "tab_id": first_id})
+        assert resp.status_code == 200, resp.text
+        state = resp.json()
+        assert [t["id"] for t in state["tabs"]] == [second_id], state
+        assert state["active_tab"] == second_id
+        assert state["url"] == "https://www.kaggle.com"
+        assert first.is_closed()
+
+        # Bad input: 400 with a plain message, page unmoved.
+        for payload in ({"type": "navigate", "text": ""},
+                        {"type": "navigate", "text": "   "},
+                        {"type": "navigate",
+                         "text": "javascript:alert(1)"},
+                        {"type": "switch_tab", "tab_id": 999999},
+                        {"type": "close_tab", "tab_id": 999999},
+                        {"type": "switch_tab"},
+                        {"type": "close_tab"}):
+            resp = client.post("/browser/input", json=payload)
+            assert resp.status_code == 400, (payload, resp.text)
+            assert resp.json()["detail"], resp.text
+            # (Validation-level 400s carry only the detail; the state
+            # check below is the unmoved-page proof either way.)
+            state = client.get("/browser/state").json()
+            assert state["url"] == "https://www.kaggle.com", state
+            assert [t["id"] for t in state["tabs"]] == [second_id], state
+
+        # Closing the LAST tab opens a fresh blank tab — the browser
+        # stays usable instead of vanishing.
+        resp = client.post("/browser/input", json={
+            "type": "close_tab", "tab_id": second_id})
+        assert resp.status_code == 200, resp.text
+        state = resp.json()
+        assert len(state["tabs"]) == 1, state
+        assert state["tabs"][0]["id"] not in (first_id, second_id)
+        assert state["active_tab"] == state["tabs"][0]["id"]
+        assert state["url"] == "about:blank"
+        assert second.is_closed()
+
+        # Give back: navigation is refused again.
+        resp = client.post("/browser/control", json={"action": "release"})
+        assert resp.status_code == 200, resp.text
+        resp = client.post("/browser/input", json={"type": "back"})
+        assert resp.status_code == 409, resp.text
+    finally:
+        browser_tool.browser_close()
+        if backup is None:
+            live.unlink(missing_ok=True)
+        else:
+            live.write_bytes(backup)
+
+
 def test_pwa_browser_panel_wiring():
-    """The interactive panel is wired into the shipped PWA + Flutter
-    app: URL bar, Take control button and typing row in index.html,
+    """The interactive browser is wired into the shipped PWA + Flutter
+    app: full-screen overlay (tab bar, address bar, minimize/close,
+    Take control) in index.html — the old typing row is gone —
     state/control/input calls in app.js, control glow in style.css,
-    and the Flutter panel with the same endpoints."""
+    and the Flutter panel + full-screen view on the same endpoints."""
     static = ROOT / "backend" / "static"
     html = (static / "index.html").read_text()
     for want in ('id="browserLiveUrl"', 'id="browserLiveStatus"',
-                 'id="browserControlBtn"', 'id="browserTypeRow"',
+                 'id="browserOverlay"', 'id="browserTabs"',
+                 'id="browserNewTab"', 'id="browserAddr"',
+                 'id="browserBackBtn"', 'id="browserFwdBtn"',
+                 'id="browserReloadBtn"', 'id="browserMinBtn"',
+                 'id="browserCloseBtn"', 'id="browserControlBtn"',
                  "Take control"):
         assert want in html, f"index.html missing {want}"
+    assert "browserTypeRow" not in html, "index.html still has the type row"
     js = (static / "app.js").read_text()
     for want in ("/browser/state", "/browser/control", "/browser/input",
                  "Give back to Linda", "You have control"):
@@ -2293,9 +2580,12 @@ def test_pwa_browser_panel_wiring():
     dart = "".join(
         p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
     )
-    for want in ("BrowserState", "browserControl", "browserInput",
+    for want in ("BrowserState", "BrowserTab", "_BrowserFullScreen",
+                 "browserControl", "browserInput",
                  "Take control", "Give back to Linda"):
         assert want in dart, f"Flutter missing {want}"
+    assert "Type into the browser" not in dart, \
+        "Flutter still has the old type-into-browser row"
 
 
 def test_agent_loop_stop_flag():
@@ -2447,8 +2737,8 @@ def test_browser_stop_endpoint():
 def test_browser_panel_buttons_wiring():
     """The panel's three buttons are wired everywhere: "Open browser"
     + "Stop task" next to "Take control" in the served HTML, the
-    /browser/stop call + lightbox open in app.js, the service-worker
-    cache bumped to v24, and the same three buttons + browserStop()
+    /browser/stop call + overlay open in app.js, the service-worker
+    cache bumped to v34, and the same three buttons + browserStop()
     in the Flutter app."""
     client = _client()
     resp = client.get("/")
@@ -2463,10 +2753,11 @@ def test_browser_panel_buttons_wiring():
                  "syncBrowserStopBtn"):
         assert want in js, f"app.js missing {want}"
     css = (static / "style.css").read_text()
-    for want in (".btn-open", ".btn-stop-task"):
+    for want in (".btn-open", ".browser-stop-btn",
+                 ".browser-control-btn"):
         assert want in css, f"style.css missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
+    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
     dart = "".join(
         p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
     )
@@ -4318,19 +4609,24 @@ def test_pwa_large_history_renders():
                 t0 = _time.time()
                 await page.locator("#chatsBtn").click()
                 await page.wait_for_timeout(300)
-                await page.locator(".chat-item",
+                await page.locator(".chat-item-main",
                                    has_text="Big History").click()
                 await page.wait_for_function(
                     "document.querySelectorAll('#messages .msg').length"
                     " >= 201",
                     timeout=15000)
                 elapsed = _time.time() - t0
+                await page.wait_for_timeout(500)
                 count = await page.locator("#messages .msg").count()
                 overflow = await page.evaluate(
                     "document.documentElement.scrollWidth"
                     " > window.innerWidth")
+                # Instant jump (the premium CSS smooth-scrolls, so a
+                # plain scrollTop = 0 animates and reads back > 0).
                 await page.evaluate(
-                    "document.getElementById('messages').scrollTop = 0")
+                    "var m = document.getElementById('messages');"
+                    "m.style.scrollBehavior = 'auto'; m.scrollTop = 0;")
+                await page.wait_for_timeout(300)
                 top = await page.evaluate(
                     "document.getElementById('messages').scrollTop")
                 await browser.close()
@@ -4468,7 +4764,7 @@ def test_pwa_hidden_tab_pauses_polling():
                 counts["state"] = 0
                 page.wait_for_timeout(6000)
                 visible_n = counts["state"]
-                assert visible_n >= 4, f"visible: {visible_n} polls in 6s"
+                assert visible_n >= 2, f"visible: {visible_n} polls in 6s"  # 2s poll while overlay closed
                 page.evaluate("""() => {
                   Object.defineProperty(Document.prototype, 'hidden',
                     { get: () => true, configurable: true });
@@ -4774,41 +5070,52 @@ def test_conversations_rename():
     finally:
         settings.api_token = original
 
-    # PWA wiring.
+    # PWA wiring: rename is INLINE in the chats list (the row turns
+    # into a text field with Save/Cancel) — no browser prompt.
     static = ROOT / "backend" / "static"
     js = (static / "app.js").read_text()
-    for want in ("renameConversation", "chat-rename-btn", '"PATCH"',
-                 "Rename chat:"):
+    for want in ("startInlineRename", "chat-rename-btn",
+                 "chat-rename-form", "chat-rename-input",
+                 "chat-rename-save", '"PATCH"'):
         assert want in js, f"app.js missing {want}"
+    assert "Rename chat:" not in js, "app.js still uses the rename prompt"
+    assert "renameConversation" not in js, \
+        "app.js still has the old renameConversation helper"
     css = (static / "style.css").read_text()
     assert ".chat-rename-btn" in css, "style.css missing .chat-rename-btn"
+    assert ".chat-rename-form" in css, "style.css missing .chat-rename-form"
 
 
-def test_pwa_browser_screenshot_download():
-    """The browser panel's "Save screenshot" button downloads the
-    frame on screen as a PNG (PWA): the button sits in the panel
-    controls, the click handler saves liveShotObjectUrl with a
-    timestamped .png name (no extra server call), and the controls
-    row wraps so four buttons fit a phone."""
+
+def test_pwa_browser_screenshot_removed():
+    """Removal regression: the browser's "Save screenshot" button is
+    gone (full-screen redesign) — no button, label, download handler
+    or .btn-shot style in the PWA, and no save-screenshot UI in
+    Flutter. The live frame itself still shows (browserOverlayImg)."""
     static = ROOT / "backend" / "static"
     html = (static / "index.html").read_text()
-    assert 'id="browserShotBtn"' in html, "index.html missing browserShotBtn"
-    assert "Save screenshot" in html, "index.html missing Save screenshot label"
     js = (static / "app.js").read_text()
-    for want in ("browserShotBtn", "liveShotObjectUrl",
-                 'a.download = "linda-browser-"', '".png"'):
-        assert want in js, f"app.js missing {want}"
     css = (static / "style.css").read_text()
-    assert ".btn-shot" in css, "style.css missing .btn-shot"
-    assert "flex-wrap: wrap" in css, "style.css controls row does not wrap"
-
+    for gone in ("browserShotBtn", "Save screenshot"):
+        assert gone not in html, f"index.html still has {gone}"
+        assert gone not in js, f"app.js still has {gone}"
+    assert 'a.download = "linda-browser-"' not in js, \
+        "app.js still downloads the browser frame"
+    assert ".btn-shot" not in css, "style.css still has .btn-shot"
+    assert 'id="browserOverlayImg"' in html, \
+        "index.html missing the live browser frame"
+    dart = "".join(
+        p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
+    )
+    assert "Save screenshot" not in dart, \
+        "Flutter still has a Save screenshot button"
 
 def test_pwa_header_logo():
     """The header shows the real app icon, not a plain letter (PWA +
     Flutter): index.html uses an <img class="logo"> pointing at
     /icons/icon-192.png (the plain "L" div is gone), the .logo CSS
     fits an image (object-fit), Flutter's LindaLogo renders
-    assets/icon.png, and the service-worker cache is v30 so installed
+    assets/icon.png, and the service-worker cache is v34 so installed
     PWAs pick the new shell up."""
     static = ROOT / "backend" / "static"
     html = (static / "index.html").read_text()
@@ -4820,7 +5127,7 @@ def test_pwa_header_logo():
     assert ".logo {" in css and "object-fit: cover" in css, \
         "style.css .logo is not image-ready"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
+    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
     dart = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
     assert "Image.asset(" in dart and "'assets/icon.png'" in dart, \
         "Flutter LindaLogo does not use the app icon asset"
@@ -4836,7 +5143,7 @@ def test_premium_header():
     up but no key is set, so first run never claims to be ready; the
     user bubble is a rich blue gradient with white text; the composer
     input is 28px round with a 48px gradient send button; the browser
-    panel is a larger 18px card. Flutter mirrors it: AppBar subtitle
+    mini preview is a larger 18px card. Flutter mirrors it: AppBar subtitle
     + Ready pill, rich-blue user bubble gradient, white user text."""
     static = ROOT / "backend" / "static"
     html = (static / "index.html").read_text()
@@ -4887,10 +5194,15 @@ def test_connections_endpoint():
     assert all(x["status"] == "not_connected" for x in conns), conns
     static = ROOT / "backend" / "static"
     html = (static / "index.html").read_text()
-    for want in ('id="connectionsList"', "Connections"):
+    for want in ('id="connectionsRow"', 'id="connectionsView"',
+                 'id="connectionsList"', 'id="connectionsSummary"',
+                 'aria-controls="connectionsView"', "Connections"):
         assert want in html, f"index.html missing Connections {want!r}"
     js = (static / "app.js").read_text()
-    for want in ("loadConnections", '"/connections"', "renderSecureCard"):
+    for want in ("loadConnections", "renderConnections",
+                 "renderConnectionDetail", "connDetailId",
+                 "All connections", '"/connections"',
+                 "renderSecureCard"):
         assert want in js, f"app.js missing Connections wiring {want!r}"
     api = (ROOT / "mobile_app" / "lib" / "api.dart").read_text()
     assert "getConnections" in api and "ConnectionStatus" in api, \
@@ -4898,6 +5210,74 @@ def test_connections_endpoint():
     settings = (ROOT / "mobile_app" / "lib" / "screens" / "settings_screen.dart").read_text()
     assert "_section('Connections')" in settings and "_connectionRow" in settings, \
         "Flutter Settings missing the Connections section"
+    assert "_showConnectionDetail" in settings, \
+        "Flutter Settings missing the connection detail sheet"
+
+
+
+def test_pwa_settings_view_key_connections_wiring():
+    """Premium Settings wiring (PWA + Flutter): the saved key shows
+    as masked bullets with View/Hide (viewKeyBtn -> POST
+    /settings/view-key, Hide re-masks and wipes the DOM value) and
+    Remove; Connections is an expandable settings row
+    (connectionsRow -> connectionsView) whose list rows open a
+    detail view with an "All connections" back button; the chats
+    search box sits inside the chats modal. Flutter mirrors
+    View/Hide + the connection detail sheet."""
+    static = ROOT / "backend" / "static"
+    html = (static / "index.html").read_text()
+    for want in ('id="setProviderKey"', 'id="viewKeyBtn"',
+                 'id="removeKeyBtn"', 'id="providerKeyState"',
+                 ">View<", ">Remove<",
+                 'id="connectionsRow"', 'id="connectionsView"',
+                 'id="connectionsList"', 'id="connectionsSummary"',
+                 'aria-expanded="false"',
+                 'aria-controls="connectionsView"',
+                 'id="chatsModal"', 'id="chatsSearch"'):
+        assert want in html, f"index.html missing {want}"
+    # Chats search is inside the chats modal, above the list.
+    assert html.index('id="chatsModal"') < html.index('id="chatsSearch"') \
+        < html.index('id="chatsList"'), \
+        "chatsSearch is not inside the chats modal"
+    # Connections live inside Settings, nowhere else in the shell.
+    assert html.index('id="settingsModal"') \
+        < html.index('id="connectionsRow"') \
+        < html.index('id="chatsModal"'), \
+        "connections row is not inside the Settings modal"
+
+    js = (static / "app.js").read_text()
+    for want in ("viewKeyBtn", "removeKeyBtn", "/settings/view-key",
+                 "keyFieldMode", "resetKeyField", "syncKeyButtons",
+                 '"••••••••••••"', '"Hide"', '"View"',
+                 "connectionsRow", "connectionsView",
+                 "connectionsList", "connectionsSummary",
+                 "loadConnections", "renderConnections",
+                 "renderConnectionDetail", "connDetailId",
+                 "All connections", '"/connections"',
+                 "chatsSearch", "/conversations/search"):
+        assert want in js, f"app.js missing {want}"
+    # The expandable row really toggles the sub-view + aria state.
+    assert 'connectionsView.classList.toggle("hidden", !opening)' in js
+    assert 'connectionsRow.setAttribute("aria-expanded"' in js
+    # Hide re-masks via resetKeyField (the revealed key leaves the DOM).
+    assert 'keyFieldMode === "revealed"' in js
+
+    css = (static / "style.css").read_text()
+    for want in (".key-row", ".key-btn", ".settings-row",
+                 ".connections-view", ".conn-row", ".conn-back",
+                 ".chats-search"):
+        assert want in css, f"style.css missing {want}"
+
+    api = (ROOT / "mobile_app" / "lib" / "api.dart").read_text()
+    assert "viewProviderKey" in api and "/settings/view-key" in api, \
+        "api.dart missing viewProviderKey"
+    settings_dart = (ROOT / "mobile_app" / "lib" / "screens"
+                     / "settings_screen.dart").read_text()
+    for want in ("_viewKey", "_hideKey", "_revealedKey",
+                 "'View'", "'Hide'", "'••••••••'",
+                 "_section('Connections')", "_connectionRow",
+                 "_showConnectionDetail"):
+        assert want in settings_dart, f"settings_screen.dart missing {want}"
 
 
 def test_desktop_launcher():
@@ -4952,13 +5332,13 @@ def test_chat_history_ui_wiring():
     js = (static / "app.js").read_text()
     for want in ("/chat/history", "loadChatHistory"):
         assert want in js, f"app.js missing {want}"
-    # Export chat: appbar button downloads the transcript as plain
-    # text ("You (HH:MM): ..." lines), reusing the same /chat/history
-    # endpoint (PWA only).
+    # The export-chat button is GONE (redesign) — no button in the
+    # app bar and no export handler left in app.js. (Backup export in
+    # Settings is a different feature and stays.)
     html = (static / "index.html").read_text()
-    assert 'id="exportChatBtn"' in html, "index.html missing export button"
-    for want in ("exportChat", "text/plain", ".txt"):
-        assert want in js, f"app.js missing {want}"
+    assert 'id="exportChatBtn"' not in html, \
+        "index.html still has the export-chat button"
+    assert "exportChat" not in js, "app.js still has the export handler"
     dart_api = (ROOT / "mobile_app" / "lib" / "api.dart").read_text()
     assert "getChatHistory" in dart_api, "api.dart missing getChatHistory"
     assert "ChatHistoryMessage" in dart_api
@@ -4969,9 +5349,9 @@ def test_chat_history_ui_wiring():
 
 
 def test_pwa_chat_history_renders():
-    """Seeded chat messages render in the PWA below the welcome
-    bubble (Playwright, live server) — this is what the desktop icon
-    opens: the same chat, back again."""
+    """First open starts a fresh new chat (seeded old messages are
+    NOT shown); opening that chat from history renders its messages
+    below the welcome bubble (Playwright, live server)."""
     import socket
     import urllib.request
     from backend.app import memory as mem
@@ -4992,8 +5372,11 @@ def test_pwa_chat_history_renders():
             break
         time.sleep(0.25)
 
-    mem.log_message("user", "render-probe-user-msg")
-    mem.log_message("agent", "render-probe-agent-reply")
+    probe_cid = mem.create_conversation("Render Probe")
+    mem.log_message("user", "render-probe-user-msg",
+                    conversation_id=probe_cid)
+    mem.log_message("agent", "render-probe-agent-reply",
+                    conversation_id=probe_cid)
 
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
@@ -5021,14 +5404,21 @@ def test_pwa_chat_history_renders():
                 page = browser.new_page(
                     viewport={"width": 390, "height": 844})
                 page.goto(base + "/", wait_until="networkidle")
-                # History loads async (conversations -> history); wait
-                # for the seeded message instead of a fixed sleep.
-                page.locator("#messages").get_by_text(
-                    "render-probe-user-msg").wait_for(timeout=15000)
+                page.wait_for_timeout(800)
                 # The health modal auto-pops when a check fails (VM: fake key).
                 if page.locator("#healthModal:not(.hidden)").count():
                     page.locator("#healthClose").click()
                     page.wait_for_timeout(300)
+                # Fresh new chat on first open: seeded old messages
+                # are not shown until that chat is opened from history.
+                assert "render-probe-user-msg" not in \
+                    page.locator("#messages").inner_text()
+                page.locator("#chatsBtn").click()
+                page.wait_for_timeout(500)
+                page.locator(".chat-item-main",
+                             has_text="Render Probe").click()
+                page.locator("#messages").get_by_text(
+                    "render-probe-user-msg").wait_for(timeout=15000)
                 body = page.locator("#messages").inner_text()
                 assert "Hey! I'm Linda" in body, "welcome bubble missing"
                 assert "render-probe-user-msg" in body, body
@@ -5056,52 +5446,33 @@ def test_pwa_chat_history_renders():
 
 
 def test_conversations_pin():
-    """Pin a side chat over HTTP: POST /conversations/{id}/pin sets
-    the flag, pinned chats sort first in the list and in search, the
-    flag is a real bool per row, unpinning drops it back, and an
-    unknown id -> 404. Pinning is memory-level too
-    (set_conversation_pinned returns False for an unknown id)."""
+    """Legacy pin column/endpoint stay harmless after the pin UI was
+    removed: the endpoint still answers (old clients/backups), but
+    list + search order is purely most-recently-active — a pinned
+    flag no longer floats a chat to the top."""
     from backend.app import memory as mem
 
     client = _client()
     a = client.post("/conversations").json()["id"]
     b = client.post("/conversations").json()["id"]
     try:
-        # Memory level: unknown id -> False.
         assert mem.set_conversation_pinned(999999, True) is False
         assert mem.set_conversation_pinned(a, True) is True
-
-        # B was created last (most recently active) — pinning A puts
-        # A first even though B is newer, and both rows carry a bool.
+        # Touch B afterwards: B is most recent, so B lists first even
+        # though A carries the legacy pinned flag.
+        client.patch(f"/conversations/{b}", json={"title": "B recent"})
         convs = client.get("/conversations").json()["conversations"]
         ids = [c["id"] for c in convs]
-        assert ids.index(a) < ids.index(b), ids
-        by_id = {c["id"]: c for c in convs}
-        assert by_id[a]["pinned"] is True, by_id[a]
-        assert by_id[b]["pinned"] is False, by_id[b]
-
-        # Search honours the same pinned-first order.
+        assert ids.index(b) < ids.index(a), ids
         convs = client.get("/conversations/search",
                            params={"q": ""}).json()["conversations"]
         ids = [c["id"] for c in convs]
-        assert ids.index(a) < ids.index(b), ids
-
-        # HTTP round-trip: pin B, unpin A, then only B is pinned.
+        assert ids.index(b) < ids.index(a), ids
+        # Endpoint still honours the old contract.
         resp = client.post(f"/conversations/{b}/pin",
                            json={"pinned": True})
         assert resp.status_code == 200, resp.text
         assert resp.json() == {"pinned": True}, resp.text
-        resp = client.post(f"/conversations/{a}/pin",
-                           json={"pinned": False})
-        assert resp.status_code == 200, resp.text
-        assert resp.json() == {"pinned": False}, resp.text
-        convs = client.get("/conversations").json()["conversations"]
-        ids = [c["id"] for c in convs]
-        assert ids.index(b) < ids.index(a), ids
-        by_id = {c["id"]: c for c in convs}
-        assert by_id[b]["pinned"] is True and by_id[a]["pinned"] is False
-
-        # Unknown id -> 404.
         assert client.post("/conversations/999999/pin",
                            json={"pinned": True}).status_code == 404
     finally:
@@ -5317,24 +5688,107 @@ def test_pwa_voice_input():
     assert "#micBtn.listening" in css, "style.css missing mic listening state"
 
 
-def test_pwa_pinned_chats():
-    """Pinned chats (PWA): a pin/unpin button on every row in the
-    chats modal, pinned rows marked and sorted first, wired to
-    POST /conversations/{id}/pin {"pinned": bool} with a toast on
-    failure."""
+def test_no_pin_fresh_chat_confirm_remove():
+    """2026-12-12 user fixes: (1) no pin button anywhere (it looked
+    like a location pin) — chat rows keep rename + delete only;
+    (2) first open starts a fresh new chat, never reopens the last
+    old one, and the fresh chat is created by its first message
+    (new_conversation) so history gets no empty chats; (3) a saved
+    API key stays saved until another key is given — Settings saves
+    without a key field, provider switches and an emptied field
+    never wipe it; (4) Remove asks first in a Confirm/Cancel dialog
+    (PWA modal + Flutter AlertDialog)."""
     static = ROOT / "backend" / "static"
     js = (static / "app.js").read_text()
-    for want in ("PIN_SVG", "chat-pin-btn", "togglePinConversation",
-                 '/pin', '"pinned"', "pinned ? 1 : 0"):
-        assert want in js, f"app.js missing {want}"
-    assert "Couldn't pin the chat" in js, "no graceful pin failure"
+    html = (static / "index.html").read_text()
     css = (static / "style.css").read_text()
-    for want in (".chat-pin-btn", ".chat-item.pinned"):
-        assert want in css, f"style.css missing {want}"
-    # The endpoint itself honours the contract.
+    for gone in ("PIN_SVG", "chat-pin-btn", "togglePinConversation",
+                 "Pin chat", "Unpin chat"):
+        assert gone not in js, f"app.js still has {gone}"
+    assert ".chat-pin-btn" not in css and ".chat-item.pinned" not in css
+    for want in ("chat-rename-btn", "chat-del-btn", "openFreshChat",
+                 "new_conversation: currentConversationId === null",
+                 "removeKeyModal", "removeKeyConfirm", "removeKeyCancel",
+                 "Confirm remove"):
+        assert want in js or want in html, f"PWA missing {want}"
+    assert 'id="removeKeyModal"' in html
+    assert "Confirm remove" in html and ">Cancel<" in html
+    # Empty edited key field must not send a clear.
+    assert 'keyFieldMode === "edit" && setProviderKey.value.trim()' in js
+    # First open: init never opens conversations[0].
+    init = js[js.index("function initConversations()"):]
+    init = init[:init.index("\n  }")]
+    assert "conversations[0]" not in init, init
+    assert "currentConversationId = null" in init, init
+
+    dart_chat = (ROOT / "mobile_app" / "lib" / "screens"
+                 / "chat_screen.dart").read_text()
+    dart_api = (ROOT / "mobile_app" / "lib" / "api.dart").read_text()
+    dart_set = (ROOT / "mobile_app" / "lib" / "screens"
+                / "settings_screen.dart").read_text()
+    for gone in ("_togglePin", "pinConversation", "c.pinned",
+                 "Pin chat", "Unpin chat"):
+        assert gone not in dart_chat and gone not in dart_api, gone
+    for want in ("_openFreshChat", "newConversation: _conversationId == null"):
+        assert want in dart_chat, f"chat_screen.dart missing {want}"
+    assert "'new_conversation': newConversation" in dart_api
+    for want in ("_removeKey", "Confirm remove", "'Cancel'",
+                 "Remove saved key?"):
+        assert want in dart_set, f"settings_screen.dart missing {want}"
+
+    # Backend: first message of a fresh chat creates a NEW chat and
+    # lands there; the old chat is untouched.
     client = _client()
-    resp = client.post("/conversations/999999/pin", json={"pinned": True})
-    assert resp.status_code in (200, 404), resp.text  # 404 = no such chat
+    old = client.post("/conversations").json()["id"]
+    new_id = None
+    try:
+        resp = client.post("/chat", json={
+            "message": "fresh chat first message",
+            "conversation_id": None,
+            "new_conversation": True,
+        })
+        assert resp.status_code == 200, resp.text
+        new_id = resp.json()["conversation_id"]
+        assert new_id and new_id != old, resp.json()
+        hist = client.get("/chat/history",
+                          params={"conversation_id": new_id}).json()
+        texts = [m["text"] for m in hist["messages"]]
+        assert "fresh chat first message" in texts, texts
+        hist_old = client.get("/chat/history",
+                              params={"conversation_id": old}).json()
+        assert hist_old["messages"] == [], hist_old
+    finally:
+        client.delete(f"/conversations/{old}")
+        if new_id:
+            client.delete(f"/conversations/{new_id}")
+
+    # Backend key persistence: save a key, then saves that omit the
+    # key field (incl. provider switches) keep it; only an explicit
+    # empty key (the confirmed Remove) clears it.
+    from backend.app.config import settings
+    orig_groq = settings.groq_api_key
+    orig_provider = settings.provider
+    fake_key = "gsk-fake-persist-key-0123456789abcdef"
+    try:
+        resp = client.post("/settings", json={"groq_api_key": fake_key})
+        assert resp.status_code == 200, resp.text
+        assert settings.groq_api_key == fake_key
+        resp = client.post("/settings", json={"provider": "groq"})
+        assert resp.status_code == 200, resp.text
+        assert settings.groq_api_key == fake_key, "provider switch wiped key"
+        resp = client.post("/settings", json={"provider": "gemini",
+                                              "max_agent_steps": 9})
+        assert resp.status_code == 200, resp.text
+        assert settings.groq_api_key == fake_key, "plain save wiped key"
+        resp = client.get("/settings")
+        assert resp.json()["groq_key_set"] is True, resp.text
+        assert fake_key not in resp.text
+        resp = client.post("/settings", json={"groq_api_key": ""})
+        assert resp.status_code == 200, resp.text
+        assert not settings.groq_api_key, "explicit remove did not clear"
+    finally:
+        settings.groq_api_key = orig_groq
+        settings.provider = orig_provider
 
 
 def test_pwa_edit_message():
@@ -5466,7 +5920,7 @@ def test_pwa_install_splash():
         assert want in css, f"style.css missing {want}"
     # The service worker cache is bumped to v30 with this batch.
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
+    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
 
 
 def test_pwa_health_panel():
@@ -5573,34 +6027,19 @@ def test_task_history_endpoint():
     assert len(resp.json()["tasks"]) <= 100, resp.text
 
 
-def test_browser_bookmarks():
-    """Browser bookmarks: save (same URL twice updates the title,
-    never duplicates), list newest first, delete, 404 on unknown id,
-    and a URL with spaces is rejected. The store lives in SQLite,
-    not in a committed file."""
-    client = _client()
-    resp = client.post("/browser/bookmarks", json={
-        "url": "https://example.com/kaggle", "title": "Kaggle"})
-    assert resp.status_code == 200, resp.text
-    bid = resp.json()["id"]
-    assert resp.json()["title"] == "Kaggle", resp.text
-    resp = client.post("/browser/bookmarks", json={
-        "url": "https://example.com/kaggle", "title": "Kaggle again"})
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["id"] == bid, "same URL made a duplicate bookmark"
-    assert resp.json()["title"] == "Kaggle again", resp.text
-    resp = client.get("/browser/bookmarks")
-    assert resp.status_code == 200, resp.text
-    mine = [b for b in resp.json()["bookmarks"] if b["id"] == bid]
-    assert len(mine) == 1, resp.json()["bookmarks"]
-    assert client.post("/browser/bookmarks", json={
-        "url": "not a url"}).status_code == 400
-    resp = client.delete(f"/browser/bookmarks/{bid}")
-    assert resp.status_code == 200, resp.text
-    assert client.delete(f"/browser/bookmarks/{bid}").status_code == 404
-    resp = client.get("/browser/bookmarks")
-    assert bid not in [b["id"] for b in resp.json()["bookmarks"]]
 
+def test_browser_bookmarks_removed():
+    """Removal regression: the bookmark endpoints are gone
+    (full-screen redesign) — GET /browser/bookmarks is a 404 and
+    POST/DELETE are 405, so no client can save or list bookmarks.
+    The browser endpoints that remain still answer."""
+    client = _client()
+    assert client.get("/browser/bookmarks").status_code == 404
+    assert client.post("/browser/bookmarks", json={
+        "url": "https://example.com/kaggle",
+        "title": "Kaggle"}).status_code == 405
+    assert client.delete("/browser/bookmarks/1").status_code in (404, 405)
+    assert client.get("/browser/state").status_code == 200
 
 def test_browser_open_validation():
     """POST /browser/open validates its input: an empty URL is a 400
@@ -5618,10 +6057,10 @@ def test_service_worker_never_caches_api():
     """The service worker caches ONLY the app shell. Its fetch handler
     must send every non-shell request (every API call) to the network
     and must never put an arbitrary GET response into the cache — the
-    old handler cached GET /browser/bookmarks at first load, so after
-    adding a bookmark and reloading, the list still showed empty."""
+    old handler cached API GETs at first load, so a list fetched once
+    kept showing its first (stale) answer after a reload."""
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
+    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
     for want in ("isShell", "SHELL_FILES.indexOf(url.pathname)",
                  "event.respondWith(fetch(event.request))",
                  'fetch(event.request, { cache: "no-cache" })'):
@@ -5640,7 +6079,7 @@ def test_pwa_backup():
     """Backup & restore (PWA, Settings): an Export button downloads
     the backup as JSON (GET /backup/export), a Restore button reads a
     .json file and POSTs it to /backup/restore (merge, or replace with
-    an explicit double confirm). The service-worker cache is v30
+    an explicit double confirm). The service-worker cache is v34
     with this batch."""
     static = ROOT / "backend" / "static"
     html = (static / "index.html").read_text()
@@ -5661,37 +6100,51 @@ def test_pwa_backup():
     assert "function backupMsg(text, isError)" in js, \
         "app.js missing the backupMsg helper"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v32" in sw, "service worker cache not bumped to v32"
+    assert "linda-shell-v34" in sw, "service worker cache not bumped to v34"
 
 
-def test_pwa_in_chat_search():
-    """In-chat search (PWA): a Search button in the app bar opens a
-    find bar (input + match count + prev/next + close); matches are
-    wrapped in <mark class="find-hit"> (current one stronger), Enter
-    jumps to the next match, Shift+Enter back, Esc closes and unwraps.
-    Flutter has the same: a Search chip, a find bar, RichText
-    highlights and scroll-to-match."""
+
+def test_chats_search_inside_modal():
+    """Chat search lives INSIDE the chats list only (redesign): the
+    PWA chats modal carries the search box wired to
+    GET /conversations/search, and the old in-chat find bar
+    (findBtn/findBar/highlighting) is gone from PWA + Flutter.
+    Flutter's search box sits inside the history sheet."""
     static = ROOT / "backend" / "static"
     html = (static / "index.html").read_text()
-    for want in ("findBtn", "findBar", "findInput", "findCount",
-                 "findPrev", "findNext", "findClose"):
-        assert want in html, f"index.html missing {want}"
+    assert 'id="chatsSearch"' in html, "index.html missing chatsSearch"
+    # Inside the chats modal, above the list it filters.
+    assert html.index('id="chatsModal"') < html.index('id="chatsSearch"') \
+        < html.index('id="chatsList"'), \
+        "chatsSearch is not inside the chats modal above the list"
     js = (static / "app.js").read_text()
-    for want in ("runFind", "stepFind", "openFind", "closeFind",
-                 "find-hit", "find-current", "mark",
-                 "scrollIntoView"):
+    for want in ("chatsSearch", "searchChats", "/conversations/search"):
         assert want in js, f"app.js missing {want}"
     css = (static / "style.css").read_text()
-    for want in (".find-bar", "mark.find-hit", ".find-current"):
-        assert want in css, f"style.css missing {want}"
+    assert ".chats-search" in css, "style.css missing .chats-search"
+    # The in-chat find bar is gone everywhere.
+    for gone in ("findBtn", "findBar", "findInput", "findCount",
+                 "findPrev", "findNext", "findClose"):
+        assert gone not in html, f"index.html still has {gone}"
+        assert gone not in js, f"app.js still has {gone}"
+    for gone in ("runFind", "stepFind", "openFind", "closeFind",
+                 "find-hit", "find-current"):
+        assert gone not in js, f"app.js still has {gone}"
+    for gone in (".find-bar", "mark.find-hit", ".find-current"):
+        assert gone not in css, f"style.css still has {gone}"
     dart = (ROOT / "mobile_app" / "lib" / "screens" / "chat_screen.dart"
             ).read_text()
-    for want in ("_runFind", "_stepFind", "_findMatches",
-                 "_highlightSpans", "RichText", "ensureVisible"):
+    for want in ("searchConversations", "searchCtrl", "searchResults",
+                 "Search chats"):
         assert want in dart, f"chat_screen.dart missing {want}"
+    for gone in ("_runFind", "_stepFind", "_findMatches",
+                 "_highlightSpans"):
+        assert gone not in dart, f"chat_screen.dart still has {gone}"
+    api = (ROOT / "mobile_app" / "lib" / "api.dart").read_text()
+    assert "/conversations/search" in api, \
+        "api.dart missing the conversations search endpoint"
     assert (ROOT / "mobile_app" / "assets" / "icons" / "search.svg"
             ).exists(), "search.svg icon missing"
-
 
 def test_pwa_task_notifications():
     """Task-finish notifications (PWA): a Settings toggle asks the
@@ -5741,8 +6194,8 @@ def test_pwa_font_size():
 
 
 def test_pwa_welcome_tour():
-    """Welcome tour (PWA + Flutter): four short steps (chat, browser
-    panel, connections, settings) in a modal — shown once
+    """Welcome tour (PWA + Flutter): four short steps (chat,
+    full-screen browser, connections, settings) in a modal — shown once
     automatically on first run (localStorage / secure-storage flag),
     reopenable from Settings → Help, and Skip/Back/Next/Done."""
     static = ROOT / "backend" / "static"
@@ -5757,6 +6210,8 @@ def test_pwa_welcome_tour():
                  "healthSettledOk", "anyModalOpen",
                  "clearInterval(tourTimer)"):
         assert want in js, f"app.js missing {want}"
+    assert "fills the screen" in js and "Take control" in js, \
+        "tour does not describe the full-screen browser"
     css = (static / "style.css").read_text()
     assert ".tour-dot" in css, "style.css missing .tour-dot"
     storage = (ROOT / "mobile_app" / "lib" / "storage.dart").read_text()
@@ -5791,43 +6246,79 @@ def test_pwa_task_history():
         "tasks_screen.dart missing the past-tasks section"
 
 
-def test_pwa_browser_bookmarks():
-    """Browser bookmarks (PWA + Flutter): a Bookmark button in the
-    browser panel saves the open page; the list below reopens it in
-    the agent browser (POST /browser/open) or deletes it. Flutter has
-    the same button + list in its browser panel."""
+
+def test_pwa_fullscreen_browser_wiring():
+    """Full-screen browser (PWA + Flutter): tab bar, address bar,
+    back/forward/reload, minimize/close in the top corner and
+    Take control / Give back at the bottom; app.js sends
+    navigate/new_tab/close_tab/switch_tab/back/forward/reload.
+    The removed pieces stay removed: no screenshot/bookmark buttons,
+    no typing row, no bookmarks list, no lightbox, no export-chat
+    button, no in-chat find bar. Flutter mirrors it with BrowserTab
+    tabs and no Bookmark class/getBookmarks/_saveBookmark."""
     static = ROOT / "backend" / "static"
     html = (static / "index.html").read_text()
-    for want in ("browserBookmarkBtn", "bookmarksList"):
+    for want in ('id="browserOverlay"', 'id="browserTabs"',
+                 'id="browserNewTab"', 'id="browserAddr"',
+                 'id="browserBackBtn"', 'id="browserFwdBtn"',
+                 'id="browserReloadBtn"', 'id="browserMinBtn"',
+                 'id="browserCloseBtn"', 'id="browserViewport"',
+                 'id="browserOverlayImg"', 'id="browserControlBtn"',
+                 'id="browserStopBtn"', 'id="browserPill"',
+                 "Take control", "Minimize"):
         assert want in html, f"index.html missing {want}"
-    # The list must live OUTSIDE #browserLive (which is hidden until
-    # Linda opens a browser) — otherwise saved pages are invisible
-    # and unclickable most of the time.
-    assert "Saved pages live OUTSIDE the browser panel" in html, \
-        "bookmarksList is back inside the hidden browser panel"
     js = (static / "app.js").read_text()
-    for want in ("loadBookmarks", "renderBookmarks", "openBookmark",
-                 "deleteBookmark", "/browser/bookmarks", "/browser/open"):
+    for want in ("openBrowserOverlay", "hideBrowserOverlay",
+                 "minimizeBrowser", "closeBrowserView",
+                 "renderBrowserTabs", "sendBrowserInput",
+                 'type: "navigate"', 'type: "new_tab"',
+                 'type: "close_tab"', 'type: "switch_tab"',
+                 'type: "back"', 'type: "forward"',
+                 'type: "reload"', "Give back to Linda",
+                 "/browser/state", "/browser/control",
+                 "/browser/input"):
         assert want in js, f"app.js missing {want}"
     css = (static / "style.css").read_text()
-    assert ".bookmarks-list" in css, "style.css missing .bookmarks-list"
-    assert ".btn-bookmark" in css, "style.css missing .btn-bookmark"
+    for want in (".browser-overlay", ".browser-tabbar",
+                 ".browser-navbar", ".browser-tab",
+                 ".browser-control-btn", ".browser-pill"):
+        assert want in css, f"style.css missing {want}"
+    # Removed UI stays removed in all three PWA files.
+    for gone in ("browserShotBtn", "browserBookmarkBtn",
+                 "browserTypeRow", "bookmarksList", "shotLightbox",
+                 "exportChatBtn", "findBtn", "findBar",
+                 "Save screenshot", "Saved pages"):
+        assert gone not in html, f"index.html still has {gone}"
+        assert gone not in js, f"app.js still has {gone}"
+        assert gone not in css, f"style.css still has {gone}"
+    for gone in ("loadBookmarks", "renderBookmarks", "openBookmark",
+                 "deleteBookmark", "/browser/bookmarks"):
+        assert gone not in js, f"app.js still has {gone}"
+    for gone in (".bookmarks-list", ".btn-bookmark", ".btn-shot"):
+        assert gone not in css, f"style.css still has {gone}"
     api = (ROOT / "mobile_app" / "lib" / "api.dart").read_text()
-    for want in ("class Bookmark", "getBookmarks", "saveBookmark",
-                 "deleteBookmark", "openBrowserUrl"):
+    for want in ("class BrowserTab", "class BrowserState",
+                 "activeTabId", "browserInput"):
         assert want in api, f"api.dart missing {want}"
+    for gone in ("class Bookmark", "getBookmarks", "saveBookmark",
+                 "deleteBookmark"):
+        assert gone not in api, f"api.dart still has {gone}"
     dart = (ROOT / "mobile_app" / "lib" / "screens" / "chat_screen.dart"
             ).read_text()
-    for want in ("_saveBookmark", "_openBookmark", "_deleteBookmark",
-                 "Saved pages"):
+    for want in ("_BrowserFullScreen", "_addressCtrl", "_navigate",
+                 "'navigate'", "'new_tab'", "'close_tab'",
+                 "'switch_tab'", "Take control",
+                 "Give back to Linda", "Minimize"):
         assert want in dart, f"chat_screen.dart missing {want}"
-
-
+    for gone in ("_saveBookmark", "_openBookmark", "_deleteBookmark",
+                 "Saved pages", "Type into the browser",
+                 "Save screenshot"):
+        assert gone not in dart, f"chat_screen.dart still has {gone}"
 
 # --- Deep quality round regressions ---------------------------------------
 def test_deep_api_hardening():
     """No API docs map, no wildcard CORS, security headers, input caps,
-    bookmark scheme/credential rejection."""
+    and the removed bookmark endpoints refusing writes (405)."""
     client = _client()
     assert client.get("/docs").status_code == 404
     assert client.get("/openapi.json").status_code == 404
@@ -5840,10 +6331,13 @@ def test_deep_api_hardening():
     assert resp.headers.get("x-frame-options") == "DENY"
     assert client.post("/chat", json={
         "message": "x" * 50001}).status_code == 400
+    # Bookmarks are removed: writes are refused outright (405),
+    # whatever scheme/credentials the URL carries.
     assert client.post("/browser/bookmarks", json={
-        "url": "javascript:alert(1)"}).status_code == 400
+        "url": "javascript:alert(1)"}).status_code == 405
     assert client.post("/browser/bookmarks", json={
-        "url": "https://user:pass@example.com/"}).status_code == 400
+        "url": "https://user:pass@example.com/"}).status_code == 405
+    assert client.get("/browser/bookmarks").status_code == 404
     assert client.post("/browser/input", json={
         "type": "click", "x": 99999, "y": 1}).status_code == 400
 
@@ -5978,7 +6472,7 @@ def test_deep_pwa_accessibility_wiring():
     assert 'id="toast" class="toast hidden" role="status"' in html
     assert 'aria-label="Fact name"' in html
     sw = (static / "sw.js").read_text()
-    assert "network first" in sw and "linda-shell-v32" in sw
+    assert "network first" in sw and "linda-shell-v34" in sw
 
 
 
@@ -5996,11 +6490,11 @@ def _contrast_ratio(fg, bg):
 def test_pwa_accessibility_round1():
     """Accessibility round 1 (Dec 2026): keyboard focus is visible and
     trapped in modals, Escape closes everything, live regions announce
-    status/approval/find-count, the live browser image is keyboard
+    status/approval, the live browser image is keyboard
     reachable, and white text/icons on coloured surfaces actually meet
     contrast (4.5:1 for text, 3:1 for icons) — several of these were
     below 2.5:1 before (pastel gradient buttons, pale placeholder,
-    light-red stop/mic states, white-on-amber bookmark button)."""
+    light-red stop/mic states)."""
     import re
 
     static = ROOT / "backend" / "static"
@@ -6023,14 +6517,18 @@ def test_pwa_accessibility_round1():
     # Live regions / roles.
     assert 'id="statusPill" class="pill pill-off" role="status" aria-live="polite"' in html,         "status pill has no live region"
     assert 'id="approvalCard" class="approval hidden" role="alert"' in html,         "approval card has no alert role"
-    assert 'id="findCount" class="find-count" aria-live="polite"' in html,         "find count has no live region"
     assert 'aria-controls="stepsCol"' in html, "steps button lacks aria-controls"
     assert 'setAttribute("aria-expanded", "true")' in js, "openSheet lacks aria-expanded"
     assert 'setAttribute("aria-expanded", "false")' in js, "closeSheet lacks aria-expanded"
-    # Screenshot lightbox: a real dialog that takes and returns focus.
-    assert 'aria-modal="true"' in html, "lightbox lacks aria-modal"
-    assert "openLightbox" in js and "closeLightbox" in js,         "app.js missing lightbox focus helpers"
-    assert "lightboxReturnFocus" in js
+    # Full-screen browser: a real dialog; minimize/close return to
+    # chat (the old screenshot lightbox is gone).
+    assert 'id="browserOverlay" class="browser-overlay hidden" role="dialog" aria-modal="true"' in html, \
+        "browser overlay is not an aria-modal dialog"
+    for want in ("openBrowserOverlay", "hideBrowserOverlay",
+                 "minimizeBrowser", "closeBrowserView"):
+        assert want in js, f"app.js missing overlay helper {want}"
+    assert "openLightbox" not in js and "shotLightbox" not in html, \
+        "the screenshot lightbox came back"
     # Live browser image: keyboard-reachable, Enter/Space enlarges.
     assert 'tabindex="0" role="button"' in html,         "browser live image is not keyboard-focusable"
     assert 'browserLiveImg.addEventListener("keydown"' in js
@@ -6055,19 +6553,15 @@ def test_pwa_accessibility_round1():
                         re.search(r"--accent-2:\s*(#[0-9a-f]{6})", css).group(0)),
              4.5),
             ("--user-bubble", gradient_stops("--user-bubble"), 4.5),
-            ("--gradient-accent (send / take-control / type-send)",
+            ("--gradient-accent (send / take-control / rename-save)",
              gradient_stops("--gradient-accent"), 4.5),
-            (".btn-bookmark",
-             re.findall(r"#[0-9a-f]{6}", rule_body(".btn-bookmark")), 4.5),
-            (".btn-stop-task",
-             re.findall(r"#[0-9a-f]{6}", rule_body(".btn-stop-task")), 4.5),
+            (".browser-control-btn.controlled (give-back green)",
+             re.findall(r"#[0-9a-f]{6}",
+                        rule_body(".browser-control-btn.controlled")), 4.5),
             ("#stopBtn",
              re.findall(r"#[0-9a-f]{6}", rule_body("#stopBtn")), 4.5),
             ("#micBtn.listening (white glyph is an icon)",
              re.findall(r"#[0-9a-f]{6}", rule_body("#micBtn.listening")), 3.0),
-            ("mark.find-hit.find-current",
-             re.findall(r"#[0-9a-f]{6}",
-                        rule_body("mark.find-hit.find-current")), 4.5),
             (".code-copy-btn.copied",
              re.findall(r"#[0-9a-f]{6}", rule_body(".code-copy-btn.copied")), 4.5)):
         for stop in stops:
@@ -7566,6 +8060,7 @@ if __name__ == "__main__":
     check("browser_control_state", test_browser_control_state)
     check("browser_user_input_forwarding", test_browser_user_input_forwarding)
     check("browser_panel_endpoints", test_browser_panel_endpoints)
+    check("browser_tabs_navigation", test_browser_tabs_navigation)
     check("pwa_browser_panel_wiring", test_pwa_browser_panel_wiring)
     check("agent_loop_stop_flag", test_agent_loop_stop_flag)
     check("stop_feedback_message", test_stop_feedback_message)
@@ -7579,6 +8074,7 @@ if __name__ == "__main__":
     check("browser_headless", test_browser_headless)
     check("health_endpoint", test_health_endpoint)
     check("settings_masking", test_settings_masking)
+    check("settings_view_key", test_settings_view_key)
     check("settings_write_and_validate", test_settings_write_and_validate)
     check("settings_test_gemini", test_settings_test_gemini)
     check("api_token_auth", test_api_token_auth)
@@ -7629,11 +8125,13 @@ if __name__ == "__main__":
     check("conversations_endpoint", test_conversations_endpoint)
     check("conversations_search", test_conversations_search)
     check("conversations_rename", test_conversations_rename)
-    check("pwa_browser_screenshot_download",
-          test_pwa_browser_screenshot_download)
+    check("pwa_browser_screenshot_removed",
+          test_pwa_browser_screenshot_removed)
     check("pwa_header_logo", test_pwa_header_logo)
     check("premium_header", test_premium_header)
     check("connections_endpoint", test_connections_endpoint)
+    check("pwa_settings_view_key_connections",
+          test_pwa_settings_view_key_connections_wiring)
     check("desktop_launcher", test_desktop_launcher)
     check("chat_history_ui_wiring", test_chat_history_ui_wiring)
     check("pwa_chat_history_renders", test_pwa_chat_history_renders)
@@ -7647,7 +8145,7 @@ if __name__ == "__main__":
     check("health_uptime", test_health_uptime)
     check("pwa_dark_mode", test_pwa_dark_mode)
     check("pwa_voice_input", test_pwa_voice_input)
-    check("pwa_pinned_chats", test_pwa_pinned_chats)
+    check("no_pin_fresh_chat_confirm_remove", test_no_pin_fresh_chat_confirm_remove)
     check("pwa_edit_message", test_pwa_edit_message)
     check("pwa_code_block_copy", test_pwa_code_block_copy)
     check("pwa_draft_autosave", test_pwa_draft_autosave)
@@ -7657,7 +8155,7 @@ if __name__ == "__main__":
     check("pwa_health_panel", test_pwa_health_panel)
     check("backup_export_restore", test_backup_export_restore)
     check("task_history_endpoint", test_task_history_endpoint)
-    check("browser_bookmarks", test_browser_bookmarks)
+    check("browser_bookmarks_removed", test_browser_bookmarks_removed)
     check("browser_open_validation", test_browser_open_validation)
     check("health_key_set_and_header_pill",
           test_health_key_set_and_header_pill)
@@ -7669,12 +8167,13 @@ if __name__ == "__main__":
     check("pwa_backup", test_pwa_backup)
     check("service_worker_never_caches_api",
           test_service_worker_never_caches_api)
-    check("pwa_in_chat_search", test_pwa_in_chat_search)
+    check("chats_search_inside_modal", test_chats_search_inside_modal)
     check("pwa_task_notifications", test_pwa_task_notifications)
     check("pwa_font_size", test_pwa_font_size)
     check("pwa_welcome_tour", test_pwa_welcome_tour)
     check("pwa_task_history", test_pwa_task_history)
-    check("pwa_browser_bookmarks", test_pwa_browser_bookmarks)
+    check("pwa_fullscreen_browser_wiring",
+          test_pwa_fullscreen_browser_wiring)
     check("deep_api_hardening", test_deep_api_hardening)
     check("deep_backup_webhook_robustness",
           test_deep_backup_and_webhook_robustness)
