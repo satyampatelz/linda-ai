@@ -6,10 +6,12 @@ the UI offers). .env itself is git-ignored; copy .env.example to .env if
 you prefer editing the file by hand.
 """
 import os
+import re
+import tempfile
 import threading
 from pathlib import Path
 
-from dotenv import dotenv_values, load_dotenv, set_key
+from dotenv import dotenv_values, load_dotenv
 
 # Project root: linda-ai/ (this file lives at backend/app/config.py)
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -50,6 +52,82 @@ def _read_env_file() -> dict:
     return {k: (v or "") for k, v in values.items() if k}
 
 
+def _write_env_text_atomically(text: str) -> None:
+    """Replace .env with `text` in one atomic step: write a temp file
+    in the same directory, fsync, then os.replace() over .env.
+
+    The old save loop called dotenv set_key once per key, so a crash
+    or disk error mid-save persisted a PARTIAL mix (e.g. provider
+    switched to Groq but its API key never written — broken on next
+    start), and a crash inside a rewrite could truncate .env and
+    lose every key including messaging tokens. With temp+rename the
+    file is always either the complete old version or the complete
+    new one. The temp file is created owner-only (0o600) so the
+    secrets are never briefly world-readable."""
+    ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(ENV_PATH.parent), prefix=".env.tmp.")
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass  # Windows: ACLs, no chmod — best effort only
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as tmp:
+            tmp.write(text)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_name, ENV_PATH)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    # Best-effort directory fsync so the rename itself survives a
+    # power cut (not available on Windows).
+    try:
+        dir_fd = os.open(str(ENV_PATH.parent), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
+def _format_env_value(value: str) -> str:
+    """Quote a value exactly like dotenv set_key(quote_mode="always")
+    did, so values round-trip through dotenv_values unchanged
+    (single-quoted, backslash and quote escaped)."""
+    escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
+
+
+def _apply_env_updates(text: str, updates: dict) -> str:
+    """Return `text` with every KEY in `updates` set, in one pass.
+    Comments, blank lines, unknown keys (HOST/PORT, messaging
+    tokens, ...) and key order are preserved; a duplicated key line
+    collapses to the first occurrence so the saved value is the one
+    dotenv_values reads back; new keys append at the end."""
+    remaining = dict(updates)
+    out_lines = []
+    for line in text.splitlines():
+        match = re.match(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)(\s*=)",
+                         line)
+        if match and match.group(2) in updates:
+            key = match.group(2)
+            if key in remaining:
+                out_lines.append(
+                    f"{match.group(1)}{key}="
+                    f"{_format_env_value(remaining.pop(key))}")
+            # else: duplicate line for a key just written — drop it
+            continue
+        out_lines.append(line)
+    for key, value in remaining.items():
+        out_lines.append(f"{key}={_format_env_value(value)}")
+    return "\n".join(out_lines) + "\n"
+
+
 def _heal_env_encoding() -> None:
     """Re-encode a legacy-encoded .env to UTF-8, if needed.
 
@@ -65,7 +143,7 @@ def _heal_env_encoding() -> None:
     except UnicodeDecodeError:
         try:
             text = ENV_PATH.read_text(encoding="cp1252")
-            ENV_PATH.write_text(text, encoding="utf-8")
+            _write_env_text_atomically(text)
         except Exception:  # noqa: BLE001 — startup must not die on this
             pass
     except OSError:
@@ -417,7 +495,7 @@ settings.data_dir.mkdir(parents=True, exist_ok=True)
 
 # Serialises .env writes: Settings save, secure-box save and the
 # Gemini fallback-model save can run on different threads, and
-# interleaved set_key rewrites could lose each other's values.
+# interleaved read-modify-write saves could lose each other's values.
 _ENV_WRITE_LOCK = threading.Lock()
 
 
@@ -442,7 +520,7 @@ def _ensure_env_file(header: str) -> None:
     """
     ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
     if not ENV_PATH.exists():
-        ENV_PATH.write_text(header, encoding="utf-8")
+        _write_env_text_atomically(header)
         return
     _heal_env_encoding()
 
@@ -456,15 +534,22 @@ def save_settings(values: dict) -> None:
     None means "leave this key alone". An empty string for gemini_api_key
     clears the key.
     """
+    updates = {}
+    for field, env_key in SETTABLE_KEYS.items():
+        if field not in values or values[field] is None:
+            continue
+        value = values[field]
+        if isinstance(value, bool):
+            value = "true" if value else "false"
+        updates[env_key] = str(value)
     with _ENV_WRITE_LOCK:
         _ensure_env_file("# Linda settings — created by the Settings screen.\n")
-        for field, env_key in SETTABLE_KEYS.items():
-            if field not in values or values[field] is None:
-                continue
-            value = values[field]
-            if isinstance(value, bool):
-                value = "true" if value else "false"
-            set_key(str(ENV_PATH), env_key, str(value))
+        # ONE atomic write for the whole save: a crash/error anywhere
+        # leaves the previous .env fully intact, never a partial mix
+        # (provider switched but its key missing, etc.).
+        _write_env_text_atomically(
+            _apply_env_updates(ENV_PATH.read_text(encoding="utf-8"),
+                               updates))
         _restrict_env_permissions()
         settings.refresh()
 
@@ -497,18 +582,23 @@ def save_messaging_credentials(platform: str, values: dict) -> list:
     saved. Values are NEVER logged — only field names leave this
     function."""
     mapping = MESSAGING_CREDENTIAL_KEYS.get(platform, {})
+    updates = {}
     saved = []
+    for field, env_key in mapping.items():
+        value = values.get(field)
+        if value is None:
+            continue
+        value = str(value).strip()
+        if not value:
+            continue
+        updates[env_key] = value
+        saved.append(field)
     with _ENV_WRITE_LOCK:
         _ensure_env_file("# Linda settings — created by the secure box.\n")
-        for field, env_key in mapping.items():
-            value = values.get(field)
-            if value is None:
-                continue
-            value = str(value).strip()
-            if not value:
-                continue
-            set_key(str(ENV_PATH), env_key, value)
-            saved.append(field)
+        # Same single atomic write as save_settings (see there).
+        _write_env_text_atomically(
+            _apply_env_updates(ENV_PATH.read_text(encoding="utf-8"),
+                               updates))
         _restrict_env_permissions()
         settings.refresh()
     return saved

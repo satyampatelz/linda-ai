@@ -19,6 +19,7 @@ in .env (see config.py) and are never logged or printed.
 """
 import json
 import logging
+import re
 from urllib.parse import quote
 import time
 
@@ -73,6 +74,30 @@ def _read_capped(resp, cap: int = MAX_ERROR_BODY_BYTES) -> str:
         if total >= cap:
             break
     return b"".join(chunks)[:cap].decode("utf-8", "replace")
+
+
+# Key-shaped strings a provider error body might echo back (OpenAI's
+# 401 body literally contains the key that was sent). Anything that
+# reaches a log line or a user-facing message goes through
+# _redact_secrets first — keys must never leak either way.
+_SECRET_PATTERNS = (
+    re.compile(r"sk-[A-Za-z0-9_-]{8,}"),
+    re.compile(r"AIza[0-9A-Za-z_-]{10,}"),
+    re.compile(r"gsk_[A-Za-z0-9_-]{8,}"),
+    re.compile(r"(?i)bearer\s+[A-Za-z0-9._-]{8,}"),
+)
+
+
+def _redact_secrets(text) -> str:
+    """Mask saved API keys and key-shaped tokens in provider text."""
+    out = str(text or "")
+    for pid in PROVIDERS:
+        key = settings.key_for(pid)
+        if key and len(key) >= 8:
+            out = out.replace(key, "••••")
+    for pattern in _SECRET_PATTERNS:
+        out = pattern.sub("••••", out)
+    return out
 
 
 class BrainError(Exception):
@@ -273,6 +298,14 @@ def _stream_openai_compatible(messages: list, temperature: float,
                         continue
                     if not isinstance(chunk, dict):
                         continue
+                    if chunk.get("error"):
+                        # OpenRouter sends mid-stream failures as an
+                        # SSE error object, not an HTTP status. Keep
+                        # text already received; otherwise report the
+                        # real error instead of "reply was empty".
+                        if accumulated:
+                            return accumulated
+                        raise _provider_error(provider, chunk)
                     choices = chunk.get("choices") or []
                     if not isinstance(choices, list) or not choices:
                         continue
@@ -355,7 +388,8 @@ def _stream_anthropic(messages: list, temperature: float, timeout: int,
                         err = err_obj.get("message", "") if isinstance(
                             err_obj, dict) else ""
                         raise BrainError(
-                            f"Claude stream error: {err}".strip(),
+                            "Claude stream error: "
+                            f"{_redact_secrets(err)[:200]}".strip(),
                             transient=True)
     except BrainError:
         raise
@@ -494,6 +528,19 @@ def _http_error(provider: str, status: int, body: str = "") -> BrainError:
             "In Settings (⚙️), change the model name to one that "
             f"{label} currently offers."
         )
+    if status == 402:
+        # OpenRouter / paid providers: out of credits. Retrying
+        # cannot help until the user tops up, so not transient.
+        return BrainError(
+            f"{label} says this account is out of credits (402). "
+            f"Add credits, or pick a free provider in Settings (⚙️) "
+            f"— get a key at {PROVIDERS[provider]['key_hint']}.")
+    if status == 408:
+        return BrainError(
+            f"The {label} API took too long to reply (timeout).",
+            transient=True,
+            timed_out=True,
+        )
     if status == 429:
         return BrainError(
             f"{label} rate limit hit (quota used up). Try again in a "
@@ -511,9 +558,43 @@ def _http_error(provider: str, status: int, body: str = "") -> BrainError:
             "request shape may not be supported — check the model "
             "name in Settings (⚙️)."
         )
-    logger.warning("%s unexpected status %s: %s", label, status, body[:300])
+    logger.warning("%s unexpected status %s: %s", label, status,
+                   _redact_secrets(body[:300]))
     return BrainError(
         f"{label} error {status}. Try again in a little while.")
+
+
+def _provider_error(provider: str, data) -> BrainError | None:
+    """A provider error carried INSIDE an HTTP 200 body, or None.
+
+    OpenRouter (and some gateways) answer 200 with
+    {"error": {"code": 402, "message": "Insufficient credits..."}}
+    instead of a non-200 status; the old code saw no choices, called
+    it an "empty reply" and retried — the user was never told the
+    real reason. Map the embedded code through _http_error when
+    there is one; otherwise surface the provider's message with any
+    echoed key redacted."""
+    if not isinstance(data, dict):
+        return None
+    err = data.get("error")
+    if not err:
+        return None
+    if isinstance(err, dict):
+        code = err.get("code")
+        message = str(err.get("message") or "")
+        if isinstance(code, str) and code.isdigit():
+            code = int(code)
+        if isinstance(code, int) and 400 <= code <= 599:
+            return _http_error(provider, code, message)
+    else:
+        message = str(err)
+    label = settings.provider_label(provider)
+    detail = _redact_secrets(message).strip()[:200]
+    return BrainError(
+        f"{label} error: {detail}" if detail else
+        f"{label} returned an error. Try again in a little while.",
+        transient=True,
+    )
 
 
 def _post_json(url: str, headers: dict, payload: dict, timeout: int,
@@ -626,6 +707,9 @@ def _test_gemini_key(timeout: int):
         return False, ("Key rejected by Google (auth failed) — paste the "
                        "full key again, or make a new free key at "
                        "aistudio.google.com.")
+    if resp.status_code == 402:
+        return False, ("The key is accepted, but this account is out "
+                       "of credits — add credits or use a free key.")
     if resp.status_code == 429:
         return False, ("The key is accepted, but the free-tier quota is "
                        "used up right now — try again in a little while.")
@@ -654,6 +738,10 @@ def _test_openai_compatible_key(provider: str, timeout: int):
         return False, (f"Key rejected by {label} (auth failed) — paste "
                        f"the full key again, or make a new key at "
                        f"{PROVIDERS[provider]['key_hint']}.")
+    if resp.status_code == 402:
+        return False, (f"The key is accepted, but {label} says this "
+                       "account is out of credits — add credits or "
+                       "pick a free provider.")
     if resp.status_code == 429:
         return False, (f"The key is accepted, but {label}'s quota is "
                        "used up right now — try again in a little while.")
@@ -710,6 +798,9 @@ def _chat_openai_compatible(messages: list, temperature: float,
         headers["X-Title"] = "Linda"
     data = _post_json(f"{base_url}/chat/completions", headers, payload,
                       timeout, provider)
+    error = _provider_error(provider, data)
+    if error is not None:
+        raise error
     choices = data.get("choices") or []
     content = None
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
@@ -787,6 +878,9 @@ def _chat_anthropic(messages: list, temperature: float, timeout: int) -> str:
         timeout=timeout,
         provider="anthropic",
     )
+    error = _provider_error("anthropic", data)
+    if error is not None:
+        raise error
     text = _anthropic_reply_text(data)
     if text is not None:
         return text
@@ -965,7 +1059,7 @@ def _chat_gemini(messages: list, temperature: float, timeout: int) -> str:
                     transient=True,
                 )
             if resp.status_code != 200:
-                logger.warning("Gemini unexpected status %s: %s", resp.status_code, resp.text[:300])
+                logger.warning("Gemini unexpected status %s: %s", resp.status_code, _redact_secrets(resp.text[:300]))
                 raise BrainError(
                     f"Gemini error {resp.status_code}. Try again in a little while."
                 )
@@ -979,6 +1073,9 @@ def _chat_gemini(messages: list, temperature: float, timeout: int) -> str:
                 data = resp.json()
             except ValueError:
                 data = {}
+            error = _provider_error("gemini", data)
+            if error is not None:
+                raise error
             text, problem = _gemini_reply_text(data)
             if text:
                 # Success. If a fallback model answered, remember it so the
@@ -1008,7 +1105,7 @@ def _chat_gemini(messages: list, temperature: float, timeout: int) -> str:
             # the browser opened a login page).
             logger.warning(
                 "Gemini empty reply (model %s, %s): %s",
-                model, problem, resp.text[:500],
+                model, problem, _redact_secrets(resp.text[:500]),
             )
             empty_attempts += 1
             if empty_attempts > 1:

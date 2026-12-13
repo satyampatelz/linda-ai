@@ -35,7 +35,11 @@ code is used once for the fill and never stored, logged, or echoed.
 """
 import functools
 import logging
+import os
 import queue
+import signal
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import Future
@@ -47,6 +51,18 @@ from ..config import settings
 logger = logging.getLogger("linda.browser")
 
 MAX_TEXT_CHARS = 8000
+
+
+class BrowserTimeoutError(ValueError):
+    """A browser call did not finish in time — the page's JavaScript
+    is wedged (busy loop / hung renderer) and Playwright has no
+    timeout for calls like mouse.click / keyboard.type / evaluate,
+    so without this the dedicated browser thread (and every panel
+    click, agent step and close() queued behind it) hung forever.
+
+    Subclasses ValueError on purpose: the /browser/input endpoint
+    surfaces ValueError messages to the panel as a plain 400, so the
+    user sees this message instead of a silent hang."""
 
 
 def _validate_url(url: str) -> str:
@@ -179,7 +195,7 @@ def _page_is_closed(page) -> bool:
         return True
 
 
-def _on_browser_thread(fn):
+def _on_browser_thread(fn=None, *, timeout=None):
     """Run a BrowserSession method on the session's dedicated browser
     thread. Playwright's sync API pins its objects to the thread that
     created them — a call from any other thread (a uvicorn request
@@ -187,11 +203,21 @@ def _on_browser_thread(fn):
     switch to a different thread`, which is exactly how the second
     browser open used to fail. Calls already on the browser thread run
     directly, so nested calls (fill_form -> open, user_click ->
-    _after_user_input -> live_shot) stay deadlock-free."""
-    @functools.wraps(fn)
-    def wrapper(self, *args, **kwargs):
-        return self._run(lambda: fn(self, *args, **kwargs))
-    return wrapper
+    _after_user_input -> live_shot) stay deadlock-free.
+
+    `timeout` bounds how long the CALLER waits (seconds, or a callable
+    (self, *args, **kwargs) -> seconds for size-dependent work like
+    fill_form). Past it, _run recovers the wedged browser instead of
+    hanging forever — see BrowserTimeoutError."""
+    def deco(f):
+        @functools.wraps(f)
+        def wrapper(self, *args, **kwargs):
+            limit = (timeout(self, *args, **kwargs)
+                     if callable(timeout) else timeout)
+            return self._run(lambda: f(self, *args, **kwargs),
+                             timeout=limit)
+        return wrapper
+    return deco(fn) if fn is not None else deco
 
 
 def _wrap_result(session, value):
@@ -296,6 +322,11 @@ class BrowserSession:
         # replaying before the user's next input could run.
         self._browser_busy = False
         self._browser_queue = queue.Queue()
+        # Bumped when a wedged call times out and the browser is
+        # force-restarted: calls queued BEFORE the wedge belong to the
+        # dead page and are dropped, never replayed into the fresh
+        # browser (a stale queued "type" must not land in a new page).
+        self._browser_generation = 0
         self._browser_thread_lock = threading.Lock()
         self._refresher_thread = None
         # Tabs: every open page in the context is a tab. Ids are
@@ -361,15 +392,91 @@ class BrowserSession:
         self._context_proxy_impl = None
 
     # -- dedicated browser thread -------------------------------------
-    def _run(self, fn):
+    # Default caller wait for one browser call. Generous (a launch +
+    # 30s goto + snapshot fits), but finite: a page whose JavaScript
+    # busy-loops wedges Playwright calls that have no timeout of
+    # their own (mouse.click, keyboard.type, evaluate, title), and
+    # one such call used to hang the browser thread — and everything
+    # queued behind it, including close() — forever.
+    CALL_TIMEOUT_S = 120.0
+
+    def _run(self, fn, timeout=None):
         """Run fn() on the browser thread and return its result (or
-        raise its exception in the caller)."""
+        raise its exception in the caller). Past `timeout` seconds
+        (default CALL_TIMEOUT_S) the page is treated as wedged: the
+        browser is force-restarted and BrowserTimeoutError is raised
+        in the caller instead of hanging forever."""
         if threading.get_ident() == self._browser_thread_id:
             return fn()
         self._ensure_browser_thread()
         fut = Future()
-        self._browser_queue.put((fn, fut))
-        return fut.result()
+        self._browser_queue.put((fn, fut, self._browser_generation))
+        try:
+            return fut.result(
+                timeout=timeout if timeout else self.CALL_TIMEOUT_S)
+        except TimeoutError:
+            if fut.done():
+                raise  # fn itself raised TimeoutError — not a wedge
+            killed = self._recover_wedged_browser()
+            if killed:
+                raise BrowserTimeoutError(
+                    "The page stopped responding, so the browser was "
+                    "restarted (your logins are kept). Please try "
+                    "again.")
+            raise BrowserTimeoutError(
+                "The page stopped responding and the browser could "
+                "not be restarted automatically — close and reopen "
+                "the browser, or restart Linda.")
+
+    def _recover_wedged_browser(self) -> list:
+        """Force-restart a wedged browser: drop every call queued
+        before the wedge (generation bump) and kill the Chromium
+        processes holding this profile, which makes the stuck
+        Playwright call error out and frees the browser thread. The
+        next _ensure_page then relaunches on the same profile, so
+        cookies/logins survive. Returns the PIDs killed ([] when the
+        processes could not be found/killed on this OS — the caller
+        still gets a timeout instead of an infinite hang, and queued
+        stale calls are still dropped if the thread ever frees)."""
+        self._browser_generation += 1
+        try:
+            pids = self._leftover_chromium_pids()
+            if not pids and sys.platform.startswith("win"):
+                pids = self._windows_profile_chromium_pids()
+        except Exception:  # noqa: BLE001 — recovery is best-effort
+            pids = []
+        killed = []
+        for pid in pids:
+            try:
+                os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                killed.append(pid)
+            except OSError:
+                pass
+        logger.warning(
+            "Browser call timed out (wedged page?); killed Chromium "
+            "pids %s to restart the browser.", killed)
+        return killed
+
+    def _windows_profile_chromium_pids(self) -> list:
+        """PIDs of chrome.exe processes whose command line carries
+        this profile dir (Windows has no /proc for
+        _leftover_chromium_pids). Only ever called after a wedge
+        timeout; any failure returns [] and the timeout error still
+        reaches the caller."""
+        try:
+            profile = str(self.profile_dir).replace("'", "''")
+            script = (
+                "Get-CimInstance Win32_Process "
+                "-Filter \"Name='chrome.exe'\" | "
+                f"Where-Object {{ $_.CommandLine -like '*{profile}*' }} "
+                "| Select-Object -ExpandProperty ProcessId")
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", script],
+                capture_output=True, text=True, timeout=15)
+            return [int(line) for line in out.stdout.split()
+                    if line.strip().isdigit()]
+        except Exception:  # noqa: BLE001 — best-effort recovery only
+            return []
 
     def _ensure_browser_thread(self):
         if (self._browser_thread is not None
@@ -393,7 +500,16 @@ class BrowserSession:
     def _browser_thread_main(self):
         self._browser_thread_id = threading.get_ident()
         while True:
-            fn, fut = self._browser_queue.get()
+            fn, fut, generation = self._browser_queue.get()
+            if generation != self._browser_generation:
+                # Queued before a wedge recovery: it belongs to the
+                # dead page. Drop it instead of replaying stale
+                # input into the restarted browser.
+                fut.set_exception(BrowserTimeoutError(
+                    "The page stopped responding and the browser was "
+                    "restarted, so that action was dropped. Please "
+                    "try again."))
+                continue
             self._browser_busy = True
             try:
                 fut.set_result(fn())
@@ -418,7 +534,7 @@ class BrowserSession:
                 # the backlog would replay stale frames for minutes.
                 if self._browser_queue.qsize() or self._browser_busy:
                     continue
-                self._run(self._refresh_live_shot_if_open)
+                self._run(self._refresh_live_shot_if_open, timeout=20)
             except Exception:  # noqa: BLE001 — decoration only, never die
                 pass
 
@@ -738,7 +854,7 @@ class BrowserSession:
             return False
         return True
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=45)
     def read(self) -> str:
         page = self._ensure_page()
         if (page.url or "").startswith("chrome-error://") \
@@ -761,7 +877,7 @@ class BrowserSession:
                 return candidate
         return self._page_impl
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=45)
     def click(self, selector: str) -> str:
         page = self._ensure_page()
         before = {id(p) for p in self._open_pages()}
@@ -774,7 +890,7 @@ class BrowserSession:
             f"\n\n{self._snapshot(page)}"
         )
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=30)
     def type(self, selector: str, text: str) -> str:
         page = self._ensure_page()
         try:
@@ -787,7 +903,7 @@ class BrowserSession:
         # (or a code), and this string lands in the step log + UI.
         return f"Typed {len(text)} characters into {selector}"
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=30)
     def press(self, key: str) -> str:
         page = self._ensure_page()
         before = {id(p) for p in self._open_pages()}
@@ -796,7 +912,7 @@ class BrowserSession:
         page = self._follow_popup(before) or page
         return f"Pressed key: {key} — now on page: {page.title()} ({page.url})"
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=20)
     def scroll(self) -> str:
         page = self._ensure_page()
         page.mouse.wheel(0, 800)
@@ -813,7 +929,18 @@ class BrowserSession:
                 "The screenshots folder points outside the workspace.")
         return shots_dir
 
-    @_on_browser_thread
+    @staticmethod
+    def _shot(page, path, timeout_ms: int):
+        """page.screenshot with a bound — the default (30s) let one
+        wedged page stall the panel/agent far longer than a frame is
+        worth. The TypeError fallback keeps minimal test doubles
+        (screenshot(path=...) only) working."""
+        try:
+            page.screenshot(path=str(path), timeout=timeout_ms)
+        except TypeError:
+            page.screenshot(path=str(path))
+
+    @_on_browser_thread(timeout=30)
     def screenshot(self, name: str = "shot.png") -> str:
         page = self._ensure_page()
         shots_dir = self._shots_dir()
@@ -823,10 +950,10 @@ class BrowserSession:
         if not safe.endswith(".png"):
             safe += ".png"
         path = shots_dir / safe
-        page.screenshot(path=str(path))
+        self._shot(page, path, timeout_ms=15000)
         return f"Screenshot saved: {path}"
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=20)
     def live_shot(self) -> bool:
         """Capture the current page to screenshots/live.png for the chat's
         live browser view (the small browser window inside the chat).
@@ -842,7 +969,7 @@ class BrowserSession:
             if page is None or _page_is_closed(page):
                 return False
             shots_dir = self._shots_dir()
-            page.screenshot(path=str(shots_dir / "live.png"))
+            self._shot(page, shots_dir / "live.png", timeout_ms=8000)
             return True
         except Exception as e:  # noqa: BLE001 — live view is decoration, not the task
             logger.debug("live_shot failed: %s", e)
@@ -855,13 +982,13 @@ class BrowserSession:
     # polls is_user_controlled() before every browser step). Coordinates
     # are in the 1280x800 viewport space — the UI maps its displayed
     # image size onto that.
-    @_on_browser_thread
+    @_on_browser_thread(timeout=15)
     def take_control(self) -> dict:
         """Hand the browser to the user (panel "Take control")."""
         self._user_controlled = True
         return self.live_state()
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=15)
     def release_control(self) -> dict:
         """Give the browser back to the agent ("Give back to Linda")."""
         self._user_controlled = False
@@ -872,7 +999,7 @@ class BrowserSession:
         # this often, and a bool read needs no browser-thread hop.
         return self._user_controlled
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=15)
     def live_state(self) -> dict:
         """Panel state: is a page open, where is it, who is driving,
         and every open tab. Never raises — the panel polls this every
@@ -941,7 +1068,7 @@ class BrowserSession:
             pass
         self.live_shot()
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=20)
     def user_click(self, x: float, y: float) -> str:
         """A click from the panel, in 1280x800 viewport coordinates.
         A click that opens a new tab (target=_blank / popup) switches
@@ -949,6 +1076,7 @@ class BrowserSession:
         page = self._ensure_page()
         before = {id(p) for p in self._open_pages()}
         page.mouse.click(float(x), float(y))
+        self._repair_click_focus(page, float(x), float(y))
         self._after_user_input()
         for candidate in self._open_pages():
             if id(candidate) not in before:
@@ -957,7 +1085,69 @@ class BrowserSession:
                 break
         return f"Clicked at ({int(x)}, {int(y)})."
 
-    @_on_browser_thread
+    @staticmethod
+    def _repair_click_focus(page, x: float, y: float):
+        """Focus the editable field under a panel click when the
+        click itself did not focus anything.
+
+        Real pages break plain mouse.click focus three ways, and the
+        user's next keystrokes then vanish into <body>: a wrapper
+        that preventDefault()s mousedown (custom/Material fields), an
+        overlay/label layer covering the input, and a click on the
+        wrapper's padding just beside the input. When focus is
+        already in an editable (or an iframe, whose inner field the
+        click focused), do nothing. Otherwise focus the nearest
+        editable at/under the click point (within 24px, so clicking
+        a modal's text never steals focus to a far-off field)."""
+        evaluate = getattr(page, "evaluate", None)
+        if evaluate is None:
+            return  # test double — nothing to focus
+        try:
+            evaluate(
+                """([x, y]) => {
+                  const editable = (el) => {
+                    if (!el || el.disabled) return false;
+                    if (el.isContentEditable) return true;
+                    const t = (el.tagName || '').toLowerCase();
+                    if (t === 'textarea' || t === 'select') return true;
+                    if (t === 'input') return !['hidden', 'submit',
+                      'button', 'reset', 'checkbox', 'radio', 'file',
+                      'image'].includes((el.type || 'text').toLowerCase());
+                    return false;
+                  };
+                  const ae = document.activeElement;
+                  if (editable(ae) || (ae && ae.tagName === 'IFRAME'))
+                    return false;
+                  const near = (el) => {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 &&
+                      x >= r.left - 24 && x <= r.right + 24 &&
+                      y >= r.top - 24 && y <= r.bottom + 24;
+                  };
+                  for (const layer of document.elementsFromPoint(x, y)) {
+                    const cands = editable(layer) ? [layer]
+                      : (layer.querySelectorAll
+                         ? layer.querySelectorAll(
+                             'input, textarea, select, [contenteditable]')
+                         : []);
+                    for (const c of cands) {
+                      if (editable(c) && near(c)) {
+                        c.focus();
+                        try {
+                          const n = (c.value || '').length;
+                          c.setSelectionRange(n, n);
+                        } catch (e) { /* select/contenteditable */ }
+                        return true;
+                      }
+                    }
+                  }
+                  return false;
+                }""",
+                [x, y])
+        except Exception:  # noqa: BLE001 — click may have navigated
+            pass
+
+    @_on_browser_thread(timeout=20)
     def user_type(self, text: str) -> str:
         """Text typed in the panel's typing row, sent as keystrokes."""
         page = self._ensure_page()
@@ -965,7 +1155,7 @@ class BrowserSession:
         self._after_user_input()
         return f"Typed {len(str(text))} characters."
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=20)
     def user_key(self, key: str) -> str:
         """A single key from the panel (Enter, Tab, Escape, …)."""
         page = self._ensure_page()
@@ -973,7 +1163,7 @@ class BrowserSession:
         self._after_user_input()
         return f"Pressed key: {key}."
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=20)
     def user_scroll(self, dy: float) -> str:
         """Mouse-wheel scroll from the panel (dy in CSS pixels)."""
         page = self._ensure_page()
@@ -984,7 +1174,7 @@ class BrowserSession:
     # -- user navigation + tabs (full-screen browser panel) ------------
     # Same control gate as click/type/key/scroll: the endpoint only
     # forwards these while the user has control.
-    @_on_browser_thread
+    @_on_browser_thread(timeout=60)
     def user_navigate(self, text: str) -> str:
         """Address bar: go to a typed address/search in the active tab
         (see _resolve_address_bar for the rules)."""
@@ -1002,7 +1192,7 @@ class BrowserSession:
         self._after_user_input()
         return f"Opened: {page.url}"
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=30)
     def user_back(self) -> str:
         page = self._ensure_page()
         try:
@@ -1012,7 +1202,7 @@ class BrowserSession:
         self._after_user_input()
         return "Went back."
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=30)
     def user_forward(self) -> str:
         page = self._ensure_page()
         try:
@@ -1022,7 +1212,7 @@ class BrowserSession:
         self._after_user_input()
         return "Went forward."
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=60)
     def user_reload(self) -> str:
         page = self._ensure_page()
         try:
@@ -1032,7 +1222,7 @@ class BrowserSession:
         self._after_user_input()
         return "Reloaded."
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=60)
     def user_new_tab(self, text: str = "") -> str:
         """Open a new tab and make it active. With no address it is a
         blank tab (about:blank) for the address bar to fill; with an
@@ -1058,7 +1248,7 @@ class BrowserSession:
         self._after_user_input()
         return f"New tab: {page.url or 'about:blank'}"
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=20)
     def user_close_tab(self, tab_id) -> str:
         """Close one tab. Closing the active tab activates its
         neighbour (next, else previous); closing the LAST tab opens
@@ -1095,7 +1285,7 @@ class BrowserSession:
         self.live_shot()
         return "Tab closed."
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=15)
     def user_switch_tab(self, tab_id) -> str:
         """Make a tab active — the agent and the live shot follow."""
         page = self._page_for_tab(tab_id)
@@ -1141,7 +1331,8 @@ class BrowserSession:
                 continue
         return None
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=lambda self, url, fields, submit=True:
+                       min(300, 90 + 10 * len(fields or [])))
     def fill_form(self, url: str, fields: list, submit: bool = True) -> str:
         """Open a page, fill a form, optionally submit it.
 
@@ -1237,7 +1428,7 @@ class BrowserSession:
             pass
         return None, None
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=90)
     def fill_otp(self, sender: str = "", minutes: int = 10,
                  code: str | None = None) -> str:
         """Fill the OTP on the current page. Two sources:
@@ -1306,7 +1497,7 @@ class BrowserSession:
         return (f"OTP filled ({len(code)}-digit code, {source}). Now "
                 f"click Verify/Submit, or tell me and I'll click it.")
 
-    @_on_browser_thread
+    @_on_browser_thread(timeout=30)
     def close(self) -> str:
         """Close the browser window. Runs on the browser thread, so the
         context/playwright teardown happens on the thread that created
