@@ -191,8 +191,22 @@
       .replace(/>/g, "&gt;");
   }
 
-  function scrollChat() {
-    messagesEl.scrollTop = messagesEl.scrollHeight;
+  // True while a whole history transcript is being rendered: per-bubble
+  // scrolling then is wasted layout work, and the final jump must be
+  // instant — with CSS smooth scrolling, opening a 200-message chat
+  // crawled ~2s through the whole transcript before reaching the
+  // latest message.
+  var batchRendering = false;
+  function scrollChat(instant) {
+    if (batchRendering && !instant) return;
+    if (instant) {
+      var prev = messagesEl.style.scrollBehavior;
+      messagesEl.style.scrollBehavior = "auto";
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+      messagesEl.style.scrollBehavior = prev;
+    } else {
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
   }
 
   function showToast(text, isError) {
@@ -301,7 +315,16 @@
         setNotifyFinish.checked = false;
         return;
       }
-      Notification.requestPermission().then(function (perm) {
+      // The permission prompt is async: if the user turns the toggle
+      // back off while it is up, a late "granted" must not switch
+      // notifications on behind their back. Older Safari also takes
+      // a callback and returns undefined instead of a Promise —
+      // calling .then on that threw and left the toggle stuck on.
+      var settled = false;
+      var onPerm = function (perm) {
+        if (settled) return;
+        settled = true;
+        if (!setNotifyFinish.checked) return; // user changed their mind
         if (perm === "granted") {
           setNotifyOnFinishEnabled(true);
           showToast("Notifications on — Linda will tell you when a task finishes.");
@@ -309,9 +332,17 @@
           setNotifyFinish.checked = false;
           showToast("Notifications need permission — the toggle stays off.", true);
         }
-      }).catch(function () {
+      };
+      try {
+        var req = Notification.requestPermission(onPerm);
+        if (req && typeof req.then === "function") {
+          req.then(onPerm).catch(function () {
+            if (setNotifyFinish.checked) setNotifyFinish.checked = false;
+          });
+        }
+      } catch (e) {
         setNotifyFinish.checked = false;
-      });
+      }
     });
   }
 
@@ -429,12 +460,13 @@
         showToast("Mic permission denied — allow the mic for this site in your browser settings.", true);
       } else if (event.error === "language-not-supported" && !recogLangTriedHi) {
         recogLangTriedHi = true;
-        recogRestarting = true; // onend of the failed session must not reset the UI
-        try {
-          recognition.lang = "hi-IN";
-          recognition.start();
-          return;
-        } catch (e) { recogRestarting = false; }
+        // Do NOT start() here: the failed session is still active
+        // until onend, so start() throws InvalidStateError and the
+        // hi-IN fallback never ran (mic just died silently). Flag it
+        // and restart from onend instead; keep the listening UI up.
+        recogRestarting = true;
+        recognition.lang = "hi-IN";
+        return;
       } else if (event.error !== "no-speech" && event.error !== "aborted") {
         showToast("Voice input ran into a problem — try again.", true);
       }
@@ -443,7 +475,12 @@
     };
 
     recognition.onend = function () {
-      if (recogRestarting) { recogRestarting = false; return; }
+      if (recogRestarting) {
+        recogRestarting = false;
+        try { recognition.start(); return; } catch (e) {
+          showToast("Couldn't start voice input.", true);
+        }
+      }
       setListeningUI(false);
       recognition = null;
       inputEl.focus();
@@ -458,6 +495,7 @@
   }
 
   function stopListening() {
+    recogRestarting = false; // a pending hi-IN restart must not revive it
     if (recognition) { try { recognition.stop(); } catch (e) {} }
     setListeningUI(false);
   }
@@ -517,17 +555,28 @@
     var synth = window.speechSynthesis;
     speakingBtn = btn || null;
     if (speakingBtn) speakingBtn.classList.add("speaking");
-    var last = chunks[chunks.length - 1];
-    chunks.forEach(function (chunk) {
+    // The finish handler goes on the last chunk BY INDEX. Comparing
+    // the trimmed chunk to the untrimmed last chunk (" Same here.")
+    // never matched for multi-sentence replies, so no utterance ever
+    // cleared the speaking state — the button stayed "speaking" and
+    // the next tap stopped instead of replaying. The identity guard
+    // stops a cancelled utterance's late onerror from clearing a
+    // newer reply's button.
+    var lastIdx = chunks.length - 1;
+    while (lastIdx > 0 && !chunks[lastIdx].trim()) lastIdx--;
+    chunks.forEach(function (chunk, idx) {
       chunk = chunk.trim();
       if (!chunk) return;
       var u = new SpeechSynthesisUtterance(chunk);
       if (voice) u.voice = voice;
       u.lang = (voice && voice.lang) || "en-IN";
       u.rate = 0.95;
-      if (chunk === last) {
-        u.onend = function () { clearSpeakingBtn(); };
-        u.onerror = function () { clearSpeakingBtn(); };
+      if (idx === lastIdx) {
+        var done = function () {
+          if (speakingBtn === (btn || null)) clearSpeakingBtn();
+        };
+        u.onend = done;
+        u.onerror = done;
       }
       synth.speak(u);
     });
@@ -2835,6 +2884,7 @@
 
   function renderHistoryMessages(messages) {
     var prevUserText = "";
+    batchRendering = true;
     messages.forEach(function (m) {
       if (m.role !== "user" && m.role !== "agent") return;
       var text = m.text || "";
@@ -2863,7 +2913,8 @@
         }
       }
     });
-    scrollChat();
+    batchRendering = false;
+    scrollChat(true); // land on the latest message, no smooth crawl
   }
 
   // A slow /chat/history response for a chat the user already left
