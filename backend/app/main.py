@@ -770,6 +770,18 @@ async def upload_chat_file(file: UploadFile = File(None)):
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=400,
                             detail="That file is too big — the limit is 2 MB.")
+    # Extension alone is not content: a binary (e.g. an .exe renamed
+    # to .txt) used to be saved into uploads/ as if it were text.
+    # NUL bytes don't occur in text/code files — except UTF-16/32
+    # with a BOM (Windows Notepad), which stays allowed. No decode
+    # check: a latin-1 .csv is still legit text.
+    if b"\x00" in data and not data.startswith(
+            (b"\xff\xfe", b"\xfe\xff")):
+        raise HTTPException(
+            status_code=400,
+            detail="That file doesn't look like text — it may be a "
+                   "binary file with a text extension. Text and code "
+                   "files only.")
     uploads_dir = settings.workspace_dir / "uploads"
     uploads_dir.mkdir(parents=True, exist_ok=True)
     # A pre-existing uploads/ symlink must not redirect writes outside

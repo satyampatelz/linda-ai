@@ -157,10 +157,19 @@ def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _normalise_key(key) -> str:
+    """The one key normalisation every memory path shares. remember()
+    used to strip+truncate to 64 chars while recall()/delete_memory()
+    only stripped, so a fact saved under a >64-char key could never be
+    recalled or deleted by that same key (and a backup restore stored
+    keys unstripped, so "  city  " and "city" became two facts)."""
+    return str(key or "").strip()[:64]
+
+
 def remember(key: str, value: str):
     """Save a fact. Overwrites the same key. Key/value are capped to
     the same limits Settings enforces, whoever the caller is."""
-    key = str(key or "").strip()[:64]
+    key = _normalise_key(key)
     value = str(value or "").strip()[:500]
     if not key or not value:
         raise ValueError("A fact needs both a name and a value.")
@@ -176,7 +185,7 @@ def remember(key: str, value: str):
 
 def recall(key: str):
     """Return a saved fact, or None."""
-    key = str(key or "").strip()
+    key = _normalise_key(key)
     init_db()
     with _conn() as conn:
         row = conn.execute(
@@ -214,7 +223,7 @@ def list_memories_detailed():
 
 def delete_memory(key: str) -> bool:
     """Forget one saved fact. False when the key doesn't exist."""
-    key = str(key or "").strip()
+    key = _normalise_key(key)
     init_db()
     with _conn() as conn:
         cur = conn.execute("DELETE FROM memories WHERE key = ?", (key,))
@@ -485,7 +494,11 @@ def _validate_backup(backup):
         if not isinstance(mem.get("key"), str) or not (
                 1 <= len(mem["key"].strip()) <= 64):
             bad()
-        if not opt_str(mem.get("value"), 10000):
+        # remember() never saves an empty fact, so an empty/missing
+        # value is a damaged backup — it used to restore as a blank
+        # fact in Settings that no save path could have created.
+        if not isinstance(mem.get("value"), str) or not (
+                1 <= len(mem["value"].strip()) <= 10000):
             bad()
     seen_task_ids = set()
     for task in tasks:
@@ -573,26 +586,47 @@ def restore_data(backup, mode: str):
         seen_fact_keys = set()
         for mem in memories:
             if isinstance(mem, dict) and mem.get("key"):
+                # Same normalisation as remember(): an unstripped key
+                # ("  city  ") used to land as a second fact next to
+                # "city", unreachable by recall("city").
+                fact_key = _normalise_key(mem["key"])
                 conn.execute(
                     """INSERT INTO memories(key, value, updated_at)
                        VALUES(?,?,?)
                        ON CONFLICT(key) DO UPDATE SET value=excluded.value,
                        updated_at=excluded.updated_at""",
-                    # remember() caps values at 500 — restore too.
-                    (mem["key"], (mem.get("value") or "")[:500], _now()),
+                    # remember() strips and caps values at 500 — restore too.
+                    (fact_key,
+                     (mem.get("value") or "").strip()[:500], _now()),
                 )
-                if mem["key"] not in seen_fact_keys:
-                    seen_fact_keys.add(mem["key"])
+                if fact_key not in seen_fact_keys:
+                    seen_fact_keys.add(fact_key)
                     counts["memories"] += 1
         for task in tasks:
             if isinstance(task, dict) and task.get("id"):
+                # A backup exported while a task was running carries
+                # status "running" — restoring it verbatim left a
+                # phantom live task in the history until the next
+                # restart (mark_interrupted_tasks only runs at
+                # startup). No restored task is running in THIS
+                # process, so any non-terminal/unknown status is
+                # honestly "interrupted", not a rejection: the backup
+                # itself is one Linda legitimately wrote.
+                status = str(task.get("status") or "done").strip().lower()
+                result = (task.get("result") or "")[:10000]
+                if status not in ("done", "error", "stopped",
+                                  "interrupted"):
+                    status = "interrupted"
+                    if not result:
+                        result = ("This task was still running when "
+                                  "the backup was made — it did not "
+                                  "finish.")
                 conn.execute(
                     """INSERT OR REPLACE INTO tasks(id, task, result, status,
                            created_at) VALUES(?,?,?,?,?)""",
                     # log_task caps task/result at 2000/10000.
                     (task["id"], (task.get("task") or "")[:2000],
-                     (task.get("result") or "")[:10000],
-                     task.get("status") or "done",
+                     result, status,
                      task.get("created_at") or _now()),
                 )
                 counts["tasks"] += 1
