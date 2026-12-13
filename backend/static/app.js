@@ -762,11 +762,16 @@
     var html = "";
     for (var i = 0; i < parts.length; i++) {
       if (i % 2 === 1) {
-        // Inside a fence: an optional language tag on the first line.
+        // Inside a fence: an optional language tag, but only when
+        // it was on the fence line itself (```python). If the fence
+        // line was bare, the part starts with "\n" and the first
+        // line is code — a single-word first line ("hello") used
+        // to be eaten and shown as the language tag.
+        var langOnFenceLine = parts[i].charAt(0) !== "\n";
         var code = parts[i].replace(/^\n/, "");
         var nl = code.indexOf("\n");
         var lang = "";
-        if (nl !== -1) {
+        if (nl !== -1 && langOnFenceLine) {
           var first = code.slice(0, nl).trim();
           if (/^[A-Za-z0-9_+-]{1,20}$/.test(first)) {
             lang = first;
@@ -1788,6 +1793,28 @@
   // file tools. If the endpoint is not there yet, the user gets a
   // toast and nothing else happens.
   function uploadFile(file) {
+    // Client-side precheck, same rules/wording as the server
+    // (main.py ALLOWED_UPLOAD_EXTENSIONS / MAX_UPLOAD_BYTES), so a
+    // disallowed or oversize file is refused instantly instead of
+    // being uploaded in full only for the server to reject it.
+    // Extension = suffix after the last dot, case-insensitive; a
+    // name with no extension (or a leading-dot name like ".txt",
+    // whose suffix the server also sees as empty) is rejected.
+    var uploadName = file.name || "";
+    var dot = uploadName.lastIndexOf(".");
+    var ext = dot > 0 ? uploadName.slice(dot).toLowerCase() : "";
+    var allowedExts = [".txt", ".md", ".py", ".js", ".ts", ".json",
+      ".csv", ".log", ".html", ".css", ".xml", ".yaml", ".yml"];
+    if (allowedExts.indexOf(ext) === -1) {
+      showToast("That file type isn't allowed — text and code files " +
+        "only (.txt, .md, .py, .js, .ts, .json, .csv, .log, " +
+        ".html, .css, .xml, .yaml, .yml).", true);
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      showToast("That file is too big — the limit is 2 MB.", true);
+      return;
+    }
     var formData = new FormData();
     formData.append("file", file);
     showToast("Uploading " + file.name + "…");
@@ -3154,7 +3181,7 @@
     }
     if (!window.confirm('Delete chat "' + (title || "New chat") + '"? Its messages will be gone.')) return;
     apiFetch("/conversations/" + id, { method: "DELETE" })
-      .then(function (r) { return r.json(); })
+      .then(function (r) { if (!r.ok) throw new Error("delete"); return r.json(); })
       .then(function () { return loadConversations(); })
       .then(function () {
         if (id === currentConversationId) {
