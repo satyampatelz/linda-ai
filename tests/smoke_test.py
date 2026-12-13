@@ -656,7 +656,7 @@ def test_pwa_voice_wiring():
                  "Listening…", "autoSpeakEnabled"):
         assert want in js, f"app.js missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v35" in sw, "service worker cache not bumped to v35"
+    assert "linda-shell-v36" in sw, "service worker cache not bumped to v36"
     # The Flutter app declares the voice packages.
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "speech_to_text:" in pubspec, "pubspec missing speech_to_text"
@@ -1842,7 +1842,7 @@ def test_pwa_streaming_wiring():
     css = (static / "style.css").read_text()
     assert ".stream-cursor" in css
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v35" in sw, "service worker cache not bumped to v35"
+    assert "linda-shell-v36" in sw, "service worker cache not bumped to v36"
 
 
 def test_flutter_streaming_wiring():
@@ -2757,7 +2757,7 @@ def test_browser_panel_buttons_wiring():
                  ".browser-control-btn"):
         assert want in css, f"style.css missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v35" in sw, "service worker cache not bumped to v35"
+    assert "linda-shell-v36" in sw, "service worker cache not bumped to v36"
     dart = "".join(
         p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
     )
@@ -5128,7 +5128,7 @@ def test_pwa_header_logo():
     assert ".logo {" in css and "object-fit: cover" in css, \
         "style.css .logo is not image-ready"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v35" in sw, "service worker cache not bumped to v35"
+    assert "linda-shell-v36" in sw, "service worker cache not bumped to v36"
     dart = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
     assert "Image.asset(" in dart and "'assets/icon.png'" in dart, \
         "Flutter LindaLogo does not use the app icon asset"
@@ -5921,7 +5921,7 @@ def test_pwa_install_splash():
         assert want in css, f"style.css missing {want}"
     # The service worker cache is bumped to v30 with this batch.
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v35" in sw, "service worker cache not bumped to v35"
+    assert "linda-shell-v36" in sw, "service worker cache not bumped to v36"
 
 
 def test_pwa_health_panel():
@@ -6061,7 +6061,7 @@ def test_service_worker_never_caches_api():
     old handler cached API GETs at first load, so a list fetched once
     kept showing its first (stale) answer after a reload."""
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v35" in sw, "service worker cache not bumped to v35"
+    assert "linda-shell-v36" in sw, "service worker cache not bumped to v36"
     for want in ("isShell", "SHELL_FILES.indexOf(url.pathname)",
                  "event.respondWith(fetch(event.request))",
                  'fetch(event.request, { cache: "no-cache" })'):
@@ -6101,7 +6101,7 @@ def test_pwa_backup():
     assert "function backupMsg(text, isError)" in js, \
         "app.js missing the backupMsg helper"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v35" in sw, "service worker cache not bumped to v35"
+    assert "linda-shell-v36" in sw, "service worker cache not bumped to v36"
 
 
 
@@ -6473,7 +6473,7 @@ def test_deep_pwa_accessibility_wiring():
     assert 'id="toast" class="toast hidden" role="status"' in html
     assert 'aria-label="Fact name"' in html
     sw = (static / "sw.js").read_text()
-    assert "network first" in sw and "linda-shell-v35" in sw
+    assert "network first" in sw and "linda-shell-v36" in sw
 
 
 
@@ -8034,10 +8034,151 @@ def test_error_hunt_2026_12_12_regressions():
     js = (ROOT / "backend" / "static" / "app.js").read_text()
     assert "taskBusy" in js and "retryText" in js
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v35" in sw
+    assert "linda-shell-v36" in sw
 
 
 # ---------------------------------------------------------------------------
+
+# --- Batch A (2026-12-13): browser wedge / atomic .env / brain errors ---
+def test_batchA_browser_wedge_timeout_and_stale_drop():
+    """A wedged browser call times out (never hangs forever), calls
+    queued before the wedge are dropped instead of replayed, and the
+    browser thread serves new calls afterwards."""
+    import threading as _threading
+    import time as _time
+
+    from backend.app.tools import browser_tool
+
+    session = browser_tool.BrowserSession()
+    results = {}
+
+    def call(name, fn, timeout):
+        try:
+            results[name] = ("ok", session._run(fn, timeout=timeout))
+        except Exception as e:  # noqa: BLE001
+            results[name] = ("err", e)
+
+    wedged = _threading.Thread(
+        target=call, args=("wedged", lambda: _time.sleep(1.2), 0.3))
+    wedged.start()
+    _time.sleep(0.1)  # queued behind the wedge, before recovery
+    stale = _threading.Thread(
+        target=call, args=("stale", lambda: "must not run", 10))
+    stale.start()
+    wedged.join(10)
+    stale.join(10)
+    assert results["wedged"][0] == "err", results
+    assert isinstance(results["wedged"][1],
+                      browser_tool.BrowserTimeoutError), results
+    assert results["stale"][0] == "err", results
+    assert isinstance(results["stale"][1],
+                      browser_tool.BrowserTimeoutError), results
+    assert session._run(lambda: 42, timeout=5) == 42
+
+
+def test_batchA_env_save_atomic():
+    """Settings save is one atomic write: a crash at rename leaves
+    .env byte-identical (no partial provider/key mix); a normal save
+    preserves comments and unrelated keys."""
+    from backend.app import config
+
+    env_path = config.ENV_PATH
+    backup = env_path.read_bytes() if env_path.exists() else None
+    original = ("# keep me\nMODEL_PROVIDER=gemini\n"
+                "WHATSAPP_TOKEN=tok-keep\nHOST=127.0.0.1\n")
+    try:
+        env_path.write_text(original, encoding="utf-8")
+        config.settings.refresh()
+        real_replace = os.replace
+
+        def crash_replace(*_args):
+            raise OSError("simulated crash at rename")
+
+        os.replace = crash_replace
+        try:
+            try:
+                config.save_settings(
+                    {"provider": "groq", "groq_api_key": "gsk_fake"})
+            except OSError:
+                pass
+            else:
+                raise AssertionError("crash save should raise")
+        finally:
+            os.replace = real_replace
+        assert env_path.read_text(encoding="utf-8") == original
+        config.save_settings(
+            {"provider": "groq", "groq_api_key": "gsk_fake"})
+        text = env_path.read_text(encoding="utf-8")
+        assert "# keep me" in text and "tok-keep" in text, text
+        assert "127.0.0.1" in text, text
+        assert config.settings.provider == "groq"
+        assert config.settings.groq_api_key == "gsk_fake"
+    finally:
+        if backup is None:
+            env_path.unlink(missing_ok=True)
+        else:
+            env_path.write_bytes(backup)
+        config.settings.refresh()
+
+
+def test_batchA_brain_error_in_200_and_redaction():
+    """Provider errors inside an HTTP 200 body map to the real reason
+    (402 credits, not 'empty reply'), 408 is a transient timeout, and
+    echoed keys are redacted from provider text."""
+    err = brain._provider_error(
+        "openrouter",
+        {"error": {"code": 402, "message": "Insufficient credits"}})
+    assert err is not None and not err.transient, err
+    assert "credits" in str(err), err
+    err = brain._http_error("groq", 408)
+    assert err.transient and err.timed_out, err
+    leaked = brain._redact_secrets(
+        "Incorrect API key provided: sk-or-FAKEKEY1234567890 "
+        "and AIzaFAKEKEY1234567890")
+    assert "FAKEKEY" not in leaked, leaked
+    assert brain._provider_error("groq", {"choices": []}) is None
+
+
+
+# --- Batch B+C (2026-12-13): memory/restore/upload guards + PWA wiring ---
+def test_batchBC_memory_restore_upload_pwa():
+    """Long memory keys round-trip (remember/recall/delete share one
+    normalisation); a restore turns a running task into interrupted
+    and collapses spaced duplicate fact keys into one; a binary
+    renamed .txt is rejected; PWA long-chat batch rendering + SW v36
+    are wired."""
+    js = (ROOT / "backend" / "static" / "app.js").read_text()
+    assert "idx === lastIdx" in js and "batchRendering" in js
+    sw = (ROOT / "backend" / "static" / "sw.js").read_text()
+    assert "linda-shell-v36" in sw
+
+    long_key = "fix10-" + "k" * 100
+    memory.remember(long_key, "long-key-value")
+    assert memory.recall(long_key) == "long-key-value"
+    assert memory.delete_memory(long_key) is True
+    assert memory.recall(long_key) is None
+
+    counts = memory.restore_data({
+        "app": "linda", "version": memory.BACKUP_VERSION,
+        "conversations": [],
+        "memories": [{"key": "  fix10-city  ", "value": "first"},
+                     {"key": "fix10-city", "value": "second"}],
+        "tasks": [{"id": "fix10-running-task", "task": "was running",
+                   "result": "", "status": "running"}],
+    }, "merge")
+    assert counts["memories"] == 1, counts
+    assert memory.recall("fix10-city") == "second"
+    assert memory.recall("  fix10-city  ") == "second"
+    task = next(t for t in memory.recent_tasks(50)
+                if t["id"] == "fix10-running-task")
+    assert task["status"] == "interrupted", task
+    memory.delete_memory("fix10-city")
+
+    resp = _client().post("/chat/upload", files={
+        "file": ("fake.txt", b"MZ\x00\x90binary", "text/plain")})
+    assert resp.status_code == 400, resp.text
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--only":
         # Single-check mode: run ONE check in this process and exit
@@ -8269,6 +8410,13 @@ if __name__ == "__main__":
     check("round3_webhook_rate_limit", test_round3_webhook_rate_limit)
     check("error_hunt_2026_12_12",
           test_error_hunt_2026_12_12_regressions)
+    check("batchA_browser_wedge_timeout",
+          test_batchA_browser_wedge_timeout_and_stale_drop)
+    check("batchA_env_save_atomic", test_batchA_env_save_atomic)
+    check("batchA_brain_error_in_200",
+          test_batchA_brain_error_in_200_and_redaction)
+    check("batchBC_memory_restore_upload_pwa",
+          test_batchBC_memory_restore_upload_pwa)
 
     print()
     print(f"PASSED: {len(PASSED)}  FAILED: {len(FAILED)}  SKIPPED: {len(SKIPPED)}")
