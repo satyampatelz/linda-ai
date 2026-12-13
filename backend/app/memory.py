@@ -681,11 +681,15 @@ def search_conversations(query: str):
     q = (query or "").strip()
     if not q:
         return list_conversations()
-    # Escape LIKE wildcards so % and _ in the query match literally.
-    like = ("%" + q.replace("\\", "\\\\")
-            .replace("%", "\\%").replace("_", "\\_") + "%")
+    # SQLite LIKE folds case for ASCII only, so "CAFÉ" never matched
+    # "café" despite the case-insensitive promise. Compare with
+    # Python casefold() (also ß -> ss) via instr(); % and _ in the
+    # query then match literally, as they did with escaped LIKE.
+    folded = q.casefold()
     init_db()
     with _conn() as conn:
+        conn.create_function(
+            "py_casefold", 1, lambda s: str(s or "").casefold())
         rows = [
             dict(r)
             for r in conn.execute(
@@ -694,13 +698,13 @@ def search_conversations(query: str):
                           COUNT(m.id) AS message_count
                    FROM conversations c
                    LEFT JOIN messages m ON m.conversation_id = c.id
-                   WHERE c.title LIKE ? ESCAPE '\\'
+                   WHERE instr(py_casefold(c.title), ?) > 0
                       OR EXISTS (SELECT 1 FROM messages mm
                                  WHERE mm.conversation_id = c.id
-                                   AND mm.text LIKE ? ESCAPE '\\')
+                                   AND instr(py_casefold(mm.text), ?) > 0)
                    GROUP BY c.id
                    ORDER BY c.updated_at DESC, c.id DESC""",
-                (like, like),
+                (folded, folded),
             )
         ]
     for row in rows:
@@ -850,6 +854,15 @@ def log_message(role: str, text: str, conversation_id=None):
                            updated_at) VALUES(?,?,?)""",
                     ("New chat", _now(), _now()))
                 cid = cur.lastrowid
+        # Was there already a real (non-whitespace) user message?
+        # "New chat" doubles as the not-yet-titled sentinel below, so
+        # without this a first message that literally reads "New
+        # chat" left the sentinel in place and the SECOND message
+        # wrongly became the title.
+        has_prior_user = bool(conn.execute(
+            "SELECT 1 FROM messages WHERE conversation_id = ? "
+            "AND role = 'user' AND trim(text, ' ' || char(9) || "
+            "char(10) || char(13)) <> '' LIMIT 1", (cid,)).fetchone())
         conn.execute(
             "INSERT INTO messages(role, text, created_at, conversation_id) "
             "VALUES(?,?,?,?)",
@@ -865,7 +878,7 @@ def log_message(role: str, text: str, conversation_id=None):
             "UPDATE conversations SET updated_at = ? WHERE id = ?",
             (_now(), cid),
         )
-        if role == "user":
+        if role == "user" and not has_prior_user and text.strip():
             row = conn.execute(
                 "SELECT title FROM conversations WHERE id = ?", (cid,)
             ).fetchone()
