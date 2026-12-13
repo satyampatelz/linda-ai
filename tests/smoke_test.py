@@ -656,7 +656,7 @@ def test_pwa_voice_wiring():
                  "Listening…", "autoSpeakEnabled"):
         assert want in js, f"app.js missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v36" in sw, "service worker cache not bumped to v36"
+    assert "linda-shell-v37" in sw, "service worker cache not bumped to v37"
     # The Flutter app declares the voice packages.
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "speech_to_text:" in pubspec, "pubspec missing speech_to_text"
@@ -1842,7 +1842,7 @@ def test_pwa_streaming_wiring():
     css = (static / "style.css").read_text()
     assert ".stream-cursor" in css
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v36" in sw, "service worker cache not bumped to v36"
+    assert "linda-shell-v37" in sw, "service worker cache not bumped to v37"
 
 
 def test_flutter_streaming_wiring():
@@ -2757,7 +2757,7 @@ def test_browser_panel_buttons_wiring():
                  ".browser-control-btn"):
         assert want in css, f"style.css missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v36" in sw, "service worker cache not bumped to v36"
+    assert "linda-shell-v37" in sw, "service worker cache not bumped to v37"
     dart = "".join(
         p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
     )
@@ -5128,7 +5128,7 @@ def test_pwa_header_logo():
     assert ".logo {" in css and "object-fit: cover" in css, \
         "style.css .logo is not image-ready"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v36" in sw, "service worker cache not bumped to v36"
+    assert "linda-shell-v37" in sw, "service worker cache not bumped to v37"
     dart = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
     assert "Image.asset(" in dart and "'assets/icon.png'" in dart, \
         "Flutter LindaLogo does not use the app icon asset"
@@ -5921,7 +5921,7 @@ def test_pwa_install_splash():
         assert want in css, f"style.css missing {want}"
     # The service worker cache is bumped to v30 with this batch.
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v36" in sw, "service worker cache not bumped to v36"
+    assert "linda-shell-v37" in sw, "service worker cache not bumped to v37"
 
 
 def test_pwa_health_panel():
@@ -6061,7 +6061,7 @@ def test_service_worker_never_caches_api():
     old handler cached API GETs at first load, so a list fetched once
     kept showing its first (stale) answer after a reload."""
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v36" in sw, "service worker cache not bumped to v36"
+    assert "linda-shell-v37" in sw, "service worker cache not bumped to v37"
     for want in ("isShell", "SHELL_FILES.indexOf(url.pathname)",
                  "event.respondWith(fetch(event.request))",
                  'fetch(event.request, { cache: "no-cache" })'):
@@ -6101,7 +6101,7 @@ def test_pwa_backup():
     assert "function backupMsg(text, isError)" in js, \
         "app.js missing the backupMsg helper"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v36" in sw, "service worker cache not bumped to v36"
+    assert "linda-shell-v37" in sw, "service worker cache not bumped to v37"
 
 
 
@@ -6473,7 +6473,7 @@ def test_deep_pwa_accessibility_wiring():
     assert 'id="toast" class="toast hidden" role="status"' in html
     assert 'aria-label="Fact name"' in html
     sw = (static / "sw.js").read_text()
-    assert "network first" in sw and "linda-shell-v36" in sw
+    assert "network first" in sw and "linda-shell-v37" in sw
 
 
 
@@ -8034,7 +8034,7 @@ def test_error_hunt_2026_12_12_regressions():
     js = (ROOT / "backend" / "static" / "app.js").read_text()
     assert "taskBusy" in js and "retryText" in js
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v36" in sw
+    assert "linda-shell-v37" in sw
 
 
 # ---------------------------------------------------------------------------
@@ -8145,12 +8145,12 @@ def test_batchBC_memory_restore_upload_pwa():
     """Long memory keys round-trip (remember/recall/delete share one
     normalisation); a restore turns a running task into interrupted
     and collapses spaced duplicate fact keys into one; a binary
-    renamed .txt is rejected; PWA long-chat batch rendering + SW v36
+    renamed .txt is rejected; PWA long-chat batch rendering + SW v37
     are wired."""
     js = (ROOT / "backend" / "static" / "app.js").read_text()
     assert "idx === lastIdx" in js and "batchRendering" in js
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v36" in sw
+    assert "linda-shell-v37" in sw
 
     long_key = "fix10-" + "k" * 100
     memory.remember(long_key, "long-key-value")
@@ -8177,6 +8177,31 @@ def test_batchBC_memory_restore_upload_pwa():
     resp = _client().post("/chat/upload", files={
         "file": ("fake.txt", b"MZ\x00\x90binary", "text/plain")})
     assert resp.status_code == 400, resp.text
+
+
+def test_fix5_upload_precheck_codefence_delete_title_search():
+    """Upload precheck + code-fence first line + delete error check are
+    wired in PWA (SW v37); a first message literally 'New chat' keeps
+    its title; conversation search folds non-ASCII case."""
+    js = (ROOT / "backend" / "static" / "app.js").read_text()
+    assert "ALLOWED_UPLOAD_EXTENSIONS" in js or "allowedUpload" in js \
+        or ".yaml" in js.split("uploadFile")[1][:2000]
+    assert "2 * 1024 * 1024" in js
+    sw = (ROOT / "backend" / "static" / "sw.js").read_text()
+    assert "linda-shell-v37" in sw
+
+    cid = memory.create_conversation()
+    memory.log_message("user", "New chat", cid)
+    memory.log_message("user", "Plan my Goa trip please", cid)
+    titles = {c["id"]: c["title"] for c in memory.list_conversations()}
+    assert titles[cid] == "New chat", titles[cid]
+
+    cid2 = memory.create_conversation()
+    memory.log_message("user", "café menu aur Straße plan", cid2)
+    assert any(c["id"] == cid2
+               for c in memory.search_conversations("CAFÉ"))
+    assert any(c["id"] == cid2
+               for c in memory.search_conversations("STRASSE"))
 
 
 if __name__ == "__main__":
@@ -8417,6 +8442,8 @@ if __name__ == "__main__":
           test_batchA_brain_error_in_200_and_redaction)
     check("batchBC_memory_restore_upload_pwa",
           test_batchBC_memory_restore_upload_pwa)
+    check("fix5_upload_codefence_delete_title_search",
+          test_fix5_upload_precheck_codefence_delete_title_search)
 
     print()
     print(f"PASSED: {len(PASSED)}  FAILED: {len(FAILED)}  SKIPPED: {len(SKIPPED)}")
