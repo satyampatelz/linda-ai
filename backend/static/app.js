@@ -32,6 +32,7 @@
   var backdrop = document.getElementById("sheetBackdrop");
   var statusPill = document.getElementById("statusPill");
   var approvalCard = document.getElementById("approvalCard");
+  var approvalToastShown = false;
   var approvalDetail = document.getElementById("approvalDetail");
   var inputEl = document.getElementById("input");
   var sendBtn = document.getElementById("sendBtn");
@@ -936,7 +937,12 @@
   // The 30s /health poll (paused while the tab is hidden — see the
   // visibilitychange handler below).
   var healthTimer = null;
+  var healthInFlight = false;
   function refreshHealth() {
+    // Same out-of-order guard as browser-state polling: a slow
+    // failure resolving after a success re-showed the offline banner.
+    if (healthInFlight) return;
+    healthInFlight = true;
     apiFetch("/health")
       .then(function (r) {
         // A 401 (wrong server token) is not "online" — the pill
@@ -951,7 +957,8 @@
       })
       .catch(function () {
         markOffline();
-      });
+      })
+      .then(function () { healthInFlight = false; });
   }
 
   function startHealthPolling() {
@@ -1216,7 +1223,13 @@
     if (setFontSize) setFontSize.value = getFontSize();
     if (setNotifyFinish) setNotifyFinish.checked = notifyOnFinishEnabled();
     apiFetch("/settings")
-      .then(function (r) { return r.json(); })
+      .then(function (r) {
+        // An HTTP error body is not settings: treating a 401/500 as
+        // settings filled the form with defaults, and Save then
+        // wrote those defaults over the real server settings.
+        if (!r.ok) throw new Error("settings " + r.status);
+        return r.json();
+      })
       .then(function (s) {
         lastSettings = s;
         if (settingsDirty) return; // user already edited — keep their values
@@ -1548,7 +1561,10 @@
       provider: provider,
       approval_mode: setApproval.value,
       browser_headless: setBrowser.value === "headless",
-      max_agent_steps: parseInt(setMaxSteps.value, 10),
+      // Clamp to the labelled 1-50 range: an empty field sent null
+      // and 999 sent 999 (no form, so min/max never enforced).
+      max_agent_steps: Math.max(1, Math.min(50,
+        parseInt(setMaxSteps.value, 10) || 15)),
     };
     // The model field always belongs to the selected provider.
     payload[provider + "_model"] = setProviderModel.value.trim();
@@ -2259,11 +2275,18 @@
     }
   }
 
+  var browserStateInFlight = false;
   function pollBrowserState() {
+    // One in flight at a time: overlapping polls on a slow server
+    // resolved out of order, and a stale "closed" response could
+    // close the overlay / release control the user just took.
+    if (browserStateInFlight) return;
+    browserStateInFlight = true;
     apiFetch("/browser/state")
       .then(function (r) { if (!r.ok) throw new Error("state"); return r.json(); })
       .then(applyBrowserState)
-      .catch(function () { /* panel state is best-effort */ });
+      .catch(function () { /* panel state is best-effort */ })
+      .then(function () { browserStateInFlight = false; });
   }
 
   function restartBrowserStateTimer() {
@@ -2488,8 +2511,13 @@
     };
   }
   if (browserViewport) {
+    var suppressClickUntil = 0;
     browserViewport.addEventListener("click", function (e) {
       if (!browserControlled) return;
+      // A touch-drag scroll ends with a synthetic click on touchend;
+      // without this, lifting the finger after scrolling also clicks
+      // whatever link/button is underneath.
+      if (Date.now() < suppressClickUntil) return;
       var pt = browserPageCoords(e);
       if (pt) sendBrowserInputAfterType({ type: "click", x: pt.x, y: pt.y });
     });
@@ -2508,12 +2536,21 @@
     }, { passive: false });
     // Touch drag scrolls the page; a plain tap falls through to click.
     var touchY = null;
+    var touchStartY = null;
     browserViewport.addEventListener("touchstart", function (e) {
-      if (e.touches.length === 1) touchY = e.touches[0].clientY;
+      if (e.touches.length === 1) {
+        touchY = e.touches[0].clientY;
+        touchStartY = touchY;
+      }
     }, { passive: true });
     browserViewport.addEventListener("touchmove", function (e) {
       if (!browserControlled || touchY === null ||
           e.touches.length !== 1) return;
+      // Total displacement decides tap-vs-drag (slow drags in small
+      // increments are still drags, not taps).
+      if (Math.abs(touchStartY - e.touches[0].clientY) > 10) {
+        suppressClickUntil = Date.now() + 400;
+      }
       var dy = touchY - e.touches[0].clientY;
       if (Math.abs(dy) < 24) return;
       touchY = e.touches[0].clientY;
@@ -2521,6 +2558,7 @@
     }, { passive: true });
     browserViewport.addEventListener("touchend", function () {
       touchY = null;
+      touchStartY = null;
     }, { passive: true });
   }
 
@@ -2568,16 +2606,24 @@
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (tag === "BUTTON" && (e.key === " " || e.key === "Enter")) return;
       if ((e.ctrlKey || e.metaKey) && e.key && e.key.length === 1) {
+        // Ctrl/Cmd+V must NOT be forwarded as a chord: preventDefault
+        // here kills the paste event the handler below depends on,
+        // so keyboard paste into the page never worked. Let the
+        // paste event fire and carry the clipboard text instead.
+        if (e.key.toLowerCase() === "v") return;
         e.preventDefault();
-        flushBrowserType();
-        sendBrowserInput({ type: "key", key: "Control+" + e.key.toUpperCase() });
+        sendBrowserInputAfterType(
+          { type: "key", key: "Control+" + e.key.toUpperCase() });
         return;
       }
       if (e.altKey) return;
       if (BROWSER_NAMED_KEYS[e.key]) {
         e.preventDefault();
-        flushBrowserType();
-        sendBrowserInput({ type: "key", key: BROWSER_NAMED_KEYS[e.key] });
+        // Named keys must not overtake queued typing either: Enter
+        // submitting before the typed text lands breaks OTP/login
+        // fields. Same ordering clicks already had.
+        sendBrowserInputAfterType(
+          { type: "key", key: BROWSER_NAMED_KEYS[e.key] });
         return;
       }
       if (e.key && e.key.length === 1) {
@@ -2730,8 +2776,17 @@
           approvalDetail.textContent =
             task.pending_approval.action + " — " + task.pending_approval.detail;
           approvalCard.classList.remove("hidden");
+          // The approval card lives in chat, behind the full-screen
+          // browser overlay — without a signal the task stalls until
+          // the user happens to minimize. Toast once per approval.
+          if (browserOverlayOpen && !approvalToastShown) {
+            approvalToastShown = true;
+            showToast("Linda needs your approval — minimize the " +
+                      "browser to Approve or Reject.", true);
+          }
         } else {
           approvalCard.classList.add("hidden");
+          approvalToastShown = false;
         }
 
         if (task.status === "done" || task.status === "error" || task.status === "stopped") {

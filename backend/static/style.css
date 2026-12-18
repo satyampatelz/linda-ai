@@ -640,7 +640,7 @@ button:focus-visible, a:focus-visible, [tabindex]:focus-visible {
 /* ---- Toast ---- */
 .toast {
   position: fixed; left: 50%; bottom: calc(90px + env(safe-area-inset-bottom));
-  transform: translateX(-50%); z-index: 40;
+  transform: translateX(-50%); z-index: 90; /* above the browser overlay (70): toasts fired while it is up were invisible underneath it */
   background: #ffffff; color: var(--text);
   border: 1px solid #86efac; border-radius: 12px;
   padding: 10px 16px; font-size: 14px; max-width: 92vw; text-align: center;
