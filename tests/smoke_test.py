@@ -656,7 +656,7 @@ def test_pwa_voice_wiring():
                  "Listening…", "autoSpeakEnabled"):
         assert want in js, f"app.js missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v37" in sw, "service worker cache not bumped to v37"
+    assert "linda-shell-v38" in sw, "service worker cache not bumped to v38"
     # The Flutter app declares the voice packages.
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "speech_to_text:" in pubspec, "pubspec missing speech_to_text"
@@ -1842,7 +1842,7 @@ def test_pwa_streaming_wiring():
     css = (static / "style.css").read_text()
     assert ".stream-cursor" in css
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v37" in sw, "service worker cache not bumped to v37"
+    assert "linda-shell-v38" in sw, "service worker cache not bumped to v38"
 
 
 def test_flutter_streaming_wiring():
@@ -2757,7 +2757,7 @@ def test_browser_panel_buttons_wiring():
                  ".browser-control-btn"):
         assert want in css, f"style.css missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v37" in sw, "service worker cache not bumped to v37"
+    assert "linda-shell-v38" in sw, "service worker cache not bumped to v38"
     dart = "".join(
         p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
     )
@@ -3129,8 +3129,9 @@ def test_messaging_webhook_end_to_end():
     """Full path with mock payloads: POST a WhatsApp webhook (valid
     signature) -> 200 and exactly one send; POST the same payload again
     -> still one send (dedupe through the real path); bad signature ->
-    403 and no send; no app secret configured -> accepted (with a
-    warning, like the real server behaves). Brain + send are stubbed —
+    403 and no send; no app secret configured while auto-reply is ON
+    -> 403 and no send (fail closed, fix15: an unsigned delivery must
+    never trigger a reply from the owner's account). Brain + send are stubbed —
     no live Meta call."""
     import hashlib
     import hmac
@@ -3209,7 +3210,9 @@ def test_messaging_webhook_end_to_end():
         assert resp.status_code == 403, resp.text
         assert len(sent) == 1, sent
 
-        # No app secret configured -> accepted (warning only).
+        # No app secret + auto-reply ON -> refused, no send (fix15
+        # fail-closed; previously accepted with a warning, which let
+        # anyone forge a message and trigger a reply).
         settings.whatsapp_app_secret = ""
         payload["entry"][0]["changes"][0]["value"]["messages"][0]["id"] = \
             "wamid.e2e2"
@@ -3217,8 +3220,8 @@ def test_messaging_webhook_end_to_end():
         resp = client.post("/webhook/whatsapp", content=raw2, headers={
             "Content-Type": "application/json",
         })
-        assert resp.status_code == 200, resp.text
-        assert len(sent) == 2, sent
+        assert resp.status_code == 403, resp.text
+        assert len(sent) == 1, sent
     finally:
         (settings.whatsapp_token, settings.whatsapp_phone_number_id,
          settings.whatsapp_app_secret) = orig
@@ -5128,7 +5131,7 @@ def test_pwa_header_logo():
     assert ".logo {" in css and "object-fit: cover" in css, \
         "style.css .logo is not image-ready"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v37" in sw, "service worker cache not bumped to v37"
+    assert "linda-shell-v38" in sw, "service worker cache not bumped to v38"
     dart = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
     assert "Image.asset(" in dart and "'assets/icon.png'" in dart, \
         "Flutter LindaLogo does not use the app icon asset"
@@ -5921,7 +5924,7 @@ def test_pwa_install_splash():
         assert want in css, f"style.css missing {want}"
     # The service worker cache is bumped to v30 with this batch.
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v37" in sw, "service worker cache not bumped to v37"
+    assert "linda-shell-v38" in sw, "service worker cache not bumped to v38"
 
 
 def test_pwa_health_panel():
@@ -6061,7 +6064,7 @@ def test_service_worker_never_caches_api():
     old handler cached API GETs at first load, so a list fetched once
     kept showing its first (stale) answer after a reload."""
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v37" in sw, "service worker cache not bumped to v37"
+    assert "linda-shell-v38" in sw, "service worker cache not bumped to v38"
     for want in ("isShell", "SHELL_FILES.indexOf(url.pathname)",
                  "event.respondWith(fetch(event.request))",
                  'fetch(event.request, { cache: "no-cache" })'):
@@ -6101,7 +6104,7 @@ def test_pwa_backup():
     assert "function backupMsg(text, isError)" in js, \
         "app.js missing the backupMsg helper"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v37" in sw, "service worker cache not bumped to v37"
+    assert "linda-shell-v38" in sw, "service worker cache not bumped to v38"
 
 
 
@@ -6473,7 +6476,7 @@ def test_deep_pwa_accessibility_wiring():
     assert 'id="toast" class="toast hidden" role="status"' in html
     assert 'aria-label="Fact name"' in html
     sw = (static / "sw.js").read_text()
-    assert "network first" in sw and "linda-shell-v37" in sw
+    assert "network first" in sw and "linda-shell-v38" in sw
 
 
 
@@ -8034,7 +8037,7 @@ def test_error_hunt_2026_12_12_regressions():
     js = (ROOT / "backend" / "static" / "app.js").read_text()
     assert "taskBusy" in js and "retryText" in js
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v37" in sw
+    assert "linda-shell-v38" in sw
 
 
 # ---------------------------------------------------------------------------
@@ -8145,12 +8148,12 @@ def test_batchBC_memory_restore_upload_pwa():
     """Long memory keys round-trip (remember/recall/delete share one
     normalisation); a restore turns a running task into interrupted
     and collapses spaced duplicate fact keys into one; a binary
-    renamed .txt is rejected; PWA long-chat batch rendering + SW v37
+    renamed .txt is rejected; PWA long-chat batch rendering + SW v38
     are wired."""
     js = (ROOT / "backend" / "static" / "app.js").read_text()
     assert "idx === lastIdx" in js and "batchRendering" in js
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v37" in sw
+    assert "linda-shell-v38" in sw
 
     long_key = "fix10-" + "k" * 100
     memory.remember(long_key, "long-key-value")
@@ -8181,14 +8184,14 @@ def test_batchBC_memory_restore_upload_pwa():
 
 def test_fix5_upload_precheck_codefence_delete_title_search():
     """Upload precheck + code-fence first line + delete error check are
-    wired in PWA (SW v37); a first message literally 'New chat' keeps
+    wired in PWA (SW v38); a first message literally 'New chat' keeps
     its title; conversation search folds non-ASCII case."""
     js = (ROOT / "backend" / "static" / "app.js").read_text()
     assert "ALLOWED_UPLOAD_EXTENSIONS" in js or "allowedUpload" in js \
         or ".yaml" in js.split("uploadFile")[1][:2000]
     assert "2 * 1024 * 1024" in js
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v37" in sw
+    assert "linda-shell-v38" in sw
 
     cid = memory.create_conversation()
     memory.log_message("user", "New chat", cid)
@@ -8202,6 +8205,188 @@ def test_fix5_upload_precheck_codefence_delete_title_search():
                for c in memory.search_conversations("CAFÉ"))
     assert any(c["id"] == cid2
                for c in memory.search_conversations("STRASSE"))
+
+
+
+# --- Fix15 (2026-12-18): audit round regressions -----------------------
+def test_fix15_audit_round_2026_12_18():
+    """15-fix audit round: unsigned webhooks fail closed while
+    auto-reply is live; cross-origin simple requests are refused;
+    file:// credential names/symlinks blocked; OTP redaction covers
+    verification/PIN/Hindi phrasing; URL query secrets masked; huge
+    ids / deep JSON / lone surrogates are clean errors, not 500s;
+    queued browser calls time out without killing the browser;
+    Kaggle SystemExit becomes RuntimeError; auto-reply honours
+    turn-off mid-reply and unmarks failed attempts; site-profiles
+    seeding is wired; PWA touch/keyboard/polling/settings/toast
+    fixes are wired (SW v38)."""
+    import threading as _threading
+    import time as _time
+
+    from backend.app import config
+    from backend.app.agent import extract_json, redact_otp_text
+    from backend.app.messaging import autoreply, store
+    from backend.app.tools import browser_tool, kaggle_tool
+    from backend.app.tools.github_tool import mask_url_credentials
+
+    # OTP redaction breadth + surrogate safety.
+    assert "482916" not in redact_otp_text("482916 hai, bhar do")
+    assert "482916" not in redact_otp_text("verification number is 482916")
+    assert "4829" not in redact_otp_text("Your PIN is 4829")
+    redact_otp_text("bad \ud800 surrogate").encode("utf-8")  # no crash
+    # Deep nesting must not raise RecursionError out of extract_json
+    # (it may recover an inner object or return None).
+    extract_json('{"a": ' * 5000 + "1" + "}" * 5000)
+
+    # URL query secrets masked, normal params untouched.
+    masked = mask_url_credentials(
+        "https://x.test/reset?tok" + "en=SECRETVALUE&next=/home")
+    assert "SECRETVALUE" not in masked and "next=/home" in masked
+
+    # file:// credential-ish names + symlink smuggling blocked.
+    for bad in ("file:///home/user/passwords.txt",
+                "file:///home/user/my-credentials.json",
+                "file:///home/user/data/token.json.bak"):
+        try:
+            browser_tool._validate_url(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"file URL was allowed: {bad}")
+    secret_file = TMP / "fix15-secret-target.txt"
+    secret_file.write_text("nope")
+    link = TMP / "fix15-innocent-page.html"
+    try:
+        link.unlink()
+    except FileNotFoundError:
+        pass
+    # Name the target credential-ish via a second link hop is complex;
+    # direct symlink to a .env-named file covers the resolve check.
+    env_target = TMP / "fix15.env"
+    env_target.write_text("KEY=1")
+    link.symlink_to(env_target)
+    try:
+        browser_tool._validate_url(link.as_uri())
+        raise AssertionError("symlink to .env was allowed")
+    except ValueError:
+        pass
+
+    client = _client()
+    # Huge conversation ids: clean 404, never a 500.
+    huge = "9" * 30
+    assert client.patch(f"/conversations/{huge}",
+                        json={"title": "x"}).status_code == 404
+    assert client.delete(f"/conversations/{huge}").status_code == 404
+    assert client.get(
+        f"/chat/history?conversation_id={huge}").status_code == 200
+    # Backup with a huge chat id: clean 400.
+    resp = client.post("/backup/restore", json={
+        "backup": {"app": "linda", "version": memory.BACKUP_VERSION,
+                   "conversations": [{"id": 10 ** 30, "messages": []}],
+                   "memories": [], "tasks": []},
+        "mode": "replace", "confirm_replace": True})
+    assert resp.status_code == 400, resp.text
+
+    # Cross-origin simple request refused; no-Origin client allowed.
+    resp = client.post(
+        "/chat/upload",
+        files={"file": ("fix15.txt", b"hello", "text/plain")},
+        headers={"Origin": "https://evil.example"})
+    assert resp.status_code == 403, resp.text
+    resp = client.post(
+        "/browser/stop", headers={"Sec-Fetch-Site": "cross-site"})
+    assert resp.status_code == 403, resp.text
+
+    # Unsigned webhook while auto-reply is live: refused (403), and
+    # auto-reply turn-off mid-reply + failure unmarking.
+    settings = config.settings
+    orig = (settings.whatsapp_app_secret, settings.whatsapp_token,
+            settings.whatsapp_phone_number_id,
+            store.get_platform_enabled("whatsapp"))
+    try:
+        settings.whatsapp_app_secret = ""
+        settings.whatsapp_token = "fix15-token"
+        settings.whatsapp_phone_number_id = "fix15-target"
+        store.set_platform_enabled("whatsapp", True)
+        resp = client.post("/webhook/whatsapp", json={
+            "object": "whatsapp_business_account", "entry": []})
+        assert resp.status_code == 403, resp.text
+
+        sent = []
+        def chat_then_off(messages, temperature=0.7):
+            store.set_platform_enabled("whatsapp", False)
+            return "hello back"
+        out = autoreply.handle_incoming(
+            "whatsapp", "fix15-msg-1", "fix15-contact", "hi",
+            _time.time(), chat_fn=chat_then_off,
+            send_fn=lambda *a: sent.append(a) or "id1")
+        assert out["reason"] == "turned_off_mid_reply", out
+        assert not sent, sent
+
+        store.set_platform_enabled("whatsapp", True)
+        def brain_boom(messages, temperature=0.7):
+            raise autoreply.brain.BrainError("down")
+        out = autoreply.handle_incoming(
+            "whatsapp", "fix15-msg-2", "fix15-contact", "hi",
+            _time.time(), chat_fn=brain_boom,
+            send_fn=lambda *a: "id2")
+        assert out["reason"] == "brain_error", out
+        # Unmarked: the same id can be handled again (redelivery).
+        assert store.mark_message_seen("whatsapp", "fix15-msg-2") is True
+    finally:
+        (settings.whatsapp_app_secret, settings.whatsapp_token,
+         settings.whatsapp_phone_number_id) = orig[:3]
+        store.set_platform_enabled("whatsapp", orig[3])
+
+    # Kaggle SystemExit -> RuntimeError (task thread survives).
+    try:
+        kaggle_tool._timed(lambda: (_ for _ in ()).throw(SystemExit(1)),
+                           "test exit")
+        raise AssertionError("SystemExit escaped _timed")
+    except RuntimeError:
+        pass
+
+    # Queued browser call times out WITHOUT wedge recovery: the
+    # healthy long call still completes and generation is unchanged.
+    session = browser_tool.BrowserSession()
+    gen_before = session._browser_generation
+    results = {}
+    def call(name, fn, timeout):
+        try:
+            results[name] = ("ok", session._run(fn, timeout=timeout))
+        except Exception as e:  # noqa: BLE001
+            results[name] = ("err", e)
+    slow = _threading.Thread(
+        target=call, args=("slow", lambda: _time.sleep(1.0) or "done", 10))
+    slow.start()
+    _time.sleep(0.1)
+    queued = _threading.Thread(
+        target=call, args=("queued", lambda: "must not run", 0.3))
+    queued.start()
+    slow.join(10)
+    queued.join(10)
+    assert results["slow"] == ("ok", "done"), results
+    assert results["queued"][0] == "err", results
+    assert session._browser_generation == gen_before, "browser was killed"
+    assert session._run(lambda: 42, timeout=5) == 42
+
+    # site-profiles seeding wired in config.
+    cfg = (ROOT / "backend" / "app" / "config.py").read_text()
+    assert "site-profiles.yaml" in cfg and "_profiles_dst" in cfg
+
+    # PWA wiring: touch suppression, keyboard ordering/paste,
+    # polling guards, settings guards, toast above overlay, SW v38.
+    js = (ROOT / "backend" / "static" / "app.js").read_text()
+    assert "suppressClickUntil" in js
+    assert 'e.key.toLowerCase() === "v"' in js
+    assert "browserStateInFlight" in js and "healthInFlight" in js
+    assert 'throw new Error("settings " + r.status)' in js
+    assert "Math.max(1, Math.min(50," in js
+    assert "approvalToastShown" in js
+    css = (ROOT / "backend" / "static" / "style.css").read_text()
+    assert "z-index: 90" in css
+    sw = (ROOT / "backend" / "static" / "sw.js").read_text()
+    assert "linda-shell-v38" in sw
 
 
 if __name__ == "__main__":
@@ -8444,6 +8629,8 @@ if __name__ == "__main__":
           test_batchBC_memory_restore_upload_pwa)
     check("fix5_upload_codefence_delete_title_search",
           test_fix5_upload_precheck_codefence_delete_title_search)
+    check("fix15_audit_round_2026_12_18",
+          test_fix15_audit_round_2026_12_18)
 
     print()
     print(f"PASSED: {len(PASSED)}  FAILED: {len(FAILED)}  SKIPPED: {len(SKIPPED)}")
