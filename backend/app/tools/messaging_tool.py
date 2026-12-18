@@ -42,7 +42,8 @@ _REQUIRED_ENV = {
 # All credential fields per platform (UI field name -> settings attr).
 # token + target_id are needed to SEND; verify_token is needed for the
 # webhook (without it Meta never delivers messages); app_secret is
-# recommended (webhook signature check).
+# required for replies (unsigned deliveries are refused while
+# auto-reply is on — fail closed).
 _CREDENTIAL_ATTRS = {
     "whatsapp": {
         "token": "whatsapp_token",
@@ -145,8 +146,9 @@ def set_messaging(platform: str, enabled: bool) -> str:
                     f"myself, without asking you.")
             return (
                 f"{base} One more thing: the webhook also needs a verify "
-                f"token (otherwise no messages will arrive) — put it in "
-                f"the secure box below."
+                f"token (otherwise no messages will arrive) and the app "
+                f"secret (otherwise messages are refused and no reply "
+                f"goes out) — put them in the secure box below."
             )
         store.clear_pending_credential(platform)
         if already:

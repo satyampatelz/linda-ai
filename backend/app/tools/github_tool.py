@@ -72,10 +72,20 @@ _SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 _CREDENTIAL_URL_RE = re.compile(r"(://[^/\s:@]+:)([^/\s@]+)(@)")
 
 
+_SENSITIVE_PARAM_RE = re.compile(
+    r"([?&](?:token|access_token|refresh_token|api_key|apikey|key|"
+    r"secret|password|passwd|auth|signature|sig|code|otp)=)"
+    r"[^&\s\"']+", re.IGNORECASE)
+
+
 def mask_url_credentials(text: str) -> str:
-    """Mask the password in a credential-bearing URL so the text can be
-    echoed into logs, observations and approval cards safely."""
-    return _CREDENTIAL_URL_RE.sub(r"\1••••\3", str(text or ""))
+    """Mask secrets in URLs so the text can be echoed into logs,
+    observations and approval cards safely: the password in a
+    credential-bearing URL (scheme://user:pass@host) AND sensitive
+    query parameters (?token=..., ?api_key=... — signed/reset links
+    carry those, and they used to be stored verbatim)."""
+    masked = _CREDENTIAL_URL_RE.sub(r"\1••••\3", str(text or ""))
+    return _SENSITIVE_PARAM_RE.sub(r"\1••••", masked)
 
 
 def _check_ref(value, what):
@@ -111,7 +121,9 @@ def _run_git(repo_path, args, timeout=180):
         # before the message reaches a log or the agent's observation.
         raise RuntimeError(mask_url_credentials(
             f"git {' '.join(args)} failed:\n{out}"))
-    return out or "(no output)"
+    # Success output is masked too: a push/clone can echo the remote
+    # URL (with credentials) on the happy path, not only on failure.
+    return mask_url_credentials(out) or "(no output)"
 
 
 def github_init(path: str) -> str:
@@ -154,8 +166,9 @@ def github_add_commit(path: str, message: str) -> str:
     if returncode != 0:
         if "nothing to commit" in out:
             return "Nothing to commit — everything is already committed."
-        raise RuntimeError(f"git commit failed:\n{out}")
-    return out
+        raise RuntimeError(mask_url_credentials(
+            f"git commit failed:\n{out}"))
+    return mask_url_credentials(out)
 
 
 def github_push(path: str, remote: str = "origin", branch: str = "main") -> str:

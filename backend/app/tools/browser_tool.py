@@ -90,7 +90,14 @@ def _validate_url(url: str) -> str:
         # normal folder still load.
         from urllib.parse import unquote
 
-        path = unquote(urlsplit(url).path).lower().replace("\\", "/")
+        raw_path = unquote(urlsplit(url).path)
+        # Resolve symlinks BEFORE judging: an innocent-looking link
+        # name must not smuggle a credential file past the checks.
+        try:
+            resolved = str(Path(raw_path).resolve())
+        except (OSError, RuntimeError):
+            resolved = raw_path
+        path = resolved.lower().replace("\\", "/")
         parts = [p for p in path.split("/") if p]
         name = parts[-1] if parts else ""
         if (path.startswith(("/etc/", "/proc/", "/sys/", "/dev/",
@@ -100,9 +107,13 @@ def _validate_url(url: str) -> str:
                 or any(p.startswith(".") for p in parts)
                 or name in (".env", "token.json", "client_secret.json",
                             "kaggle.json", "id_rsa", "id_ed25519")
-                or name.startswith("credentials")
+                or name.startswith(("credentials", "token"))
+                or any(w in name for w in ("credential", "password",
+                                           "passwd", "secret",
+                                           "api_key", "apikey"))
                 or name.endswith((".db", ".sqlite", ".sqlite3", ".pem",
-                                  ".key", ".p12", ".pfx"))
+                                  ".key", ".p12", ".pfx", ".bak",
+                                  ".backup", ".old", ".env"))
                 or "browser-profile" in path):
             raise ValueError("Credential files can't be opened.")
         return url
@@ -410,13 +421,32 @@ class BrowserSession:
             return fn()
         self._ensure_browser_thread()
         fut = Future()
-        self._browser_queue.put((fn, fut, self._browser_generation))
-        try:
-            return fut.result(
-                timeout=timeout if timeout else self.CALL_TIMEOUT_S)
-        except TimeoutError:
+        # The timeout must measure EXECUTION, not queue wait: a panel
+        # tap queued behind a long legitimate step (fill_form) used
+        # to time out and SIGKILL a healthy browser mid-form. A call
+        # still queued at its deadline is simply dropped — only a
+        # call that STARTED and then wedged triggers recovery.
+        state = {"started": threading.Event(), "cancelled": False}
+        self._browser_queue.put(
+            (fn, fut, self._browser_generation, state))
+        limit = timeout if timeout else self.CALL_TIMEOUT_S
+        queue_deadline = time.monotonic() + limit
+        exec_deadline = None
+        while True:
             if fut.done():
-                raise  # fn itself raised TimeoutError — not a wedge
+                return fut.result()
+            now = time.monotonic()
+            if exec_deadline is None and state["started"].is_set():
+                exec_deadline = now + limit
+            if exec_deadline is None and now >= queue_deadline:
+                state["cancelled"] = True
+                raise BrowserTimeoutError(
+                    "The browser is busy with another step, so that "
+                    "action was dropped. Please try again.")
+            if exec_deadline is not None and now >= exec_deadline:
+                break
+            time.sleep(0.02)
+        if True:
             killed = self._recover_wedged_browser()
             if killed:
                 raise BrowserTimeoutError(
@@ -500,7 +530,11 @@ class BrowserSession:
     def _browser_thread_main(self):
         self._browser_thread_id = threading.get_ident()
         while True:
-            fn, fut, generation = self._browser_queue.get()
+            item = self._browser_queue.get()
+            fn, fut, generation = item[0], item[1], item[2]
+            state = item[3] if len(item) > 3 else None
+            if state is not None and state.get("cancelled"):
+                continue  # caller gave up while queued — never run it
             if generation != self._browser_generation:
                 # Queued before a wedge recovery: it belongs to the
                 # dead page. Drop it instead of replaying stale
@@ -511,6 +545,8 @@ class BrowserSession:
                     "try again."))
                 continue
             self._browser_busy = True
+            if state is not None:
+                state["started"].set()
             try:
                 fut.set_result(fn())
             except BaseException as e:  # noqa: BLE001 — must reach caller

@@ -32,9 +32,20 @@ def _timed(call, what: str):
         return fut.result(timeout=_KAGGLE_CALL_TIMEOUT)
     except concurrent.futures.TimeoutError:
         ex.shutdown(wait=False, cancel_futures=True)
+        # The stray thread may still finish the call — for a submit
+        # that means it can land AFTER this error. Say so plainly so
+        # the agent checks before retrying instead of double-submitting.
         raise RuntimeError(
             f"Kaggle took too long ({_KAGGLE_CALL_TIMEOUT}s) while "
-            f"{what} — check your connection and try again.")
+            f"{what}. The call may still complete in the background — "
+            f"check Kaggle before retrying (especially a submission).")
+    except BaseException as e:
+        # kaggle 2.x calls exit(1) on some failures; a SystemExit here
+        # would escape the agent loop's `except Exception`, kill the
+        # task thread and leave the task "running" forever.
+        if isinstance(e, KeyboardInterrupt):
+            raise
+        raise RuntimeError(f"Kaggle failed while {what}: {e}") from e
     finally:
         # Don't block on shutdown when the call finished: the worker
         # is done and the executor just needs releasing.
