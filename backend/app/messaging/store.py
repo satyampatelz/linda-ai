@@ -142,6 +142,17 @@ def mark_message_seen(platform: str, message_id: str) -> bool:
         return cur.rowcount == 1
 
 
+def unmark_message_seen(platform: str, message_id: str):
+    """Forget a seen-mark after a FAILED reply attempt, so a Meta
+    redelivery of the same message can retry instead of being
+    dropped as a duplicate forever."""
+    init_db()
+    with _conn() as conn:
+        conn.execute(
+            "DELETE FROM msg_seen WHERE platform=? AND message_id=?",
+            (platform, str(message_id)[:256]))
+
+
 def record_message(platform: str, contact_id: str, role: str, text: str):
     """Append one turn (role: "user" = them, "assistant" = our reply)."""
     init_db()

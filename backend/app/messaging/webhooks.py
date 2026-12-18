@@ -11,8 +11,9 @@ token middleware's protected prefixes). Their auth is Meta's own:
   * GET: the verify token (a secret string you invent in the Meta
     dashboard and put in .env) must match.
   * POST: HMAC-SHA256 of the raw body with the app secret, sent as
-    X-Hub-Signature-256. Skipped only when no app secret is configured
-    (logged as a warning — set the secret in .env).
+    X-Hub-Signature-256. With no app secret configured, deliveries are
+    refused (403) while auto-reply is ON and acked without dispatch
+    while it is OFF — an unsigned delivery can never trigger a reply.
 
 Every POST answers 200 immediately and does the reply work on a
 background thread: Meta retries deliveries that take too long, and the
@@ -174,10 +175,7 @@ async def _receive(request: Request, platform: str):
             logger.warning("%s webhook: bad signature", platform)
             return JSONResponse(status_code=403,
                                 content={"detail": "Bad webhook signature."})
-    else:
-        logger.warning(
-            "%s webhook: no app secret configured, skipping signature "
-            "check — set it in .env for safety.", platform)
+    unsigned = not secret
     # Flood guard AFTER the signature check: a forged flood against a
     # configured secret is rejected 403 above and never touches the
     # budget, so it can't crowd out real Meta deliveries.
@@ -188,9 +186,27 @@ async def _receive(request: Request, platform: str):
             status_code=429,
             content={"detail": "Too many webhook deliveries — "
                                "try again shortly."})
+    if unsigned:
+        # Fail closed when auto-reply is live: without an app secret
+        # anyone who finds this public URL could forge an inbound
+        # message and make Linda reply from the owner's account.
+        # While the platform is OFF there is nothing to forge, so ack
+        # quietly (Meta setup/test deliveries still work). Checked
+        # after the flood guard so unsigned floods still hit the cap.
+        if autoreply.is_active(platform):
+            logger.warning(
+                "%s webhook: auto-reply is ON but no app secret is "
+                "configured — refusing unsigned delivery.", platform)
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "App secret required for auto-reply."})
+        logger.warning(
+            "%s webhook: no app secret configured and auto-reply is "
+            "off — acking without dispatch.", platform)
+        return {"ok": True}
     try:
         payload = json.loads(raw.decode("utf-8") or "{}")
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return JSONResponse(status_code=400,
                             content={"detail": "Webhook body is not JSON."})
     if not isinstance(payload, dict):

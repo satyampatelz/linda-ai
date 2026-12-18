@@ -159,15 +159,23 @@ def _handle(platform, message_id, contact_id, text, timestamp,
     except brain.BrainError as e:
         logger.warning("Brain failed for %s message %s: %s",
                        platform, message_id, e)
+        store.unmark_message_seen(platform, message_id)
         return {"action": "skipped", "reason": "brain_error"}
     reply = _clean_reply(raw_reply, platform)
     if not reply:
+        store.unmark_message_seen(platform, message_id)
         return {"action": "skipped", "reason": "empty_reply"}
+    # The brain call can take minutes; if the user turned auto-reply
+    # OFF meanwhile ("WhatsApp band kar do"), honour it — do not send.
+    if not is_active(platform):
+        store.unmark_message_seen(platform, message_id)
+        return {"action": "skipped", "reason": "turned_off_mid_reply"}
     try:
         sent_id = send_fn(platform, contact_id, reply)
     except Exception as e:  # noqa: BLE001 — send errors are logged, not fatal
         logger.warning("Send failed for %s message %s: %s",
                        platform, message_id, e)
+        store.unmark_message_seen(platform, message_id)
         return {"action": "skipped", "reason": "send_failed"}
     store.record_message(platform, contact_id, "assistant", reply)
     logger.info("Replied to %s %s (inbound %s, sent %s)",
