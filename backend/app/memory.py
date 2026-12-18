@@ -475,7 +475,7 @@ def _validate_backup(backup):
             bad()
         cid = conv.get("id")
         if cid is not None:
-            if not isinstance(cid, int) or isinstance(cid, bool) or cid <= 0:
+            if not _id_in_range(cid):
                 bad()
             if cid in seen_ids:
                 bad()  # duplicate ids would crash a replace restore
@@ -712,8 +712,20 @@ def search_conversations(query: str):
     return rows
 
 
+_MAX_SQLITE_ID = 2 ** 63 - 1
+
+
+def _id_in_range(value) -> bool:
+    """SQLite INTEGER is signed 64-bit; a bigger Python int raises
+    OverflowError at bind time (a 500 for a merely-invalid id)."""
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and 1 <= value <= _MAX_SQLITE_ID)
+
+
 def get_conversation(conversation_id: int):
     """One conversation row as a dict, or None."""
+    if not _id_in_range(conversation_id):
+        return None
     init_db()
     with _conn() as conn:
         row = conn.execute(
@@ -725,6 +737,8 @@ def get_conversation(conversation_id: int):
 
 
 def rename_conversation(conversation_id: int, title: str) -> bool:
+    if not _id_in_range(conversation_id):
+        return False
     init_db()
     with _conn() as conn:
         cur = conn.execute(
@@ -737,6 +751,8 @@ def rename_conversation(conversation_id: int, title: str) -> bool:
 
 def set_conversation_pinned(conversation_id: int, pinned: bool) -> bool:
     """Pin or unpin a conversation. False when the id doesn't exist."""
+    if not _id_in_range(conversation_id):
+        return False
     init_db()
     with _conn() as conn:
         cur = conn.execute(
@@ -753,6 +769,8 @@ def truncate_conversation(conversation_id: int, keep: int):
     (kept, deleted). A conversation with no messages returns (0, 0)
     — the endpoint checks the conversation exists first, so an
     unknown id never reaches here as a success."""
+    if not _id_in_range(conversation_id):
+        return (0, 0)
     init_db()
     keep = max(0, int(keep))
     with _conn() as conn:
@@ -774,6 +792,8 @@ def truncate_conversation(conversation_id: int, keep: int):
 
 def delete_conversation(conversation_id: int) -> bool:
     """Delete a conversation and all its messages."""
+    if not _id_in_range(conversation_id):
+        return False
     init_db()
     with _conn() as conn:
         conn.execute(

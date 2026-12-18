@@ -208,6 +208,26 @@ class _ApiTokenMiddleware(BaseHTTPMiddleware):
                         status_code=400,
                         content={"detail": "The request was interrupted."})
                 request._body = bytes(body)
+        # Cross-origin drive-by guard: no-CORS stops other sites from
+        # READING responses, but "simple" cross-origin requests (a
+        # multipart upload form, a text/plain POST) still EXECUTE.
+        # Any website the user visits must not be able to plant files
+        # or stop tasks on this laptop server. Browsers always send
+        # Origin on POSTs and Sec-Fetch-Site on fetch/form posts; the
+        # native app and curl send neither and stay allowed. Meta
+        # webhooks are exempt (server-to-server, own signature auth).
+        if (request.method in ("POST", "PUT", "PATCH", "DELETE")
+                and not path.startswith("/webhook/")):
+            fetch_site = request.headers.get("sec-fetch-site", "")
+            origin = request.headers.get("origin", "")
+            host = request.headers.get("host", "")
+            origin_host = origin.split("://", 1)[-1].split("/", 1)[0]
+            if fetch_site == "cross-site" or (
+                    origin and origin_host.lower() != host.lower()):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Cross-origin requests are not "
+                                       "allowed."})
         token = settings.api_token
         if token and any(path.startswith(p) for p in _PROTECTED_PREFIXES):
             auth = request.headers.get("Authorization", "")

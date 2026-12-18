@@ -214,7 +214,9 @@ _BARE_OTP_RE = re.compile(
     r"^\s*(?:otp|code|verification code|ओटीपी)?\s*[:\-]?\s*(\d{4,8})\s*$",
     re.IGNORECASE,
 )
-_OTP_WORD_RE = re.compile(r"\b(otp|code|ओटीपी)\b", re.IGNORECASE)
+_OTP_WORD_RE = re.compile(
+    r"\b(otp|code|passcode|verification|verify|pin|one[- ]time|"
+    r"ओटीपी|कोड|पिन)\b", re.IGNORECASE)
 _CODE_MASK = "••••••"
 
 
@@ -225,8 +227,13 @@ def redact_otp_text(text: str) -> str:
     4–8 digit run — normal messages with numbers pass through unchanged."""
     if not text:
         return text
+    # A lone surrogate (from model JSON like "\ud800") crashes UTF-8
+    # encoding at the HTTP layer, making the task unpollable. Replace
+    # unencodable characters at this persistence boundary.
+    text = text.encode("utf-8", "replace").decode("utf-8")
     stripped = text.strip()
-    if _BARE_OTP_RE.match(stripped) or _OTP_WORD_RE.search(stripped):
+    if (_BARE_OTP_RE.match(stripped) or _OTP_WORD_RE.search(stripped)
+            or re.match(r"^\d{4,8}\b[^\d]{0,30}$", stripped)):
         return _OTP_DIGITS_RE.sub(_CODE_MASK, stripped)
     return text
 
@@ -512,7 +519,9 @@ def extract_json(text: str):
             continue
         try:
             parsed, _ = decoder.raw_decode(s[i:])
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
+            # Deeply nested model output must be a parse failure the
+            # loop can retry, not a task-killing RecursionError.
             continue
         if isinstance(parsed, dict):
             return parsed

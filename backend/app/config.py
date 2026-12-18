@@ -492,6 +492,21 @@ settings = Settings()
 settings.workspace_dir.mkdir(parents=True, exist_ok=True)
 settings.data_dir.mkdir(parents=True, exist_ok=True)
 
+# Seed site-profiles.yaml into the workspace once: the agent reads it
+# with files_read, which is sandboxed to the workspace — the copy at
+# the project root was unreachable, so the per-site notes never
+# applied and every named-site task burned a step on "File not
+# found". Seeding (not overwriting) keeps the user's workspace copy
+# authoritative after the first run, and works in Docker where the
+# workspace is a volume shadowing the image copy.
+try:
+    _profiles_src = BASE_DIR / "site-profiles.yaml"
+    _profiles_dst = settings.workspace_dir / "site-profiles.yaml"
+    if _profiles_src.exists() and not _profiles_dst.exists():
+        _profiles_dst.write_bytes(_profiles_src.read_bytes())
+except OSError:
+    pass  # notes are optional; never block startup on them
+
 
 # Serialises .env writes: Settings save, secure-box save and the
 # Gemini fallback-model save can run on different threads, and

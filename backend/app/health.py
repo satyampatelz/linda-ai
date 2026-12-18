@@ -250,10 +250,16 @@ def check_messaging(platform: str):
             f"Setup is incomplete — missing: {', '.join(missing)}.",
             setup_hint,
         )
-    detail = "Ready — incoming DMs will be answered automatically."
     if not secret:
-        detail += (" (App secret not set — webhook signatures won't be "
-                   "checked. Add it in the secure box to be safer.)")
+        # Fail-closed (fix15): unsigned deliveries are refused while
+        # auto-reply is on, so without the app secret no reply can
+        # ever go out — that is a setup failure, not a warning.
+        return _check(
+            check_id, label, "fail",
+            "App secret not set — incoming messages are refused "
+            "until it is added (secure box), so no replies go out.",
+            setup_hint)
+    detail = "Ready — incoming DMs will be answered automatically."
     return _check(check_id, label, "ok", detail)
 
 
