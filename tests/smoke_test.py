@@ -1035,6 +1035,12 @@ def test_chat_queue_and_replace():
         # Bad mode is a clean validation error.
         bad = client.post("/chat", json={"message": "x", "mode": "later"})
         assert bad.status_code in (400, 422), bad.text
+        # Both UIs keep the composer usable while busy and queue.
+        pwa = (ROOT / "backend" / "static" / "app.js").read_text()
+        assert "queuedMessages" in pwa and "drainQueue" in pwa
+        flutter = (ROOT / "mobile_app" / "lib" / "screens"
+                   / "chat_screen.dart").read_text()
+        assert "_queuedTexts" in flutter and "_drainQueue" in flutter
     finally:
         brain.chat_stream = original
         release.set()
