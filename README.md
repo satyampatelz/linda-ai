@@ -11,6 +11,7 @@
 ## What it can do
 
 - **Chat + plan** — describe a task, Linda plans the steps, runs them, and shows a full step log
+- **Stop or queue mid-task** — while Linda is working you can tap **Stop** to end the current task, or just send a new message: it queues and starts as soon as the current task ends (API clients can also use `"mode": "replace"` to stop the running task and run the new message next)
 - **Longer work, resumable** — up to 30 steps by default (configurable 1–50); if a task stops or runs out of steps, **Resume** continues from the saved steps instead of starting over, and Linda verifies her work before reporting it done
 - **Your choice of brain (BYOK)** — bring your own API key: **Gemini, Groq or OpenRouter (free tiers)** or **Claude / ChatGPT (paid, your own credits)**. Pick the provider in Settings, paste your key, done — keys are stored only on your own machine and never shared
 - **Streaming replies** — the reply appears as it is generated, like a real chat app, not after a long wait
