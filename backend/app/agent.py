@@ -681,6 +681,30 @@ def run_task(task_id: str, user_message: str):
             # The task message is logged to the DB — redact any OTP code
             # the user may have typed in it.
             memory.log_task(task_id, redact_otp_text(user_message), "", "error")
+    finally:
+        _start_next_queued(task_id)
+
+
+def _start_next_queued(finished_task_id: str):
+    """Start the oldest message queued behind a finished task, in
+    the same conversation. Runs in its own thread so the finished
+    task's thread can exit."""
+    task = task_store.get(finished_task_id)
+    if not task:
+        return
+    nxt = task_store.pop_next_queued(task.get("conversation_id"))
+    if not nxt:
+        return
+    next_id, next_message = nxt
+    thread = threading.Thread(
+        target=run_task, args=(next_id, next_message), daemon=True)
+    try:
+        thread.start()
+    except Exception:  # noqa: BLE001 — never leave it queued forever
+        logger.exception("Could not start queued task %s", next_id)
+        task_store.finish(
+            next_id,
+            error="The server couldn't start that task — try again.")
 
 
 def _stop_now(task_id: str, user_message: str) -> bool:
