@@ -323,6 +323,12 @@ class TaskStore:
     def __init__(self):
         self._tasks = {}
         self._stop_requested = set()
+        # Messages sent while a task is running, per conversation:
+        # {conversation_id: [(task_id, original_message), ...]}.
+        # The original message lives only here (never in the task
+        # dict the UI polls) so a one-time code in it is not stored
+        # in the task record; it is dropped when the task starts.
+        self._pending = {}
         self._lock = threading.Lock()
 
     # Finished tasks kept in memory for the Activity/poll endpoints;
@@ -331,13 +337,15 @@ class TaskStore:
 
     def _prune_locked(self):
         finished = [tid for tid, t in self._tasks.items()
-                    if t["status"] not in ("running", "waiting_approval")]
+                    if t["status"] not in ("running", "waiting_approval",
+                                           "queued")]
         excess = len(self._tasks) - self._MAX_KEPT
         for tid in finished[:max(0, excess)]:
             del self._tasks[tid]
             self._stop_requested.discard(tid)
 
-    def create(self, message: str, conversation_id=None) -> str:
+    def create(self, message: str, conversation_id=None,
+               status: str = "running") -> str:
         task_id = uuid.uuid4().hex[:10]
         with self._lock:
             self._prune_locked()
@@ -345,7 +353,8 @@ class TaskStore:
                 "id": task_id,
                 "message": message,
                 "conversation_id": conversation_id,
-                "status": "running",  # running | waiting_approval | done | error | stopped
+                # queued | running | waiting_approval | done | error | stopped
+                "status": status,
                 "steps": [],
                 "result": None,
                 "error": None,
@@ -372,12 +381,62 @@ class TaskStore:
                            task_id, exc_info=True)
         return task_id
 
+    def active_task_id(self, conversation_id):
+        """The running/waiting task in one conversation, or None."""
+        with self._lock:
+            for tid, task in self._tasks.items():
+                if (task.get("conversation_id") == conversation_id
+                        and task["status"] in ("running",
+                                               "waiting_approval")):
+                    return tid
+        return None
+
+    def enqueue(self, task_id: str, message: str, conversation_id):
+        """Park a message sent while another task is running. It
+        starts automatically when the current task ends."""
+        with self._lock:
+            self._pending.setdefault(conversation_id, []).append(
+                (task_id, message))
+
+    def pop_next_queued(self, conversation_id):
+        """Take the oldest queued message for a conversation and mark
+        its task running. Returns (task_id, message) or None. Skips
+        entries cancelled while queued."""
+        with self._lock:
+            queue = self._pending.get(conversation_id) or []
+            while queue:
+                task_id, message = queue.pop(0)
+                task = self._tasks.get(task_id)
+                if task and task["status"] == "queued":
+                    task["status"] = "running"
+                    if not queue:
+                        self._pending.pop(conversation_id, None)
+                    return task_id, message
+            self._pending.pop(conversation_id, None)
+        return None
+
+    def queued_count(self, conversation_id) -> int:
+        with self._lock:
+            return len(self._pending.get(conversation_id) or [])
+
     def request_stop(self, task_id: str) -> bool:
         """Ask a running task to stop at the next checkpoint. Returns False
         if the task does not exist or is already finished."""
         with self._lock:
             task = self._tasks.get(task_id)
-            if not task or task["status"] not in ("running", "waiting_approval"):
+            if not task:
+                return False
+            if task["status"] == "queued":
+                # Never started: cancel it outright and drop the
+                # parked message so it cannot run later.
+                task["status"] = "stopped"
+                task["result"] = "Task cancelled before it started."
+                queue = self._pending.get(task.get("conversation_id"))
+                if queue:
+                    self._pending[task.get("conversation_id")] = [
+                        item for item in queue if item[0] != task_id]
+                return True
+            if task["status"] not in ("running", "waiting_approval"):
                 return False
             self._stop_requested.add(task_id)
             return True
