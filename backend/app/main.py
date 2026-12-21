@@ -19,7 +19,11 @@ API:
   POST /settings/view-key       {"provider"} -> the saved key in full
                                 (explicit Settings "View" tap only;
                                 GET /settings always stays masked)
-  POST /chat        {"message"} start a task, returns {"task_id"}
+  POST /chat        {"message", "mode": "queue"|"replace"} start a
+                    task, returns {"task_id", "queued"}. While a task
+                    runs in the same chat, "queue" (default) parks the
+                    message until it ends; "replace" stops the running
+                    task first, then runs this message.
   GET  /conversations           side chats, most recently active first
   GET  /conversations/search    side chats matching ?q= (title/messages)
   PATCH /conversations/{id}     rename a side chat {"title"}
@@ -313,6 +317,17 @@ class ChatRequest(BaseModel):
     # New chat button): the server creates that chat on this first
     # message instead of dropping it into the most recent old chat.
     new_conversation: bool = False
+    # What to do when a task is already running in this chat:
+    # "queue" waits for it, "replace" stops it and runs this next.
+    mode: str = "queue"
+
+    @field_validator("mode")
+    @classmethod
+    def _check_mode(cls, v):
+        v = (v or "queue").strip().lower()
+        if v not in ("queue", "replace"):
+            raise ValueError('mode must be "queue" or "replace".')
+        return v
 
 
 class RenameConversationRequest(BaseModel):
@@ -716,8 +731,16 @@ def chat(req: ChatRequest):
     # The task list stores the message — mask any one-time code in it
     # (e.g. an SMS OTP the user just typed). The running task still gets
     # the original message: the agent needs the digits to fill the form.
+    active_id = task_store.active_task_id(conversation_id)
+    queued = active_id is not None
+    if queued and req.mode == "replace":
+        # Stop the running task; this message starts as soon as it
+        # reaches its next checkpoint and ends.
+        approvals.cancel_for_task(active_id)
+        task_store.request_stop(active_id)
     task_id = task_store.create(
-        redact_otp_text(message), conversation_id=conversation_id)
+        redact_otp_text(message), conversation_id=conversation_id,
+        status="queued" if queued else "running")
     # The chat transcript (v0.9): the user's message is saved so the
     # chat survives closing and reopening the app. The agent's reply
     # is saved by the agent loop when the task finishes (agent.py).
@@ -729,6 +752,10 @@ def chat(req: ChatRequest):
     except Exception:  # noqa: BLE001 — transcript is a bonus, not the task
         logger.warning("Could not save user message to chat history",
                        exc_info=True)
+    if queued:
+        task_store.enqueue(task_id, message, conversation_id)
+        return {"task_id": task_id, "conversation_id": conversation_id,
+                "queued": True, "mode": req.mode}
     thread = threading.Thread(
         target=run_task, args=(task_id, message), daemon=True
     )
@@ -745,7 +772,8 @@ def chat(req: ChatRequest):
         raise HTTPException(
             status_code=500,
             detail="The server couldn't start that task — try again.")
-    return {"task_id": task_id, "conversation_id": conversation_id}
+    return {"task_id": task_id, "conversation_id": conversation_id,
+            "queued": False, "mode": req.mode}
 
 
 # --- Chat file upload -------------------------------------------------------
@@ -1120,7 +1148,7 @@ def stop_task(task_id: str):
     task = task_store.get(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found.")
-    if task["status"] not in ("running", "waiting_approval"):
+    if task["status"] not in ("running", "waiting_approval", "queued"):
         raise HTTPException(
             status_code=400,
             detail="This task has already finished — there's nothing to stop.",
