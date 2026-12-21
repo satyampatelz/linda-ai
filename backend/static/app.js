@@ -159,6 +159,10 @@
   // was cleared from the composer, then silently dropped).
   var sending = false;
   function taskBusy() { return !!(currentTaskId || sending); }
+  // Messages typed while a task runs: shown in the chat at once,
+  // sent one by one as each task ends. Stop still stops the
+  // running task; the queued message then starts right away.
+  var queuedMessages = [];
   var taskStartedAt = 0; // when the current task was sent (for the
   // "still working" line — a long first reply shows nothing new, and
   // a frozen spinner alone looks like the app died)
@@ -2731,6 +2735,13 @@
     checkMessagingPending();
     // The chat's title/order may have changed — refresh the list.
     loadConversations();
+    drainQueue();
+  }
+
+  function drainQueue() {
+    if (taskBusy() || !queuedMessages.length) return;
+    var next = queuedMessages.shift();
+    sendMessage(next.text, next);
   }
 
   // ---- Streaming reply rendering ----
@@ -2881,18 +2892,35 @@
     agentBubble = null;
     sendBtn.disabled = false;
     stopBtn.classList.add("hidden");
+    drainQueue();
   }
 
-  function sendMessage(text) {
+  function sendMessage(text, queuedItem) {
     text = (text || "").trim();
-    if (!text || taskBusy()) return false;
+    if (!text) return false;
+    if (taskBusy() && !queuedItem) {
+      var userBubbleQ = addBubble("user", renderMessageHtml(text));
+      userBubbleQ.dataset.copyText = text;
+      var note = addBubble("agent",
+        "Queued — this will start when the current task ends. " +
+        "Tap Stop to end the current task now.");
+      queuedMessages.push({ text: text, note: note });
+      showToast("Queued — will send when the current task ends.");
+      return true;
+    }
+    if (queuedItem && queuedItem.note &&
+        queuedItem.note.parentElement) {
+      queuedItem.note.parentElement.remove();
+    }
     sending = true; // until the server answers with a task id
     lastUserText = text; // the retry button re-sends this
     taskStartedAt = Date.now();
     stopSpeaking(); // a new message silences the previous reply
 
-    var userBubble = addBubble("user", renderMessageHtml(text));
-    userBubble.dataset.copyText = text;
+    if (!queuedItem) {
+      var userBubble = addBubble("user", renderMessageHtml(text));
+      userBubble.dataset.copyText = text;
+    }
     agentBubble = addBubble(
       "agent",
       '<span class="spinner"></span>Working…<div class="step-line"></div>'
@@ -2901,7 +2929,7 @@
     agentStepLine = agentBubble.querySelector(".step-line");
     renderedSteps = 0;
     stepsEl.innerHTML = "";
-    sendBtn.disabled = true;
+    sendBtn.disabled = false; // composer stays usable: next message queues
     stopBtn.classList.remove("hidden");
     browserStopBtn.textContent = "Stop task";
     syncBrowserStopBtn();
@@ -3316,9 +3344,7 @@
     e.preventDefault();
     var text = inputEl.value;
     if (!text.trim()) return;
-    if (taskBusy()) {
-      // Keep the typed text: it used to be cleared here and then
-      // silently dropped by sendMessage's busy guard.
+    if (taskBusy() && editingMsg) {
       showToast("Wait for the current task to finish, or stop it first.", true);
       return;
     }
