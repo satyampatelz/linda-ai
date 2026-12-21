@@ -218,7 +218,7 @@ class LindaTask {
 
   final String id;
   final String message;
-  final String status; // running | waiting_approval | done | error | stopped
+  final String status; // queued | running | waiting_approval | done | error | stopped
   final List<TaskStep> steps;
   final String? result;
   final String? error;
@@ -777,11 +777,13 @@ class ApiClient {
     String message, {
     int? conversationId,
     bool newConversation = false,
+    String mode = 'queue',
   }) async {
     final data = await _post('/chat', {
       'message': message,
       'conversation_id': conversationId,
       'new_conversation': newConversation,
+      'mode': mode,
     });
     final map = data as Map<String, dynamic>;
     final taskId = map['task_id'] as String?;
