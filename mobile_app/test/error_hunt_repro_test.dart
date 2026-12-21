@@ -51,6 +51,7 @@ class _FakeChatApi extends ApiClient {
     String message, {
     int? conversationId,
     bool newConversation = false,
+    String mode = 'queue',
   }) {
     startCalls++;
     return startCompleter?.future ?? Future.value(('t1', 1));

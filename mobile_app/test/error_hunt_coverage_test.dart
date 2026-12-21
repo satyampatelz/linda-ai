@@ -47,6 +47,7 @@ class _FakeApi extends ApiClient {
     String message, {
     int? conversationId,
     bool newConversation = false,
+    String mode = 'queue',
   }) async {
     lastNewConversation = newConversation;
     return ('t1', 1);

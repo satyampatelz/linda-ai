@@ -78,6 +78,8 @@ class _ChatScreenState extends State<ChatScreen> {
   List<TaskStep> _steps = [];
   PendingApproval? _pendingApproval;
   bool _sending = false;
+  // Messages typed while a task runs, sent one by one as tasks end.
+  final List<String> _queuedTexts = [];
 
   // Side chats: the conversation currently open + all conversations
   // (most recently active first), mirroring the PWA's Chats list.
@@ -488,9 +490,28 @@ class _ChatScreenState extends State<ChatScreen> {
   /// Send the composer text — or, with [retryText], re-send the
   /// last user message from an error reply's Retry button (the
   /// composer and any draft/edit in progress stay untouched).
-  Future<void> _send({String? retryText}) async {
+  Future<void> _send({String? retryText, bool fromQueue = false}) async {
     final text = (retryText ?? _input.text).trim();
-    if (text.isEmpty || _taskId != null || _sending) return;
+    if (text.isEmpty) return;
+    if ((_taskId != null || _sending) && retryText == null &&
+        _editingHistoryIndex == null) {
+      // Busy: queue it instead of dropping it. Stop still stops the
+      // running task; this message then starts right away.
+      _input.clear();
+      unawaited(DraftPrefs.clearDraft(_conversationId));
+      setState(() {
+        _queuedTexts.add(text);
+        _messages.add(_ChatMsg(role: 'user', text: text));
+        _messages.add(_ChatMsg(
+          role: 'agent',
+          text: 'Queued — this will start when the current task ends. '
+              'Tap Stop to end the current task now.',
+        ));
+      });
+      _scrollToBottom();
+      return;
+    }
+    if (_taskId != null || _sending) return;
     setState(() => _sending = true);
     // Editing an earlier message: first cut the transcript back to
     // just before it, so the edited text takes its place. If the
@@ -528,7 +549,7 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     _lastUserText = text;
     setState(() {
-      _messages.add(_ChatMsg(role: 'user', text: text));
+      if (!fromQueue) _messages.add(_ChatMsg(role: 'user', text: text));
       _messages.add(_ChatMsg(role: 'agent', text: 'Working…', isWorking: true));
       _steps = [];
       _pendingApproval = null;
@@ -666,6 +687,17 @@ class _ChatScreenState extends State<ChatScreen> {
       }
     });
     _scrollToBottom();
+    _drainQueue();
+  }
+
+  void _drainQueue() {
+    if (_taskId != null || _sending || _queuedTexts.isEmpty) return;
+    final next = _queuedTexts.removeAt(0);
+    final idx = _messages.indexWhere(
+      (m) => m.role == 'agent' && m.text.startsWith('Queued —'),
+    );
+    if (idx >= 0) setState(() => _messages.removeAt(idx));
+    unawaited(_send(retryText: next, fromQueue: true));
   }
 
   void _retryLast() {
@@ -701,6 +733,7 @@ class _ChatScreenState extends State<ChatScreen> {
     unawaited(_checkMessagingPending());
     // The chat's title/order may have changed — refresh the list.
     unawaited(_loadConversations());
+    _drainQueue();
   }
 
   /// Auto-speak (Settings, default OFF): read a finished reply aloud.
@@ -2046,7 +2079,9 @@ class _Composer extends StatelessWidget {
               textInputAction: TextInputAction.send,
               onSubmitted: (_) => onSend(),
               decoration: InputDecoration(
-                hintText: 'Tell Linda what to do…',
+                hintText: running
+                    ? 'New message queues while she works…'
+                    : 'Tell Linda what to do…',
                 hintStyle: const TextStyle(color: Color(0xFF94A3C8)),
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(28),
@@ -2130,7 +2165,7 @@ class _Composer extends StatelessWidget {
               ],
             ),
             child: IconButton(
-              onPressed: (running || sending) ? null : onSend,
+              onPressed: sending ? null : onSend, // while running, send queues
               icon: const LindaIcon('send', size: 21, color: Colors.white),
             ),
           ),
