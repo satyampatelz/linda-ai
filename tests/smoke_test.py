@@ -656,7 +656,7 @@ def test_pwa_voice_wiring():
                  "Listening…", "autoSpeakEnabled"):
         assert want in js, f"app.js missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v38" in sw, "service worker cache not bumped to v38"
+    assert "linda-shell-v39" in sw, "service worker cache not bumped to v39"
     # The Flutter app declares the voice packages.
     pubspec = (ROOT / "mobile_app" / "pubspec.yaml").read_text()
     assert "speech_to_text:" in pubspec, "pubspec missing speech_to_text"
@@ -1898,7 +1898,7 @@ def test_pwa_streaming_wiring():
     css = (static / "style.css").read_text()
     assert ".stream-cursor" in css
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v38" in sw, "service worker cache not bumped to v38"
+    assert "linda-shell-v39" in sw, "service worker cache not bumped to v39"
 
 
 def test_flutter_streaming_wiring():
@@ -2813,7 +2813,7 @@ def test_browser_panel_buttons_wiring():
                  ".browser-control-btn"):
         assert want in css, f"style.css missing {want}"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v38" in sw, "service worker cache not bumped to v38"
+    assert "linda-shell-v39" in sw, "service worker cache not bumped to v39"
     dart = "".join(
         p.read_text() for p in (ROOT / "mobile_app" / "lib").rglob("*.dart")
     )
@@ -5187,7 +5187,7 @@ def test_pwa_header_logo():
     assert ".logo {" in css and "object-fit: cover" in css, \
         "style.css .logo is not image-ready"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v38" in sw, "service worker cache not bumped to v38"
+    assert "linda-shell-v39" in sw, "service worker cache not bumped to v39"
     dart = (ROOT / "mobile_app" / "lib" / "theme.dart").read_text()
     assert "Image.asset(" in dart and "'assets/icon.png'" in dart, \
         "Flutter LindaLogo does not use the app icon asset"
@@ -5980,7 +5980,7 @@ def test_pwa_install_splash():
         assert want in css, f"style.css missing {want}"
     # The service worker cache is bumped to v30 with this batch.
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v38" in sw, "service worker cache not bumped to v38"
+    assert "linda-shell-v39" in sw, "service worker cache not bumped to v39"
 
 
 def test_pwa_health_panel():
@@ -6120,7 +6120,7 @@ def test_service_worker_never_caches_api():
     old handler cached API GETs at first load, so a list fetched once
     kept showing its first (stale) answer after a reload."""
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v38" in sw, "service worker cache not bumped to v38"
+    assert "linda-shell-v39" in sw, "service worker cache not bumped to v39"
     for want in ("isShell", "SHELL_FILES.indexOf(url.pathname)",
                  "event.respondWith(fetch(event.request))",
                  'fetch(event.request, { cache: "no-cache" })'):
@@ -6160,7 +6160,7 @@ def test_pwa_backup():
     assert "function backupMsg(text, isError)" in js, \
         "app.js missing the backupMsg helper"
     sw = (static / "sw.js").read_text()
-    assert "linda-shell-v38" in sw, "service worker cache not bumped to v38"
+    assert "linda-shell-v39" in sw, "service worker cache not bumped to v39"
 
 
 
@@ -6532,7 +6532,7 @@ def test_deep_pwa_accessibility_wiring():
     assert 'id="toast" class="toast hidden" role="status"' in html
     assert 'aria-label="Fact name"' in html
     sw = (static / "sw.js").read_text()
-    assert "network first" in sw and "linda-shell-v38" in sw
+    assert "network first" in sw and "linda-shell-v39" in sw
 
 
 
@@ -8093,7 +8093,7 @@ def test_error_hunt_2026_12_12_regressions():
     js = (ROOT / "backend" / "static" / "app.js").read_text()
     assert "taskBusy" in js and "retryText" in js
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v38" in sw
+    assert "linda-shell-v39" in sw
 
 
 # ---------------------------------------------------------------------------
@@ -8204,12 +8204,12 @@ def test_batchBC_memory_restore_upload_pwa():
     """Long memory keys round-trip (remember/recall/delete share one
     normalisation); a restore turns a running task into interrupted
     and collapses spaced duplicate fact keys into one; a binary
-    renamed .txt is rejected; PWA long-chat batch rendering + SW v38
+    renamed .txt is rejected; PWA long-chat batch rendering + SW v39
     are wired."""
     js = (ROOT / "backend" / "static" / "app.js").read_text()
     assert "idx === lastIdx" in js and "batchRendering" in js
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v38" in sw
+    assert "linda-shell-v39" in sw
 
     long_key = "fix10-" + "k" * 100
     memory.remember(long_key, "long-key-value")
@@ -8240,14 +8240,14 @@ def test_batchBC_memory_restore_upload_pwa():
 
 def test_fix5_upload_precheck_codefence_delete_title_search():
     """Upload precheck + code-fence first line + delete error check are
-    wired in PWA (SW v38); a first message literally 'New chat' keeps
+    wired in PWA (SW v39); a first message literally 'New chat' keeps
     its title; conversation search folds non-ASCII case."""
     js = (ROOT / "backend" / "static" / "app.js").read_text()
     assert "ALLOWED_UPLOAD_EXTENSIONS" in js or "allowedUpload" in js \
         or ".yaml" in js.split("uploadFile")[1][:2000]
     assert "2 * 1024 * 1024" in js
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v38" in sw
+    assert "linda-shell-v39" in sw
 
     cid = memory.create_conversation()
     memory.log_message("user", "New chat", cid)
@@ -8275,7 +8275,7 @@ def test_fix15_audit_round_2026_12_18():
     Kaggle SystemExit becomes RuntimeError; auto-reply honours
     turn-off mid-reply and unmarks failed attempts; site-profiles
     seeding is wired; PWA touch/keyboard/polling/settings/toast
-    fixes are wired (SW v38)."""
+    fixes are wired (SW v39)."""
     import threading as _threading
     import time as _time
 
@@ -8431,7 +8431,7 @@ def test_fix15_audit_round_2026_12_18():
     assert "site-profiles.yaml" in cfg and "_profiles_dst" in cfg
 
     # PWA wiring: touch suppression, keyboard ordering/paste,
-    # polling guards, settings guards, toast above overlay, SW v38.
+    # polling guards, settings guards, toast above overlay, SW v39.
     js = (ROOT / "backend" / "static" / "app.js").read_text()
     assert "suppressClickUntil" in js
     assert 'e.key.toLowerCase() === "v"' in js
@@ -8442,7 +8442,7 @@ def test_fix15_audit_round_2026_12_18():
     css = (ROOT / "backend" / "static" / "style.css").read_text()
     assert "z-index: 90" in css
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
-    assert "linda-shell-v38" in sw
+    assert "linda-shell-v39" in sw
 
 
 if __name__ == "__main__":
