@@ -984,6 +984,62 @@ def test_task_stop():
         release.set()
 
 
+def test_chat_queue_and_replace():
+    """A message sent while a task runs can queue behind it or
+    replace it (stop current, run new); a queued task can be
+    cancelled before it starts."""
+    client = _client()
+    release = threading.Event()
+    started = threading.Event()
+
+    def stub_chat(messages, temperature=0.2, timeout=180):
+        text = str(messages[-1].get("content", ""))
+        if "first task" in str(messages):
+            started.set()
+            release.wait(timeout=15)
+        return ('{"thought": "t", "action": "finish", '
+                '"answer": "done: ' + text[:20] + '"}')
+
+    original = brain.chat_stream
+    brain.chat_stream = _as_stream(stub_chat)
+    try:
+        r1 = client.post("/chat", json={"message": "first task",
+                                        "new_conversation": True})
+        assert r1.status_code == 200, r1.text
+        first_id, cid = r1.json()["task_id"], r1.json()["conversation_id"]
+        assert started.wait(timeout=10)
+        # Queue behind the running task.
+        r2 = client.post("/chat", json={"message": "queued task",
+                                        "conversation_id": cid})
+        assert r2.json().get("queued") is True, r2.text
+        queued_id = r2.json()["task_id"]
+        assert client.get(f"/tasks/{queued_id}").json()["status"] == "queued"
+        # Cancel the queued one before it starts.
+        assert client.post(f"/tasks/{queued_id}/stop").status_code == 200
+        assert client.get(f"/tasks/{queued_id}").json()["status"] == "stopped"
+        # Replace: stops the running task, new message runs after.
+        r3 = client.post("/chat", json={"message": "replacement task",
+                                        "conversation_id": cid,
+                                        "mode": "replace"})
+        assert r3.json().get("queued") is True, r3.text
+        release.set()
+        for tid, want in ((first_id, "stopped"),
+                          (r3.json()["task_id"], "done")):
+            task = None
+            for _ in range(50):
+                task = client.get(f"/tasks/{tid}").json()
+                if task["status"] in ("stopped", "done", "error"):
+                    break
+                time.sleep(0.2)
+            assert task and task["status"] == want, (tid, task)
+        # Bad mode is a clean validation error.
+        bad = client.post("/chat", json={"message": "x", "mode": "later"})
+        assert bad.status_code in (400, 422), bad.text
+    finally:
+        brain.chat_stream = original
+        release.set()
+
+
 def test_brain_retry():
     import json as _json
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8417,6 +8473,7 @@ if __name__ == "__main__":
     check("github_local", test_github_local)
     check("agent_loop_stub_brain", test_agent_loop_with_stub_brain)
     check("task_stop", test_task_stop)
+    check("chat_queue_and_replace", test_chat_queue_and_replace)
     check("brain_gemini_unreachable", test_brain_gemini_unreachable)
     check("brain_retry_transient", test_brain_retry)
     check("brain_no_retry_permanent", test_brain_no_retry_on_permanent_error)
