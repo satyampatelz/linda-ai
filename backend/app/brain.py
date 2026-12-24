@@ -100,6 +100,12 @@ def _redact_secrets(text) -> str:
     return out
 
 
+class BrainCancelled(Exception):
+    """The user stopped the task mid-reply. Not an error: the agent
+    loop turns this into a clean "stopped" finish, and chat_stream
+    must never fall back to a plain call after it."""
+
+
 class BrainError(Exception):
     """Raised when the model cannot be reached or refuses the request.
 
@@ -171,14 +177,21 @@ def _chat_once(messages: list, temperature: float, timeout: int) -> str:
 # returned and the agent's JSON parser decides what to do with it.
 # ---------------------------------------------------------------------------
 def chat_stream(messages: list, on_text=None, temperature: float = 0.2,
-                timeout: int = 180) -> str:
+                timeout: int = 180, should_cancel=None) -> str:
     """Like chat(), but reports the reply as it streams in.
 
     on_text(accumulated) is called after every chunk that adds text
-    (None = no live updates). Returns the full reply text."""
+    (None = no live updates). Returns the full reply text.
+    should_cancel() is polled between stream chunks: when it turns
+    true the stream is abandoned at once (BrainCancelled) instead of
+    making Stop wait for the whole reply — a long reply used to keep
+    the composer locked for minutes after Stop was tapped."""
+    _check_cancel(should_cancel)
     try:
-        return _chat_stream_once(messages, temperature, timeout, on_text)
+        return _chat_stream_once(messages, temperature, timeout, on_text,
+                                 should_cancel)
     except BrainError as e:
+        _check_cancel(should_cancel)
         # No text arrived — streaming is unavailable for this call
         # (provider hiccup, a model without streaming, ...). The
         # plain call has all the fallbacks, so use it; its error (if
@@ -197,8 +210,19 @@ def chat_stream(messages: list, on_text=None, temperature: float = 0.2,
         return chat(messages, temperature, timeout)
 
 
+def _check_cancel(should_cancel):
+    if should_cancel is not None:
+        try:
+            if should_cancel():
+                raise BrainCancelled()
+        except BrainCancelled:
+            raise
+        except Exception:  # noqa: BLE001 — a broken probe never blocks
+            logger.warning("should_cancel probe failed", exc_info=True)
+
+
 def _chat_stream_once(messages: list, temperature: float, timeout: int,
-                      on_text) -> str:
+                      on_text, should_cancel=None) -> str:
     provider = settings.provider
     if provider not in PROVIDERS:
         raise BrainError(
@@ -208,9 +232,11 @@ def _chat_stream_once(messages: list, temperature: float, timeout: int,
     if provider == "gemini":
         # The Gemini path keeps its own 90s timeout + fallbacks.
         return _stream_gemini(messages, temperature, timeout=90,
-                              on_text=on_text)
+                              on_text=on_text,
+                              should_cancel=should_cancel)
     if provider == "anthropic":
-        return _stream_anthropic(messages, temperature, timeout, on_text)
+        return _stream_anthropic(messages, temperature, timeout, on_text,
+                                 should_cancel)
     base = {
         "groq": GROQ_API_BASE_URL,
         "openrouter": OPENROUTER_API_BASE_URL,
@@ -218,7 +244,7 @@ def _chat_stream_once(messages: list, temperature: float, timeout: int,
     }[provider]
     return _stream_openai_compatible(
         messages, temperature, timeout, base_url=base, provider=provider,
-        on_text=on_text)
+        on_text=on_text, should_cancel=should_cancel)
 
 
 def _emit(on_text, accumulated: str):
@@ -262,7 +288,7 @@ def _stream_transport_error(provider: str, exc: Exception,
 
 def _stream_openai_compatible(messages: list, temperature: float,
                               timeout: int, base_url: str, provider: str,
-                              on_text) -> str:
+                              on_text, should_cancel=None) -> str:
     """OpenAI-compatible streaming (Groq / OpenRouter / OpenAI): SSE
     `data:` lines, text in choices[0].delta.content."""
     key = _provider_key_or_raise(provider)
@@ -287,6 +313,7 @@ def _stream_openai_compatible(messages: list, temperature: float,
                     raise _http_error(provider, resp.status_code,
                                       _read_capped(resp))
                 for line in resp.iter_lines():
+                    _check_cancel(should_cancel)
                     if not line or not line.startswith("data:"):
                         continue
                     data = line[len("data:"):].strip()
@@ -318,7 +345,7 @@ def _stream_openai_compatible(messages: list, temperature: float,
                         _emit(on_text, accumulated)
                         if len(accumulated) >= MAX_REPLY_CHARS:
                             break
-    except BrainError:
+    except (BrainError, BrainCancelled):
         raise
     except Exception as e:  # noqa: BLE001 — transport errors, cleanly
         return _stream_transport_error(provider, e, accumulated)
@@ -332,7 +359,7 @@ def _stream_openai_compatible(messages: list, temperature: float,
 
 
 def _stream_anthropic(messages: list, temperature: float, timeout: int,
-                      on_text) -> str:
+                      on_text, should_cancel=None) -> str:
     """Claude streaming: SSE events; text arrives as content_block_delta
     events with delta.type == "text_delta"."""
     key = _provider_key_or_raise("anthropic")
@@ -361,6 +388,7 @@ def _stream_anthropic(messages: list, temperature: float, timeout: int,
                     raise _http_error("anthropic", resp.status_code,
                                       _read_capped(resp))
                 for line in resp.iter_lines():
+                    _check_cancel(should_cancel)
                     if not line or not line.startswith("data:"):
                         continue
                     try:
@@ -391,7 +419,7 @@ def _stream_anthropic(messages: list, temperature: float, timeout: int,
                             "Claude stream error: "
                             f"{_redact_secrets(err)[:200]}".strip(),
                             transient=True)
-    except BrainError:
+    except (BrainError, BrainCancelled):
         raise
     except Exception as e:  # noqa: BLE001 — transport errors, cleanly
         return _stream_transport_error("anthropic", e, accumulated)
@@ -404,7 +432,7 @@ def _stream_anthropic(messages: list, temperature: float, timeout: int,
 
 
 def _stream_gemini(messages: list, temperature: float, timeout: int,
-                   on_text) -> str:
+                   on_text, should_cancel=None) -> str:
     """Gemini streaming (:streamGenerateContent with alt=sse): each SSE
     chunk is a generateContent-shaped object whose parts carry the
     next slice of text. Same model-fallback list as _chat_gemini; the
@@ -447,6 +475,7 @@ def _stream_gemini(messages: list, temperature: float, timeout: int,
                         raise _http_error("gemini", resp.status_code,
                                           _read_capped(resp))
                     for line in resp.iter_lines():
+                        _check_cancel(should_cancel)
                         if not line or not line.startswith("data:"):
                             continue
                         try:
@@ -465,7 +494,7 @@ def _stream_gemini(messages: list, temperature: float, timeout: int,
                             _emit(on_text, accumulated)
                             if len(accumulated) >= MAX_REPLY_CHARS:
                                 break
-        except BrainError:
+        except (BrainError, BrainCancelled):
             raise
         except Exception as e:  # noqa: BLE001 — transport errors, cleanly
             return _stream_transport_error("gemini", e, accumulated)
@@ -688,21 +717,76 @@ def test_provider(provider: str, timeout: int = 15):
         return False, f"Couldn't connect to {label} — check your internet."
 
 
+
+def _model_list_verdict(label: str, model: str, model_ids):
+    """(ok, message) for a models-list key test. The old test only
+    checked the key and then CLAIMED the selected model works —
+    a retired/typo'd model id passed "Test key" and failed every
+    real task. Now: selected model in the list -> verified; list
+    readable and model absent -> honest failure; list empty/
+    unreadable/incomplete -> key ok, model explicitly unverified.
+    `model_ids` is None when the list couldn't be fully read."""
+    if not model_ids:
+        return True, (f"Key works — but I couldn't verify the "
+                      f"selected model ({model}) is available. If "
+                      f"tasks fail with a model error, pick another "
+                      f"model in Settings.")
+    wanted = model.removeprefix("models/")
+    if any(str(mid).removeprefix("models/") == wanted
+           for mid in model_ids):
+        return True, f"Key works — model {model} is available."
+    return False, (f"Key works, but the selected model ({model}) "
+                   f"is not in {label}'s model list for this key — "
+                   f"pick an available model in Settings.")
+
+
 def _test_gemini_key(timeout: int):
-    """Models-list call — validates the Gemini key, no generation quota."""
+    """Models-list call — validates the Gemini key, no generation
+    quota, and checks the SELECTED model is actually in the list
+    (paginated, capped: pageSize=1 used to "verify" a model it
+    never looked for)."""
+    model_ids = []
+    page_token = None
+    complete = False
     try:
         # trust_env=False for the same reason as the chat call: a
         # malformed proxy env var must not crash the request.
         with httpx.Client(timeout=timeout, trust_env=False) as client:
-            resp = client.get(
-                GEMINI_API_URL,
-                params={"pageSize": 1},
-                headers={"x-goog-api-key": settings.gemini_api_key},
-            )
+            for _page in range(5):
+                params = {"pageSize": 100}
+                if page_token:
+                    params["pageToken"] = page_token
+                resp = client.get(
+                    GEMINI_API_URL,
+                    params=params,
+                    headers={"x-goog-api-key": settings.gemini_api_key},
+                )
+                if resp.status_code != 200:
+                    break
+                try:
+                    data = resp.json()
+                except ValueError:
+                    data = {}
+                models = data.get("models") if isinstance(data, dict) \
+                    else None
+                if isinstance(models, list):
+                    model_ids += [m.get("name") for m in models
+                                  if isinstance(m, dict) and m.get("name")]
+                page_token = (data.get("nextPageToken")
+                              if isinstance(data, dict) else None)
+                if not page_token:
+                    complete = True
+                    break
     except Exception:  # noqa: BLE001 — any transport error, cleanly
         return False, "Couldn't connect to Google — check your internet."
     if resp.status_code == 200:
-        return True, f"Key works — model: {settings.gemini_model}."
+        # Incomplete pagination + not found = unverified, not absent.
+        if not complete and settings.gemini_model.removeprefix(
+                "models/") not in [str(m).removeprefix("models/")
+                                    for m in model_ids]:
+            model_ids = []
+        return _model_list_verdict("Google", settings.gemini_model,
+                                   model_ids)
     if resp.status_code in (400, 401, 403):
         return False, ("Key rejected by Google (auth failed) — paste the "
                        "full key again, or make a new free key at "
@@ -733,7 +817,16 @@ def _test_openai_compatible_key(provider: str, timeout: int):
     except Exception:  # noqa: BLE001 — any transport error, cleanly
         return False, f"Couldn't connect to {label} — check your internet."
     if resp.status_code == 200:
-        return True, f"Key works — model: {settings.model_for(provider)}."
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
+        entries = data.get("data") if isinstance(data, dict) else None
+        model_ids = [e.get("id") for e in entries
+                     if isinstance(e, dict) and e.get("id")] \
+            if isinstance(entries, list) else []
+        return _model_list_verdict(label, settings.model_for(provider),
+                                   model_ids)
     if resp.status_code in (400, 401, 403):
         return False, (f"Key rejected by {label} (auth failed) — paste "
                        f"the full key again, or make a new key at "

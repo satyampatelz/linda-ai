@@ -809,19 +809,26 @@ def delete_conversation(conversation_id: int) -> bool:
 def resolve_conversation(conversation_id=None) -> int:
     """Return a valid conversation id to use.
 
-    A given id is used as-is if it exists. Otherwise the most recently
-    active conversation is used, creating one if there are none yet —
-    so older clients that don't know about conversations keep working
-    on "the current chat".
+    With NO id (None), the most recently active conversation is
+    used, creating one if there are none yet — so older clients
+    that don't know about conversations keep working on "the
+    current chat". An EXPLICIT id that doesn't exist raises
+    LookupError instead of silently falling back: a client holding
+    a deleted/stale chat id used to read (and post into) a
+    DIFFERENT chat without ever being told. The API layer turns
+    this into a 404.
     """
     init_db()
     if conversation_id is not None:
-        try:
-            cid = int(conversation_id)
-        except (TypeError, ValueError):
-            cid = None
+        cid = None
+        if not isinstance(conversation_id, bool):
+            try:
+                cid = int(conversation_id)
+            except (TypeError, ValueError, OverflowError):
+                cid = None
         if cid is not None and get_conversation(cid):
             return cid
+        raise LookupError(f"Chat not found: {conversation_id!r}")
     convs = list_conversations()
     if convs:
         return convs[0]["id"]
@@ -851,6 +858,10 @@ def log_message(role: str, text: str, conversation_id=None):
     if len(text) > MAX_SAVED_MESSAGE_CHARS:
         text = (text[:MAX_SAVED_MESSAGE_CHARS]
                 + "\n… (message cut off here — it was too long to save)")
+    # An explicit id whose chat was deleted raises LookupError here
+    # (callers saving a finished task's reply catch it): the reply
+    # is dropped rather than landing in some other chat. None still
+    # falls back to the most recent chat, as before.
     cid = resolve_conversation(conversation_id)
     with _conn() as conn:
         # Re-check inside the write transaction: the chat may have

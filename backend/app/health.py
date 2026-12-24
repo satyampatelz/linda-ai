@@ -95,10 +95,10 @@ def check_provider_key():
             return cached
         ok, message = brain.test_provider(provider, timeout=CHECK_TIMEOUT)
     if ok:
-        result = _check(
-            check_id, check_label, "ok",
-            f"Key is valid, model: {settings.active_model()}.",
-        )
+        # The test message itself (it says whether the selected
+        # model was verified in the provider's list, or only the
+        # key) — not a blanket "key valid, model X" claim.
+        result = _check(check_id, check_label, "ok", message)
     else:
         result = _check(
             check_id, check_label, "fail",
@@ -197,12 +197,13 @@ def check_chromium():
 
 
 def check_messaging(platform: str):
-    """WhatsApp / Instagram auto-reply readiness. Not configured at all
-    is a "skip" (messaging is optional — no setup failure). Partially
-    configured is a "fail" with a hint, because the user clearly started
-    the setup and something is missing. The ON/OFF state comes from the
-    SQLite control table (v0.7) — the user flips it by talking to Linda
-    in chat, not from Settings."""
+    """WhatsApp / Instagram auto-reply readiness. OFF is a "skip"
+    (messaging is optional — no setup failure). ON but anything
+    missing — token, target id, verify token OR app secret, even
+    all of them — is a "fail" with a hint: the user asked for
+    replies and none can go out. The ON/OFF state comes from the
+    SQLite control table (v0.7) — the user flips it by talking to
+    Linda in chat, not from Settings."""
     from .messaging import store as messaging_store
 
     if platform == "whatsapp":
@@ -238,27 +239,24 @@ def check_messaging(platform: str):
                       "Auto-reply is off — say in chat "
                       f"'watch my {pretty} messages' to turn "
                       "it on.")
+    # All four are required for a reply to actually happen: token +
+    # target id to send, verify token for Meta to deliver at all,
+    # app secret because unsigned deliveries are refused while
+    # auto-reply is on (fail closed). Enabled-but-partial is a
+    # fail — including enabled with NOTHING set, which used to
+    # report "skip / not set up" while the user believed it was on.
     missing = [name for name, v in (("token", token),
                                     (target_name, target),
-                                    ("verify token", verify)) if not v]
-    if len(missing) == 3:
-        return _check(check_id, label, "skip",
-                      "Not set up — set it up from MESSAGING_SETUP.md if you want.")
+                                    ("verify token", verify),
+                                    ("app secret", secret)) if not v]
     if missing:
         return _check(
             check_id, label, "fail",
-            f"Setup is incomplete — missing: {', '.join(missing)}.",
+            f"Auto-reply is ON but setup is incomplete — missing: "
+            f"{', '.join(missing)}. No replies will go out until "
+            f"these are added (secure box).",
             setup_hint,
         )
-    if not secret:
-        # Fail-closed (fix15): unsigned deliveries are refused while
-        # auto-reply is on, so without the app secret no reply can
-        # ever go out — that is a setup failure, not a warning.
-        return _check(
-            check_id, label, "fail",
-            "App secret not set — incoming messages are refused "
-            "until it is added (secure box), so no replies go out.",
-            setup_hint)
     detail = "Ready — incoming DMs will be answered automatically."
     return _check(check_id, label, "ok", detail)
 

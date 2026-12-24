@@ -279,6 +279,23 @@ _OTP_FOUND_RE = re.compile(r"(OTP found: )\d{4,8}")
 # GET /tasks/{id} re-sent it.
 _MAX_STORED_ARG_CHARS = 500
 
+# Stored thought / finish answer caps, same reason as the arg cap
+# above: a runaway model could put megabytes in one "thought" or
+# finish answer, and every UI poll of GET /tasks/{id} re-sent it.
+# The finish cap matches the saved-transcript cap
+# (memory.MAX_SAVED_MESSAGE_CHARS); the live observation the model
+# sees is unaffected — only the stored/display copy is cut.
+_MAX_STORED_THOUGHT_CHARS = 2000
+_MAX_STORED_RESULT_CHARS = 50000
+
+
+def _cap_display(text, limit: int) -> str:
+    text = str(text or "")
+    if len(text) > limit:
+        text = (text[:limit]
+                + f"\n… (cut for display — {len(text)} chars total)")
+    return text
+
 
 def _bound_arg_value(value):
     """Cap + OTP-redact one stored arg value, recursively."""
@@ -305,8 +322,15 @@ def _redact_step(step: dict) -> dict:
     step["args"] = _bound_arg_value(
         _redact_args(step.get("action", ""), step.get("args") or {}))
     if step.get("thought"):
-        step["thought"] = redact_otp_text(str(step["thought"]))
+        step["thought"] = _cap_display(
+            redact_otp_text(str(step["thought"])),
+            _MAX_STORED_THOUGHT_CHARS)
     step["result"] = redact_otp_text(step.get("result") or "")
+    if step.get("action") == "finish":
+        # Tool-step results are already observation-capped by the
+        # loop; the finish answer was stored whole.
+        step["result"] = _cap_display(step["result"],
+                                      _MAX_STORED_RESULT_CHARS)
     if step.get("action") == "find_otp":
         # The tool's result itself carries the code ("OTP found:
         # 482916 ...") — the model needs it in the live observation,
@@ -323,12 +347,6 @@ class TaskStore:
     def __init__(self):
         self._tasks = {}
         self._stop_requested = set()
-        # Messages sent while a task is running, per conversation:
-        # {conversation_id: [(task_id, original_message), ...]}.
-        # The original message lives only here (never in the task
-        # dict the UI polls) so a one-time code in it is not stored
-        # in the task record; it is dropped when the task starts.
-        self._pending = {}
         self._lock = threading.Lock()
 
     # Finished tasks kept in memory for the Activity/poll endpoints;
@@ -337,15 +355,13 @@ class TaskStore:
 
     def _prune_locked(self):
         finished = [tid for tid, t in self._tasks.items()
-                    if t["status"] not in ("running", "waiting_approval",
-                                           "queued")]
+                    if t["status"] not in ("running", "waiting_approval")]
         excess = len(self._tasks) - self._MAX_KEPT
         for tid in finished[:max(0, excess)]:
             del self._tasks[tid]
             self._stop_requested.discard(tid)
 
-    def create(self, message: str, conversation_id=None,
-               status: str = "running") -> str:
+    def create(self, message: str, conversation_id=None) -> str:
         task_id = uuid.uuid4().hex[:10]
         with self._lock:
             self._prune_locked()
@@ -353,8 +369,7 @@ class TaskStore:
                 "id": task_id,
                 "message": message,
                 "conversation_id": conversation_id,
-                # queued | running | waiting_approval | done | error | stopped
-                "status": status,
+                "status": "running",  # running | waiting_approval | done | error | stopped
                 "steps": [],
                 "result": None,
                 "error": None,
@@ -381,62 +396,12 @@ class TaskStore:
                            task_id, exc_info=True)
         return task_id
 
-    def active_task_id(self, conversation_id):
-        """The running/waiting task in one conversation, or None."""
-        with self._lock:
-            for tid, task in self._tasks.items():
-                if (task.get("conversation_id") == conversation_id
-                        and task["status"] in ("running",
-                                               "waiting_approval")):
-                    return tid
-        return None
-
-    def enqueue(self, task_id: str, message: str, conversation_id):
-        """Park a message sent while another task is running. It
-        starts automatically when the current task ends."""
-        with self._lock:
-            self._pending.setdefault(conversation_id, []).append(
-                (task_id, message))
-
-    def pop_next_queued(self, conversation_id):
-        """Take the oldest queued message for a conversation and mark
-        its task running. Returns (task_id, message) or None. Skips
-        entries cancelled while queued."""
-        with self._lock:
-            queue = self._pending.get(conversation_id) or []
-            while queue:
-                task_id, message = queue.pop(0)
-                task = self._tasks.get(task_id)
-                if task and task["status"] == "queued":
-                    task["status"] = "running"
-                    if not queue:
-                        self._pending.pop(conversation_id, None)
-                    return task_id, message
-            self._pending.pop(conversation_id, None)
-        return None
-
-    def queued_count(self, conversation_id) -> int:
-        with self._lock:
-            return len(self._pending.get(conversation_id) or [])
-
     def request_stop(self, task_id: str) -> bool:
         """Ask a running task to stop at the next checkpoint. Returns False
         if the task does not exist or is already finished."""
         with self._lock:
             task = self._tasks.get(task_id)
-            if not task:
-                return False
-            if task["status"] == "queued":
-                # Never started: cancel it outright and drop the
-                # parked message so it cannot run later.
-                task["status"] = "stopped"
-                task["result"] = "Task cancelled before it started."
-                queue = self._pending.get(task.get("conversation_id"))
-                if queue:
-                    self._pending[task.get("conversation_id")] = [
-                        item for item in queue if item[0] != task_id]
-                return True
-            if task["status"] not in ("running", "waiting_approval"):
+            if not task or task["status"] not in ("running", "waiting_approval"):
                 return False
             self._stop_requested.add(task_id)
             return True
@@ -468,7 +433,8 @@ class TaskStore:
                 existed = True
                 conversation_id = self._tasks[task_id].get("conversation_id")
                 self._tasks[task_id]["status"] = "stopped"
-                self._tasks[task_id]["result"] = message
+                self._tasks[task_id]["result"] = _cap_display(
+                    message, _MAX_STORED_RESULT_CHARS)
                 self._tasks[task_id]["partial"] = None
         # The stop message is what the user sees in the chat bubble —
         # save it to the transcript (v0.9: the chat survives reopening).
@@ -506,6 +472,14 @@ class TaskStore:
         ({"kind": "answer"|"thought", "text": ...} or None). The UI
         polls it and renders the reply as it is generated. Display
         only — the final reply replaces it on finish."""
+        if isinstance(partial, dict) and partial.get("text"):
+            # Same display caps as stored steps — a streamed thought
+            # or answer is polled by the UI just like a stored step.
+            limit = (_MAX_STORED_THOUGHT_CHARS
+                     if partial.get("kind") == "thought"
+                     else _MAX_STORED_RESULT_CHARS)
+            partial = {**partial,
+                       "text": _cap_display(partial["text"], limit)}
         with self._lock:
             if task_id in self._tasks:
                 self._tasks[task_id]["partial"] = partial
@@ -529,8 +503,15 @@ class TaskStore:
                 existed = True
                 conversation_id = self._tasks[task_id].get("conversation_id")
                 self._tasks[task_id]["status"] = "error" if error else "done"
-                self._tasks[task_id]["result"] = result
-                self._tasks[task_id]["error"] = error
+                # Display copy capped; the transcript save below
+                # still gets the full text (log_message caps its
+                # own saved copy at the same limit).
+                self._tasks[task_id]["result"] = (
+                    _cap_display(result, _MAX_STORED_RESULT_CHARS)
+                    if result is not None else None)
+                self._tasks[task_id]["error"] = (
+                    _cap_display(error, _MAX_STORED_RESULT_CHARS)
+                    if error is not None else None)
                 self._tasks[task_id]["partial"] = None
         # The final reply is what the user sees in the chat bubble —
         # save exactly that text to the transcript (v0.9: the chat
@@ -681,30 +662,6 @@ def run_task(task_id: str, user_message: str):
             # The task message is logged to the DB — redact any OTP code
             # the user may have typed in it.
             memory.log_task(task_id, redact_otp_text(user_message), "", "error")
-    finally:
-        _start_next_queued(task_id)
-
-
-def _start_next_queued(finished_task_id: str):
-    """Start the oldest message queued behind a finished task, in
-    the same conversation. Runs in its own thread so the finished
-    task's thread can exit."""
-    task = task_store.get(finished_task_id)
-    if not task:
-        return
-    nxt = task_store.pop_next_queued(task.get("conversation_id"))
-    if not nxt:
-        return
-    next_id, next_message = nxt
-    thread = threading.Thread(
-        target=run_task, args=(next_id, next_message), daemon=True)
-    try:
-        thread.start()
-    except Exception:  # noqa: BLE001 — never leave it queued forever
-        logger.exception("Could not start queued task %s", next_id)
-        task_store.finish(
-            next_id,
-            error="The server couldn't start that task — try again.")
 
 
 def _stop_now(task_id: str, user_message: str) -> bool:
@@ -866,10 +823,17 @@ def _run_task_inner(task_id: str, user_message: str):
                 task_store.set_partial(task_id, visible)
 
         try:
-            raw = brain.chat_stream(_trim_messages(messages),
-                                    on_text=_on_stream_text)
+            raw = brain.chat_stream(
+                _trim_messages(messages), on_text=_on_stream_text,
+                should_cancel=lambda: task_store.stop_requested(task_id))
             if not isinstance(raw, str):
                 raw = str(raw or "")
+        except brain.BrainCancelled:
+            # Stop tapped mid-reply: the stream was abandoned at the
+            # next chunk, so finish as stopped right away.
+            task_store.set_partial(task_id, None)
+            _stop_now(task_id, user_message)
+            return
         except brain.BrainError as e:
             task_store.finish(task_id, error=str(e))
             memory.log_task(task_id, log_message, "", "error")
@@ -978,6 +942,11 @@ def _run_task_inner(task_id: str, user_message: str):
             if _wait_for_browser_control(task_id, user_message,
                                          step_no, thought):
                 return
+
+        # Last checkpoint before side effects: a Stop that arrived
+        # during approval/browser-wait must not run one more tool.
+        if _stop_now(task_id, user_message):
+            return
 
         # Run the tool.
         try:
