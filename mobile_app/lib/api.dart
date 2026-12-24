@@ -218,7 +218,7 @@ class LindaTask {
 
   final String id;
   final String message;
-  final String status; // queued | running | waiting_approval | done | error | stopped
+  final String status; // running | waiting_approval | done | error | stopped
   final List<TaskStep> steps;
   final String? result;
   final String? error;
@@ -532,16 +532,48 @@ class ApiClient {
 
   /// Fetch a browser-step screenshot (PNG bytes) for the live view.
   /// Best-effort: returns null on any failure instead of throwing.
+  ///
+  /// The shot path comes from the server payload, so it is not
+  /// trusted with the API token: only relative paths and absolute
+  /// URLs on the configured server's own origin are fetched (with
+  /// the Authorization header). Anything cross-origin — another
+  /// host, scheme or port, a protocol-relative "//host/..." path,
+  /// or a URL carrying userinfo — is refused outright, so the
+  /// token can never leak to a third-party origin.
   Future<Uint8List?> fetchShot(String path) async {
     try {
-      final uri = path.startsWith('http://') || path.startsWith('https://')
-          ? Uri.parse(path)
-          : _uri(path);
-      final resp = await http
-          .get(uri, headers: _headers)
-          .timeout(const Duration(seconds: 15));
-      if (resp.statusCode != 200) return null;
-      return resp.bodyBytes;
+      final base = Uri.parse(_config.baseUrl);
+      final parsed = Uri.parse(path.trim());
+      final Uri uri;
+      if (parsed.hasScheme || parsed.hasAuthority) {
+        // Absolute (or protocol-relative) URL: same origin only.
+        final resolved = parsed.hasScheme ? parsed : base.resolveUri(parsed);
+        if ((resolved.scheme != 'http' && resolved.scheme != 'https') ||
+            resolved.userInfo.isNotEmpty ||
+            resolved.scheme != base.scheme ||
+            resolved.host.toLowerCase() != base.host.toLowerCase() ||
+            resolved.port != base.port) {
+          return null;
+        }
+        uri = resolved;
+      } else {
+        uri = _uri(path.trim());
+      }
+      // No redirect following either: a same-origin URL must not
+      // bounce the Authorization header to another origin.
+      final client = http.Client();
+      try {
+        final request = http.Request('GET', uri)
+          ..headers.addAll(_headers)
+          ..followRedirects = false;
+        final resp = await client
+            .send(request)
+            .timeout(const Duration(seconds: 15));
+        if (resp.statusCode != 200) return null;
+        return await resp.stream.toBytes().timeout(const Duration(seconds: 15));
+      } finally {
+        client.close();
+      }
     } catch (_) {
       return null;
     }
@@ -777,13 +809,11 @@ class ApiClient {
     String message, {
     int? conversationId,
     bool newConversation = false,
-    String mode = 'queue',
   }) async {
     final data = await _post('/chat', {
       'message': message,
       'conversation_id': conversationId,
       'new_conversation': newConversation,
-      'mode': mode,
     });
     final map = data as Map<String, dynamic>;
     final taskId = map['task_id'] as String?;
