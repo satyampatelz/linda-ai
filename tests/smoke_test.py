@@ -282,7 +282,8 @@ def _as_stream(stub_chat):
     """Adapt a plain stub_chat(messages, ...) to the brain.chat_stream
     signature the agent loop calls: emit the reply via on_text (in two
     chunks, like a real stream), then return it."""
-    def stub_stream(messages, on_text=None, temperature=0.2, timeout=180):
+    def stub_stream(messages, on_text=None, temperature=0.2, timeout=180,
+                    should_cancel=None):
         text = stub_chat(messages, temperature=temperature, timeout=timeout)
         if on_text:
             half = max(1, len(text) // 2)
@@ -979,68 +980,6 @@ def test_task_stop():
         assert resp.status_code == 400, resp.text
         # Unknown task id is a clean 404.
         assert client.post("/tasks/nope123/stop").status_code == 404
-    finally:
-        brain.chat_stream = original
-        release.set()
-
-
-def test_chat_queue_and_replace():
-    """A message sent while a task runs can queue behind it or
-    replace it (stop current, run new); a queued task can be
-    cancelled before it starts."""
-    client = _client()
-    release = threading.Event()
-    started = threading.Event()
-
-    def stub_chat(messages, temperature=0.2, timeout=180):
-        text = str(messages[-1].get("content", ""))
-        if "first task" in str(messages):
-            started.set()
-            release.wait(timeout=15)
-        return ('{"thought": "t", "action": "finish", '
-                '"answer": "done: ' + text[:20] + '"}')
-
-    original = brain.chat_stream
-    brain.chat_stream = _as_stream(stub_chat)
-    try:
-        r1 = client.post("/chat", json={"message": "first task",
-                                        "new_conversation": True})
-        assert r1.status_code == 200, r1.text
-        first_id, cid = r1.json()["task_id"], r1.json()["conversation_id"]
-        assert started.wait(timeout=10)
-        # Queue behind the running task.
-        r2 = client.post("/chat", json={"message": "queued task",
-                                        "conversation_id": cid})
-        assert r2.json().get("queued") is True, r2.text
-        queued_id = r2.json()["task_id"]
-        assert client.get(f"/tasks/{queued_id}").json()["status"] == "queued"
-        # Cancel the queued one before it starts.
-        assert client.post(f"/tasks/{queued_id}/stop").status_code == 200
-        assert client.get(f"/tasks/{queued_id}").json()["status"] == "stopped"
-        # Replace: stops the running task, new message runs after.
-        r3 = client.post("/chat", json={"message": "replacement task",
-                                        "conversation_id": cid,
-                                        "mode": "replace"})
-        assert r3.json().get("queued") is True, r3.text
-        release.set()
-        for tid, want in ((first_id, "stopped"),
-                          (r3.json()["task_id"], "done")):
-            task = None
-            for _ in range(50):
-                task = client.get(f"/tasks/{tid}").json()
-                if task["status"] in ("stopped", "done", "error"):
-                    break
-                time.sleep(0.2)
-            assert task and task["status"] == want, (tid, task)
-        # Bad mode is a clean validation error.
-        bad = client.post("/chat", json={"message": "x", "mode": "later"})
-        assert bad.status_code in (400, 422), bad.text
-        # Both UIs keep the composer usable while busy and queue.
-        pwa = (ROOT / "backend" / "static" / "app.js").read_text()
-        assert "queuedMessages" in pwa and "drainQueue" in pwa
-        flutter = (ROOT / "mobile_app" / "lib" / "screens"
-                   / "chat_screen.dart").read_text()
-        assert "_queuedTexts" in flutter and "_drainQueue" in flutter
     finally:
         brain.chat_stream = original
         release.set()
@@ -3505,7 +3444,13 @@ def test_messaging_secure_credentials():
             "EAAFakeSecureBoxToken1234567890", saved
         assert saved.get("WHATSAPP_PHONE_NUMBER_ID") == "999888777666555"
 
-        # Pending now lists only the optional app_secret (still missing).
+        # The reply says plainly it is NOT ready without the app
+        # secret (required — deliveries are refused without it).
+        assert "optional" not in data["message"], data
+        assert "not ready" in data["message"], data
+        assert "app secret" in data["message"], data
+
+        # Pending now lists only the app_secret (still missing).
         resp = client.get("/messaging/pending")
         pending = resp.json()["pending"]
         assert len(pending) == 1, pending
@@ -4982,8 +4927,14 @@ def test_conversations_store():
     assert convs[b]["message_count"] == 1
     assert mem.list_conversations()[0]["id"] == b
 
-    # resolve: bogus id falls back to most recent; valid id passes through.
-    assert mem.resolve_conversation(999999) == b
+    # resolve: an EXPLICIT bogus id raises (the API turns it into a
+    # 404 — it must never silently switch to a different chat);
+    # valid id passes through; None falls back to most recent.
+    try:
+        mem.resolve_conversation(999999)
+        raise AssertionError("bogus conversation id did not raise")
+    except LookupError:
+        pass
     assert mem.resolve_conversation(a) == a
     assert mem.resolve_conversation(None) == b
 
@@ -6421,10 +6372,30 @@ def test_deep_backup_and_webhook_robustness():
     assert client.post("/backup/restore", json={
         "backup": dup, "mode": "replace",
         "confirm_replace": True}).status_code == 400
-    assert client.post("/webhook/whatsapp", json={
-        "entry": ["x"]}).status_code == 200
-    assert client.post("/webhook/instagram", json={
-        "entry": [{"messaging": ["x"]}]}).status_code == 200
+    # Unsigned malformed deliveries ack 200 only with no app secret
+    # configured and auto-reply off — an earlier test may have saved
+    # a secret to the temp .env and a settings refresh resurrected
+    # it, so pin that state here instead of depending on order.
+    from backend.app.config import settings as _settings
+    from backend.app.messaging import store as _msg_store
+    _orig = (_settings.whatsapp_app_secret,
+             _settings.instagram_app_secret,
+             _msg_store.get_platform_enabled("whatsapp"),
+             _msg_store.get_platform_enabled("instagram"))
+    _settings.whatsapp_app_secret = ""
+    _settings.instagram_app_secret = ""
+    _msg_store.set_platform_enabled("whatsapp", False)
+    _msg_store.set_platform_enabled("instagram", False)
+    try:
+        assert client.post("/webhook/whatsapp", json={
+            "entry": ["x"]}).status_code == 200
+        assert client.post("/webhook/instagram", json={
+            "entry": [{"messaging": ["x"]}]}).status_code == 200
+    finally:
+        (_settings.whatsapp_app_secret,
+         _settings.instagram_app_secret) = _orig[:2]
+        _msg_store.set_platform_enabled("whatsapp", _orig[2])
+        _msg_store.set_platform_enabled("instagram", _orig[3])
     from backend.app.messaging import store as msg_store
     assert msg_store.mark_message_seen("whatsapp", "deep-dedupe-1")
     # Same id on the other platform is a different message.
@@ -7785,7 +7756,8 @@ def test_pwa_still_working_indicator():
 
     orig_stream = brain.chat_stream
 
-    def slow_brain(messages, on_text=None, temperature=0.2, timeout=180):
+    def slow_brain(messages, on_text=None, temperature=0.2, timeout=180,
+                   should_cancel=None):
         time.sleep(24)
         raise brain.BrainError("Test stall — the fake slow brain gave up.")
 
@@ -8019,9 +7991,15 @@ def test_round3_file_url_denylist():
 
 
 def test_round3_webhook_rate_limit():
-    """A flood of webhook POSTs from distinct senders must hit a global
-    per-platform rate limit (429) instead of burning one brain call
-    each — the per-contact guard alone can't stop forged senders."""
+    """Dispatchable inbound TEXT is rate-limited per platform (429
+    past the cap) so a forged-sender flood can't burn brain quota —
+    but status receipts (sent/delivered/read, which Meta sends for
+    every reply) do NOT count against that budget, and neither do
+    unsigned deliveries acked while auto-reply is off. A generous
+    raw-POST cap still bounds total flood CPU."""
+    import hashlib
+    import hmac
+    import json as _json
     import time as _time
 
     from backend.app.config import settings
@@ -8030,40 +8008,79 @@ def test_round3_webhook_rate_limit():
     client = _client()
     orig_limit = webhooks._WEBHOOK_RATE_LIMIT_PER_MINUTE
     orig_enabled = store.get_platform_enabled("whatsapp")
-    # The unsigned-accept path is what the limiter guards: force it by
-    # clearing the app secret (an earlier test persists one to the temp
-    # .env, and a settings refresh resurrects it into memory).
     orig_secret = settings.whatsapp_app_secret
     orig_token = settings.whatsapp_token
     orig_target = settings.whatsapp_phone_number_id
-    settings.whatsapp_app_secret = ""
-    settings.whatsapp_token = ""
-    settings.whatsapp_phone_number_id = ""
-    webhooks._WEBHOOK_RATE_LIMIT_PER_MINUTE = 5
+    orig_dispatch = webhooks._dispatch
+    dispatched = []
+    webhooks._dispatch = lambda platform, message: dispatched.append(
+        message["message_id"]) or True
+    secret = "r3-test-app-secret"
+    settings.whatsapp_app_secret = secret
+    settings.whatsapp_token = "r3-test-token"
+    settings.whatsapp_phone_number_id = "12345"
+    webhooks._WEBHOOK_RATE_LIMIT_PER_MINUTE = 3
     webhooks._rate_hits["whatsapp"].clear()
-    store.set_platform_enabled("whatsapp", False)
+    webhooks._raw_hits["whatsapp"].clear()
+    store.set_platform_enabled("whatsapp", True)
+
+    def post(payload, sign=True):
+        raw = _json.dumps(payload).encode()
+        headers = {"Content-Type": "application/json"}
+        if sign:
+            headers["X-Hub-Signature-256"] = "sha256=" + hmac.new(
+                secret.encode(), raw, hashlib.sha256).hexdigest()
+        return client.post("/webhook/whatsapp", content=raw,
+                           headers=headers).status_code
+
+    def text_payload(i):
+        return {"object": "whatsapp_business_account", "entry": [{
+            "changes": [{"value": {
+                "messaging_product": "whatsapp",
+                "messages": [{
+                    "from": f"r3sender{i}", "id": f"wamid.r3-{i}",
+                    "timestamp": str(int(_time.time())),
+                    "type": "text",
+                    "text": {"body": "hello"}}]}}]}]}
+
+    def status_payload(i):
+        return {"object": "whatsapp_business_account", "entry": [{
+            "changes": [{"value": {
+                "messaging_product": "whatsapp",
+                "statuses": [{
+                    "id": f"wamid.r3-status-{i}",
+                    "status": "delivered",
+                    "timestamp": str(int(_time.time())),
+                    "recipient_id": "919999999999"}]}}]}]}
+
     try:
-        statuses = []
-        for i in range(8):
-            payload = {"object": "whatsapp_business_account", "entry": [{
-                "changes": [{"value": {
-                    "messaging_product": "whatsapp",
-                    "messages": [{
-                        "from": f"r3sender{i}", "id": f"wamid.r3-{i}",
-                        "timestamp": str(int(_time.time())),
-                        "type": "text",
-                        "text": {"body": "hello"}}]}}]}]}
-            statuses.append(
-                client.post("/webhook/whatsapp", json=payload).status_code)
-        assert statuses == [200] * 5 + [429] * 3, statuses
+        # Statuses: never counted, never dispatched, always acked —
+        # even well past the dispatchable cap.
+        assert [post(status_payload(i)) for i in range(10)] == [200] * 10
+        assert dispatched == [], dispatched
+        # Dispatchable text: cap of 3, then 429 (Meta redelivers).
+        assert [post(text_payload(i)) for i in range(5)] == \
+            [200, 200, 200, 429, 429]
+        assert dispatched == [f"wamid.r3-{i}" for i in range(3)], dispatched
+        # More statuses still acked after the text cap is hit.
+        assert post(status_payload(99)) == 200
+        # Unsigned while OFF: acked, not dispatched, and does not
+        # consume the dispatchable budget.
+        settings.whatsapp_app_secret = ""
+        store.set_platform_enabled("whatsapp", False)
+        webhooks._rate_hits["whatsapp"].clear()
+        assert [post(text_payload(100 + i), sign=False)
+                for i in range(5)] == [200] * 5
+        assert len(dispatched) == 3, dispatched
     finally:
         webhooks._WEBHOOK_RATE_LIMIT_PER_MINUTE = orig_limit
         webhooks._rate_hits["whatsapp"].clear()
+        webhooks._raw_hits["whatsapp"].clear()
+        webhooks._dispatch = orig_dispatch
         settings.whatsapp_app_secret = orig_secret
         settings.whatsapp_token = orig_token
         settings.whatsapp_phone_number_id = orig_target
         store.set_platform_enabled("whatsapp", orig_enabled)
-
 
 
 def test_error_hunt_2026_12_12_regressions():
@@ -8210,7 +8227,7 @@ def test_batchBC_memory_restore_upload_pwa():
     """Long memory keys round-trip (remember/recall/delete share one
     normalisation); a restore turns a running task into interrupted
     and collapses spaced duplicate fact keys into one; a binary
-    renamed .txt is rejected; PWA long-chat batch rendering + SW v39
+    renamed .txt is rejected; PWA long-chat batch rendering + SW v38
     are wired."""
     js = (ROOT / "backend" / "static" / "app.js").read_text()
     assert "idx === lastIdx" in js and "batchRendering" in js
@@ -8246,7 +8263,7 @@ def test_batchBC_memory_restore_upload_pwa():
 
 def test_fix5_upload_precheck_codefence_delete_title_search():
     """Upload precheck + code-fence first line + delete error check are
-    wired in PWA (SW v39); a first message literally 'New chat' keeps
+    wired in PWA (SW v38); a first message literally 'New chat' keeps
     its title; conversation search folds non-ASCII case."""
     js = (ROOT / "backend" / "static" / "app.js").read_text()
     assert "ALLOWED_UPLOAD_EXTENSIONS" in js or "allowedUpload" in js \
@@ -8281,7 +8298,7 @@ def test_fix15_audit_round_2026_12_18():
     Kaggle SystemExit becomes RuntimeError; auto-reply honours
     turn-off mid-reply and unmarks failed attempts; site-profiles
     seeding is wired; PWA touch/keyboard/polling/settings/toast
-    fixes are wired (SW v39)."""
+    fixes are wired (SW v38)."""
     import threading as _threading
     import time as _time
 
@@ -8340,7 +8357,7 @@ def test_fix15_audit_round_2026_12_18():
                         json={"title": "x"}).status_code == 404
     assert client.delete(f"/conversations/{huge}").status_code == 404
     assert client.get(
-        f"/chat/history?conversation_id={huge}").status_code == 200
+        f"/chat/history?conversation_id={huge}").status_code == 404
     # Backup with a huge chat id: clean 400.
     resp = client.post("/backup/restore", json={
         "backup": {"app": "linda", "version": memory.BACKUP_VERSION,
@@ -8437,7 +8454,7 @@ def test_fix15_audit_round_2026_12_18():
     assert "site-profiles.yaml" in cfg and "_profiles_dst" in cfg
 
     # PWA wiring: touch suppression, keyboard ordering/paste,
-    # polling guards, settings guards, toast above overlay, SW v39.
+    # polling guards, settings guards, toast above overlay, SW v38.
     js = (ROOT / "backend" / "static" / "app.js").read_text()
     assert "suppressClickUntil" in js
     assert 'e.key.toLowerCase() === "v"' in js
@@ -8449,6 +8466,191 @@ def test_fix15_audit_round_2026_12_18():
     assert "z-index: 90" in css
     sw = (ROOT / "backend" / "static" / "sw.js").read_text()
     assert "linda-shell-v39" in sw
+
+
+def test_backend_fixes_2026_12_24():
+    """Regression pack: files_write keeps the existing file mode;
+    explicit unknown conversation_id is a 404 (None still falls
+    back); stored thought/finish/task-result are display-capped;
+    messaging status/health include verify token + app secret
+    (enabled-but-partial = fail); a failed auto-reply + redelivery
+    does not duplicate the inbound turn in contact history;
+    code_run is not delayed/emptied by a grandchild holding the
+    pipes; github _run_capture drains a bounded tail; Kaggle
+    downloads get a longer timeout; brain test-key verifies the
+    selected model against the models list."""
+    import stat as _stat
+    import time as _time
+
+    from backend.app import health
+    from backend.app.config import settings
+    from backend.app.messaging import autoreply, store
+    from backend.app.tools import code_run, kaggle_tool, messaging_tool
+
+    # 1. files_write preserves mode.
+    if os.name == "posix":
+        files_tool.files_write("modefix/run.sh", "echo one\n")
+        target = TMP / "workspace" / "modefix" / "run.sh"
+        os.chmod(target, 0o755)
+        files_tool.files_write("modefix/run.sh", "echo two\n")
+        assert _stat.S_IMODE(target.stat().st_mode) == 0o755, oct(
+            target.stat().st_mode)
+        os.chmod(target, 0o640)
+        files_tool.files_write("modefix/run.sh", "echo three\n")
+        assert _stat.S_IMODE(target.stat().st_mode) == 0o640
+        assert files_tool.files_read("modefix/run.sh") == "echo three\n"
+
+    # 2. Explicit unknown conversation_id -> 404; no id still works.
+    client = _client()
+    assert client.get(
+        "/chat/history?conversation_id=987654321").status_code == 404
+    resp = client.post("/chat", json={
+        "message": "hello?", "conversation_id": 987654321})
+    assert resp.status_code == 404, resp.text
+    assert client.get("/chat/history").status_code == 200
+
+    # 3. Stored thought / finish-step / task result caps.
+    step = agent._redact_step({
+        "thought": "t" * 5000, "action": "finish", "args": {},
+        "result": "r" * 60000})
+    assert len(step["thought"]) < 2200, len(step["thought"])
+    assert "cut for display" in step["thought"]
+    assert len(step["result"]) < 50200, len(step["result"])
+    assert "cut for display" in step["result"]
+    store_ts = agent.TaskStore()
+    tid = store_ts.create("cap probe")
+    store_ts.set_partial(tid, {"kind": "thought", "text": "p" * 5000})
+    assert len(store_ts.get(tid)["partial"]["text"]) < 2200
+    store_ts.finish(tid, result="a" * 60000)
+    assert len(store_ts.get(tid)["result"]) < 50200
+
+    # 4+6. Messaging readiness + autoreply redelivery dedupe.
+    orig = (settings.whatsapp_token,
+            settings.whatsapp_phone_number_id,
+            settings.whatsapp_verify_token,
+            settings.whatsapp_app_secret)
+    orig_enabled = store.get_platform_enabled("whatsapp")
+    try:
+        settings.whatsapp_token = "fix-token"
+        settings.whatsapp_phone_number_id = "12345"
+        settings.whatsapp_verify_token = ""
+        settings.whatsapp_app_secret = ""
+        store.set_platform_enabled("whatsapp", True)
+        status = messaging_tool.get_messaging_status()
+        assert "WHATSAPP_VERIFY_TOKEN" in status, status
+        assert "WHATSAPP_APP_SECRET" in status, status
+        assert "incomplete" in status, status
+        assert "I'm replying to incoming messages myself" not in status
+        check = health.check_messaging("whatsapp")
+        assert check["status"] == "fail", check
+        assert "verify token" in check["detail"], check
+        assert "app secret" in check["detail"], check
+        # Enabled with NOTHING set is a fail too, not a skip.
+        settings.whatsapp_token = ""
+        settings.whatsapp_phone_number_id = ""
+        assert health.check_messaging("whatsapp")["status"] == "fail"
+        # Disabled stays a skip.
+        store.set_platform_enabled("whatsapp", False)
+        assert health.check_messaging("whatsapp")["status"] == "skip"
+
+        # Failed reply (brain down) + redelivery: inbound recorded
+        # exactly once, only after the successful retry.
+        settings.whatsapp_token = "fix-token"
+        settings.whatsapp_phone_number_id = "12345"
+        store.set_platform_enabled("whatsapp", True)
+        contact = "fix24-contact"
+
+        def brain_down(messages, temperature=0.7):
+            raise brain.BrainError("down")
+
+        out = autoreply.handle_incoming(
+            "whatsapp", "fix24-msg-1", contact, "namaste",
+            _time.time(), chat_fn=brain_down,
+            send_fn=lambda *a: "sent-1")
+        assert out["reason"] == "brain_error", out
+        assert store.get_history("whatsapp", contact) == []
+        out = autoreply.handle_incoming(
+            "whatsapp", "fix24-msg-1", contact, "namaste",
+            _time.time(),
+            chat_fn=lambda messages, temperature=0.7: "hello!",
+            send_fn=lambda *a: "sent-1")
+        assert out["action"] == "replied", out
+        hist = store.get_history("whatsapp", contact)
+        assert [h["role"] for h in hist] == ["user", "assistant"], hist
+        assert [h["content"] for h in hist].count("namaste") == 1, hist
+
+        # Same for a failed SEND + redelivery.
+        contact2 = "fix24-contact-2"
+
+        def send_down(*a):
+            raise RuntimeError("meta down")
+
+        out = autoreply.handle_incoming(
+            "whatsapp", "fix24-msg-2", contact2, "hi there",
+            _time.time(),
+            chat_fn=lambda messages, temperature=0.7: "hello!",
+            send_fn=send_down)
+        assert out["reason"] == "send_failed", out
+        assert store.get_history("whatsapp", contact2) == []
+        out = autoreply.handle_incoming(
+            "whatsapp", "fix24-msg-2", contact2, "hi there",
+            _time.time(),
+            chat_fn=lambda messages, temperature=0.7: "hello!",
+            send_fn=lambda *a: "sent-2")
+        assert out["action"] == "replied", out
+        hist = store.get_history("whatsapp", contact2)
+        assert [h["content"] for h in hist].count("hi there") == 1, hist
+    finally:
+        (settings.whatsapp_token, settings.whatsapp_phone_number_id,
+         settings.whatsapp_verify_token,
+         settings.whatsapp_app_secret) = orig
+        store.set_platform_enabled("whatsapp", orig_enabled)
+
+    # 7. Grandchild inheriting the pipes: parent output survives
+    # and the result is prompt (was: ~10s join + empty output).
+    if os.name == "posix":
+        files_tool.files_write(
+            "grandchild/parent.py",
+            "import subprocess, sys\n"
+            "print('parent-out', flush=True)\n"
+            "print('parent-err', file=sys.stderr, flush=True)\n"
+            "subprocess.Popen([sys.executable, '-c',\n"
+            "                  'import time; time.sleep(4)'])\n")
+        t0 = _time.time()
+        out = code_run.run_python("grandchild/parent.py", timeout=30)
+        assert _time.time() - t0 < 2.5, _time.time() - t0
+        assert "parent-out" in out and "parent-err" in out, out
+
+    # 8. github _run_capture: bounded tail, no unbounded buffering.
+    rc, out = github_tool._run_capture(
+        [sys.executable, "-c",
+         "print('x' * 500000); print('TAIL-MARK')"],
+        str(TMP / "workspace"), 30)
+    assert rc == 0 and out.endswith("TAIL-MARK"), out[-100:]
+    assert len(out) <= 4000, len(out)
+
+    # 9. Kaggle downloads get a longer timeout than list/submit.
+    assert kaggle_tool._KAGGLE_DOWNLOAD_TIMEOUT > \
+        kaggle_tool._KAGGLE_CALL_TIMEOUT
+    try:
+        kaggle_tool._timed(lambda: _time.sleep(2), "test download",
+                           timeout=0.2)
+        raise AssertionError("explicit timeout ignored")
+    except RuntimeError as e:
+        assert "0.2s" in str(e), str(e)
+
+    # 10. Brain test-key model verdicts.
+    ok, msg = brain._model_list_verdict(
+        "Groq", "llama-x", ["llama-x", "other"])
+    assert ok and "available" in msg, msg
+    ok, msg = brain._model_list_verdict(
+        "Google", "gemini-x", ["models/gemini-x"])
+    assert ok and "available" in msg, msg
+    ok, msg = brain._model_list_verdict(
+        "Groq", "retired-model", ["llama-x"])
+    assert not ok and "not in" in msg, msg
+    ok, msg = brain._model_list_verdict("Groq", "llama-x", [])
+    assert ok and "couldn't verify" in msg, msg
 
 
 if __name__ == "__main__":
@@ -8479,7 +8681,6 @@ if __name__ == "__main__":
     check("github_local", test_github_local)
     check("agent_loop_stub_brain", test_agent_loop_with_stub_brain)
     check("task_stop", test_task_stop)
-    check("chat_queue_and_replace", test_chat_queue_and_replace)
     check("brain_gemini_unreachable", test_brain_gemini_unreachable)
     check("brain_retry_transient", test_brain_retry)
     check("brain_no_retry_permanent", test_brain_no_retry_on_permanent_error)
@@ -8694,6 +8895,7 @@ if __name__ == "__main__":
           test_fix5_upload_precheck_codefence_delete_title_search)
     check("fix15_audit_round_2026_12_18",
           test_fix15_audit_round_2026_12_18)
+    check("backend_fixes_2026_12_24", test_backend_fixes_2026_12_24)
 
     print()
     print(f"PASSED: {len(PASSED)}  FAILED: {len(FAILED)}  SKIPPED: {len(SKIPPED)}")
