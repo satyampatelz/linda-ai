@@ -119,6 +119,7 @@
   var newChatBtn2 = document.getElementById("newChatBtn2");
 
   var toastEl = document.getElementById("toast");
+  var replyAnnouncer = document.getElementById("replyAnnouncer");
   var toastTimer = null;
 
   // ---- Server API token (cloud servers only) ----
@@ -128,27 +129,65 @@
   // this does nothing at all — no prompt, no header.
   var TOKEN_KEY = "linda_api_token";
   var tokenAsked = false;
+  var tokenPromptPromise = null; // shared by concurrent 401s (below)
   function getToken() { try { return localStorage.getItem(TOKEN_KEY) || ""; } catch (e) { return ""; } }
   function setToken(t) { try { localStorage.setItem(TOKEN_KEY, t || ""); } catch (e) {} }
 
-  function apiFetch(url, options) {
+  // The token is for THIS server only. A URL the server hands us
+  // (e.g. a browser-step screenshot) could point anywhere, and the
+  // Authorization header must never ride along cross-origin.
+  function isSameOriginUrl(url) {
+    try {
+      return new URL(url, window.location.href).origin ===
+        window.location.origin;
+    } catch (e) { return false; }
+  }
+
+  function promptForToken() {
+    if (tokenPromptPromise) return tokenPromptPromise; // join, don't re-ask
+    if (tokenAsked) return Promise.resolve(""); // one prompt max per page load
+    tokenAsked = true;
+    var p = new Promise(function (resolve) {
+      var t = window.prompt("This server needs an API token (set as API_TOKEN in the server's .env). Enter the token:");
+      if (t && t.trim()) {
+        setToken(t.trim());
+        resolve(t.trim());
+      } else {
+        resolve("");
+      }
+    });
+    tokenPromptPromise = p;
+    // Clear once settled: a LATER 401 (wrong token) must neither
+    // prompt again nor retry with the same token. Concurrent 401s
+    // arriving after this still retry via the token-changed check
+    // in apiFetch.
+    p.then(function () {
+      if (tokenPromptPromise === p) tokenPromptPromise = null;
+    });
+    return p;
+  }
+
+  function apiFetch(url, options, retried) {
     options = options || {};
     var headers = {};
     var k;
     for (k in options.headers) headers[k] = options.headers[k];
-    var token = getToken();
+    var token = isSameOriginUrl(url) ? getToken() : "";
     if (token) headers["Authorization"] = "Bearer " + token;
+    else delete headers["Authorization"]; // never leak it cross-origin
     options.headers = headers;
     return fetch(url, options).then(function (resp) {
-      if (resp.status === 401 && !tokenAsked) {
-        tokenAsked = true; // one prompt max per page load
-        var t = window.prompt("This server needs an API token (set as API_TOKEN in the server's .env). Enter the token:");
-        if (t && t.trim()) {
-          setToken(t.trim());
-          return apiFetch(url, options); // retry once with the new token
-        }
+      if (resp.status !== 401 || retried || !isSameOriginUrl(url)) {
+        return resp;
       }
-      return resp;
+      // Another in-flight request may already have prompted and
+      // stored a token while this one was out — retry once with it
+      // instead of returning the 401 (or prompting a second time).
+      var current = getToken();
+      if (current && current !== token) return apiFetch(url, options, true);
+      return promptForToken().then(function (t) {
+        return t ? apiFetch(url, options, true) : resp; // retry once
+      });
     });
   }
 
@@ -159,10 +198,6 @@
   // was cleared from the composer, then silently dropped).
   var sending = false;
   function taskBusy() { return !!(currentTaskId || sending); }
-  // Messages typed while a task runs: shown in the chat at once,
-  // sent one by one as each task ends. Stop still stops the
-  // running task; the queued message then starts right away.
-  var queuedMessages = [];
   var taskStartedAt = 0; // when the current task was sent (for the
   // "still working" line — a long first reply shows nothing new, and
   // a frozen spinner alone looks like the app died)
@@ -179,6 +214,9 @@
   var healthSettledOk = false;
   var currentConversationId = null; // side chat currently open
   var chatHistoryGen = 0; // guards the history race (see loadChatHistory)
+  var historyLoading = false; // open chat's history fetch in flight
+  var historyLoadFailed = false; // ...or failed: send/edit blocked
+  // until it loads (see loadChatHistory)
   var conversations = []; // all side chats, most recently active first
   var lastUserText = ""; // last message the user sent (for the retry button)
   var chatSearchQuery = ""; // chats-modal search text ("" = show all)
@@ -221,6 +259,18 @@
     toastTimer = setTimeout(function () {
       toastEl.classList.add("hidden");
     }, 3500);
+  }
+
+  // Screen-reader announcer for final replies: the agent bubble
+  // updates in place, which assistive tech does not announce on
+  // its own. Clear first, then set on a tick, so a reply identical
+  // to the previous one is still announced.
+  function announceReply(text) {
+    if (!replyAnnouncer || !text) return;
+    replyAnnouncer.textContent = "";
+    setTimeout(function () {
+      replyAnnouncer.textContent = "Linda: " + text;
+    }, 50);
   }
 
   // ---- Dark mode (Settings toggle, browser-only, default light) ----
@@ -638,6 +688,7 @@
       showToast("Wait for the current task to finish, or stop it first.", true);
       return;
     }
+    if (historyBlocked()) { warnHistoryBlocked(); return; }
     var idx = parseInt(msgEl.dataset.msgIndex, 10);
     if (isNaN(idx)) return;
     var text = bubbleEl.dataset.copyText || bubbleEl.innerText || "";
@@ -663,6 +714,7 @@
 
   function submitEdit(text) {
     if (sending) return; // double-submit: one truncate + resend only
+    if (historyBlocked()) { warnHistoryBlocked(); return; }
     var keep = editingMsg.keep;
     var convId = currentConversationId;
     if (!convId) {
@@ -687,7 +739,16 @@
         clearChatBubbles();
         return loadChatHistory(convId);
       })
-      .then(function () { sending = false; sendMessage(text); })
+      .then(function () {
+        sending = false;
+        if (!sendMessage(text)) {
+          // The history reload failed after the truncate — put the
+          // edited text back in the composer so it isn't lost.
+          // Retry loading history above, then send it normally.
+          inputEl.value = text;
+          autosizeComposer();
+        }
+      })
       .catch(function () {
         // Truncate failed (endpoint missing or server down) — do NOT
         // re-send; the edited text stays in the composer.
@@ -1218,8 +1279,26 @@
   // in the modal — programmatic .value sets fire no events, so they
   // never bump it.
   var settingsEditGen = 0;
+  // Save/Test stay disabled until a loadSettings fetch has
+  // SUCCEEDED: before that the form holds HTML defaults (or stale
+  // values from a previous open), and saving/testing against them
+  // could overwrite the real server settings or test the wrong
+  // provider. A failed load keeps them disabled — close and reopen
+  // Settings to retry (the API-token field still saves on change,
+  // so a wrong token can be fixed from here).
+  var settingsReady = false;
+  var settingsLoadGen = 0; // a superseded load must not re-enable
+  var settingsSaving = false;
+  var providerTesting = false;
+  function syncSettingsButtons() {
+    settingsSave.disabled = !settingsReady || settingsSaving;
+    testProviderBtn.disabled = !settingsReady || providerTesting;
+  }
 
   function loadSettings() {
+    var gen = ++settingsLoadGen;
+    settingsReady = false;
+    syncSettingsButtons();
     settingsMsg.classList.add("hidden");
     resetKeyField();
     setApiToken.value = getToken();
@@ -1235,7 +1314,10 @@
         return r.json();
       })
       .then(function (s) {
+        if (gen !== settingsLoadGen) return; // reopened meanwhile
         lastSettings = s;
+        settingsReady = true;
+        syncSettingsButtons();
         if (settingsDirty) return; // user already edited — keep their values
         if (setProvider) setProvider.value = s.provider || "gemini";
         updateProviderFields();
@@ -1244,7 +1326,11 @@
         setMaxSteps.value = s.max_agent_steps || 15;
       })
       .catch(function () {
-        settingsMsg.textContent = "Couldn't load Settings — is the server running?";
+        if (gen !== settingsLoadGen) return; // reopened meanwhile
+        // Save/Test stay disabled (settingsReady is false): the
+        // form still holds defaults, and saving them could
+        // overwrite the real settings. Reopen Settings to retry.
+        settingsMsg.textContent = "Couldn't load Settings — is the server running? Close and reopen Settings to try again.";
         settingsMsg.className = "form-msg error";
       });
   }
@@ -1416,7 +1502,10 @@
   function loadConnections() {
     if (!connectionsList) return;
     apiFetch("/connections")
-      .then(function (r) { return r.json(); })
+      .then(function (r) {
+        if (!r.ok) throw new Error("connections " + r.status);
+        return r.json();
+      })
       .then(function (d) {
         connData = (d && d.connections) || [];
         renderConnections();
@@ -1491,6 +1580,7 @@
       del.type = "button";
       del.className = "btn btn-memory-delete";
       del.textContent = "Delete";
+      del.setAttribute("aria-label", 'Delete memory "' + fact.key + '"');
       del.addEventListener("click", function () { deleteMemory(fact.key); });
       row.appendChild(del);
       memoryList.appendChild(row);
@@ -1501,7 +1591,10 @@
     if (!memoryList) return;
     memoryList.innerHTML = '<p class="steps-empty">Loading…</p>';
     apiFetch("/memory")
-      .then(function (r) { return r.json(); })
+      .then(function (r) {
+        if (!r.ok) throw new Error("memory " + r.status);
+        return r.json();
+      })
       .then(function (d) { renderMemories((d && d.memories) || []); })
       .catch(function () {
         memoryList.innerHTML =
@@ -1558,6 +1651,7 @@
   }
 
   function saveSettings() {
+    if (!settingsReady || settingsSaving) return; // see loadSettings
     // Server API token lives in this browser only — never sent to /settings.
     setToken(setApiToken.value.trim());
     var provider = (setProvider && setProvider.value) || "gemini";
@@ -1587,7 +1681,8 @@
     // they Save again to apply them.
     var genAtSave = settingsEditGen;
 
-    settingsSave.disabled = true;
+    settingsSaving = true;
+    syncSettingsButtons();
     settingsSave.textContent = "Saving…";
     apiFetch("/settings", {
       method: "POST",
@@ -1613,7 +1708,12 @@
         // closing resets the key field, which would wipe a key the
         // user typed while the save was in flight.
         if (settingsEditGen === genAtSave) {
-          setTimeout(function () { closeModal(settingsModal); }, 900);
+          setTimeout(function () {
+            // Re-check at fire time: an edit made in the 900ms
+            // window must not be closed over (closing resets the
+            // key field and would wipe what was just typed).
+            if (settingsEditGen === genAtSave) closeModal(settingsModal);
+          }, 900);
         }
       })
       .catch(function (err) {
@@ -1621,7 +1721,8 @@
         settingsMsg.className = "form-msg error";
       })
       .finally(function () {
-        settingsSave.disabled = false;
+        settingsSaving = false;
+        syncSettingsButtons();
         settingsSave.textContent = "Save settings";
       });
   }
@@ -1656,14 +1757,23 @@
     closeModal(settingsModal);
   });
   settingsSave.addEventListener("click", saveSettings);
+  // The API token lives in this browser only, so it saves as soon
+  // as the field changes — even while Save is disabled because
+  // Settings failed to load (a wrong token is the likeliest cause,
+  // and this is how it gets fixed).
+  if (setApiToken) setApiToken.addEventListener("change", function () {
+    setToken(setApiToken.value.trim());
+  });
 
   // "Test key": one tiny call with the SAVED key of the selected
   // provider (server-side), so the user knows the key works before
   // starting a task. The result shows inline under the button —
   // green when the provider accepts the key.
   function testProviderKey() {
+    if (!settingsReady || providerTesting) return; // see loadSettings
     var provider = (setProvider && setProvider.value) || "gemini";
-    testProviderBtn.disabled = true;
+    providerTesting = true;
+    syncSettingsButtons();
     testProviderBtn.textContent = "Testing…";
     testProviderMsg.classList.add("hidden");
     apiFetch("/settings/test-provider", {
@@ -1686,7 +1796,8 @@
         testProviderMsg.className = "field-hint test-key-msg error";
       })
       .finally(function () {
-        testProviderBtn.disabled = false;
+        providerTesting = false;
+        syncSettingsButtons();
         testProviderBtn.textContent = "Test key";
       });
   }
@@ -1852,8 +1963,8 @@
         if (!sendMessage("I attached " + name + " — please read it: " + path)) {
           // A task started while the file uploaded — say so instead
           // of silently dropping the attachment message.
-          showToast("Uploaded " + name + ", but a task is running — " +
-            "send a message about it when the task finishes.", true);
+          showToast("Uploaded " + name + ", but it couldn't be sent " +
+            "yet — send a message about it when the chat is ready.", true);
         }
       })
       .catch(function (err) {
@@ -1994,7 +2105,10 @@
     var detailed = apiFetch("/health/detailed")
       .then(function (r) { return r.json(); });
     var conns = apiFetch("/connections")
-      .then(function (r) { return r.json(); })
+      .then(function (r) {
+        if (!r.ok) throw new Error("connections " + r.status);
+        return r.json();
+      })
       .catch(function () { return null; }); // connections are a bonus
     Promise.all([detailed, conns])
       .then(function (results) {
@@ -2093,6 +2207,10 @@
   var browserFrameInFlight = false;
   function fetchBrowserFrame(url) {
     if (browserFrameInFlight) return;
+    // Screenshot URLs come from task steps — only ever fetch them
+    // from this server. A cross-origin URL could point anywhere
+    // (and must never carry the API token; apiFetch guards too).
+    if (!isSameOriginUrl(url)) return;
     browserFrameInFlight = true;
     apiFetch(url)
       .then(function (r) { if (!r.ok) throw new Error("shot"); return r.blob(); })
@@ -2482,11 +2600,20 @@
     browserStopBtn.disabled = true;
     browserStopBtn.textContent = "…";
     apiFetch("/browser/stop", { method: "POST" })
-      .then(function (r) { return r.json(); })
-      .then(function (d) {
+      .then(function (r) {
+        return r.json().then(function (d) { return { ok: r.ok, d: d }; });
+      })
+      .then(function (res) {
         browserStopBtn.textContent = "Stop task";
-        if (d && d.message) showToast(d.message, !d.ok);
-        // The task ends as "stopped" and finishTaskUI re-syncs state.
+        if (res.d && res.d.message) showToast(res.d.message, !res.d.ok);
+        if (!res.ok || !res.d || !res.d.ok) {
+          // The stop failed (HTTP error, or ok:false — e.g. the
+          // server has no running task): re-sync so the button
+          // isn't left dead while a task is still running here.
+          syncBrowserStopBtn();
+        }
+        // On success the task ends as "stopped" and finishTaskUI
+        // re-syncs state.
       })
       .catch(function () {
         browserStopBtn.textContent = "Stop task";
@@ -2707,6 +2834,7 @@
         if (retryBtn) retryBtn.classList.remove("hidden");
       }
       if (task.status === "done" && autoSpeakEnabled()) speakText(text, speakBtn);
+      announceReply(text); // polite live region for screen readers
       // Finished while the tab was in the background? Tell the user.
       notifyTaskFinished(task.status, text);
     }
@@ -2735,13 +2863,6 @@
     checkMessagingPending();
     // The chat's title/order may have changed — refresh the list.
     loadConversations();
-    drainQueue();
-  }
-
-  function drainQueue() {
-    if (taskBusy() || !queuedMessages.length) return;
-    var next = queuedMessages.shift();
-    sendMessage(next.text, next);
   }
 
   // ---- Streaming reply rendering ----
@@ -2892,35 +3013,20 @@
     agentBubble = null;
     sendBtn.disabled = false;
     stopBtn.classList.add("hidden");
-    drainQueue();
+    announceReply(errText);
   }
 
-  function sendMessage(text, queuedItem) {
+  function sendMessage(text) {
     text = (text || "").trim();
-    if (!text) return false;
-    if (taskBusy() && !queuedItem) {
-      var userBubbleQ = addBubble("user", renderMessageHtml(text));
-      userBubbleQ.dataset.copyText = text;
-      var note = addBubble("agent",
-        "Queued — this will start when the current task ends. " +
-        "Tap Stop to end the current task now.");
-      queuedMessages.push({ text: text, note: note });
-      showToast("Queued — will send when the current task ends.");
-      return true;
-    }
-    if (queuedItem && queuedItem.note &&
-        queuedItem.note.parentElement) {
-      queuedItem.note.parentElement.remove();
-    }
+    if (!text || taskBusy()) return false;
+    if (historyBlocked()) { warnHistoryBlocked(); return false; }
     sending = true; // until the server answers with a task id
     lastUserText = text; // the retry button re-sends this
     taskStartedAt = Date.now();
     stopSpeaking(); // a new message silences the previous reply
 
-    if (!queuedItem) {
-      var userBubble = addBubble("user", renderMessageHtml(text));
-      userBubble.dataset.copyText = text;
-    }
+    var userBubble = addBubble("user", renderMessageHtml(text));
+    userBubble.dataset.copyText = text;
     agentBubble = addBubble(
       "agent",
       '<span class="spinner"></span>Working…<div class="step-line"></div>'
@@ -2929,7 +3035,7 @@
     agentStepLine = agentBubble.querySelector(".step-line");
     renderedSteps = 0;
     stepsEl.innerHTML = "";
-    sendBtn.disabled = false; // composer stays usable: next message queues
+    sendBtn.disabled = true;
     stopBtn.classList.remove("hidden");
     browserStopBtn.textContent = "Stop task";
     syncBrowserStopBtn();
@@ -3032,23 +3138,75 @@
   // both transcripts — and the retry button then re-sent the WRONG
   // chat's last message). The generation check drops any response
   // that is no longer for the open chat.
+  // While the open chat's history is loading — or after it failed
+  // to load — sending/editing is blocked: the transcript on screen
+  // is empty, so a send would append blind to a chat the user
+  // can't see, and edit indices would point at the wrong messages.
+  function historyBlocked() {
+    return historyLoading || historyLoadFailed;
+  }
+  function warnHistoryBlocked() {
+    showToast(historyLoading
+      ? "This chat's history is still loading — one moment…"
+      : "This chat's history didn't load — tap Retry above first.", true);
+  }
+  function removeHistoryRetry() {
+    var old = messagesEl.querySelector(".history-retry");
+    if (old) old.remove();
+  }
+  function showHistoryRetry(conversationId) {
+    removeHistoryRetry();
+    var wrap = document.createElement("div");
+    wrap.className = "history-retry";
+    wrap.setAttribute("role", "alert");
+    var text = document.createElement("span");
+    text.textContent = "Couldn't load this chat's history. " +
+      "Sending is paused until it loads.";
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn";
+    btn.textContent = "Retry";
+    btn.setAttribute("aria-label", "Retry loading chat history");
+    btn.addEventListener("click", function () {
+      btn.disabled = true;
+      loadChatHistory(conversationId);
+    });
+    wrap.appendChild(text);
+    wrap.appendChild(btn);
+    messagesEl.appendChild(wrap);
+    scrollChat();
+  }
+
   function loadChatHistory(conversationId) {
     var gen = ++chatHistoryGen;
+    historyLoading = true;
+    historyLoadFailed = false;
+    removeHistoryRetry();
     var url = "/chat/history" +
       (conversationId ? "?conversation_id=" + conversationId : "");
     return apiFetch(url)
-      .then(function (r) { return r.json(); })
+      .then(function (r) {
+        // An HTTP error body is not history: rendering it as an
+        // empty chat hid the failure (and unblocked sending).
+        if (!r.ok) throw new Error("history " + r.status);
+        return r.json();
+      })
       .then(function (d) {
         if (gen !== chatHistoryGen) return; // user switched chats meanwhile
+        historyLoading = false;
         if (d && d.conversation_id) currentConversationId = d.conversation_id;
         renderHistoryMessages((d && d.messages) || []);
         restoreDraft(); // the open chat's unsent draft comes back
       })
       .catch(function () {
-        // Server down or history unavailable — the chat just starts
-        // fresh with the welcome bubble; nothing to show the user.
-        // The open chat's draft still comes back.
-        if (gen === chatHistoryGen) restoreDraft();
+        if (gen !== chatHistoryGen) return; // user switched chats meanwhile
+        // Server down or history unavailable: keep the welcome
+        // bubble, restore the draft, and block send/edit (with a
+        // Retry) until the history actually loads.
+        historyLoading = false;
+        historyLoadFailed = true;
+        restoreDraft();
+        showHistoryRetry(conversationId);
       });
   }
 
@@ -3091,7 +3249,8 @@
       ren.type = "button";
       ren.className = "chat-rename-btn";
       ren.title = "Rename chat";
-      ren.setAttribute("aria-label", "Rename chat");
+      ren.setAttribute("aria-label",
+        'Rename chat "' + (c.title || "New chat") + '"');
       ren.innerHTML = PENCIL_ICON;
       ren.addEventListener("click", function (ev) {
         ev.stopPropagation();
@@ -3101,7 +3260,8 @@
       del.type = "button";
       del.className = "chat-del-btn";
       del.title = "Delete chat";
-      del.setAttribute("aria-label", "Delete chat");
+      del.setAttribute("aria-label",
+        'Delete chat "' + (c.title || "New chat") + '"');
       del.innerHTML = TRASH_ICON;
       del.addEventListener("click", function (ev) {
         ev.stopPropagation();
@@ -3119,9 +3279,16 @@
   // filtered result — often "No chats yet" over a full history).
   var chatsListGen = 0;
   function loadConversations() {
+    // A refresh must not clobber an active search: rename/delete/
+    // task-finish refreshes used to replace the filtered list with
+    // the full one while the search box still showed the query.
+    if (chatSearchQuery) return searchChats(chatSearchQuery);
     var gen = ++chatsListGen;
     return apiFetch("/conversations")
-      .then(function (r) { return r.json(); })
+      .then(function (r) {
+        if (!r.ok) throw new Error("conversations " + r.status);
+        return r.json();
+      })
       .then(function (d) {
         if (gen !== chatsListGen) return conversations;
         conversations = (d && d.conversations) || [];
@@ -3135,16 +3302,20 @@
   // box goes back to the full list. Debounced so typing doesn't spam.
   function searchChats(q) {
     chatSearchQuery = (q || "").trim();
-    if (!chatSearchQuery) { loadConversations(); return; }
+    if (!chatSearchQuery) return loadConversations();
     var gen = ++chatsListGen;
-    apiFetch("/conversations/search?q=" + encodeURIComponent(chatSearchQuery))
-      .then(function (r) { return r.json(); })
+    return apiFetch("/conversations/search?q=" + encodeURIComponent(chatSearchQuery))
+      .then(function (r) {
+        if (!r.ok) throw new Error("search " + r.status);
+        return r.json();
+      })
       .then(function (d) {
-        if (gen !== chatsListGen) return; // a newer search/list won
+        if (gen !== chatsListGen) return conversations; // newer search/list won
         conversations = (d && d.conversations) || [];
         renderChatsList();
+        return conversations;
       })
-      .catch(function () { /* keep the current list on a hiccup */ });
+      .catch(function () { return conversations; }); // keep list on a hiccup
   }
   if (chatsSearch) {
     chatsSearch.addEventListener("input", function () {
@@ -3186,6 +3357,8 @@
     if (editingMsg) { editingMsg = null; editHint.classList.add("hidden"); }
     currentConversationId = null;
     chatHistoryGen++; // drop any in-flight history load
+    historyLoading = false;
+    historyLoadFailed = false;
     clearChatBubbles();
     inputEl.value = readDraft(); // draft typed in a fresh chat
     autosizeComposer();
@@ -3344,8 +3517,15 @@
     e.preventDefault();
     var text = inputEl.value;
     if (!text.trim()) return;
-    if (taskBusy() && editingMsg) {
+    if (taskBusy()) {
+      // Keep the typed text: it used to be cleared here and then
+      // silently dropped by sendMessage's busy guard.
       showToast("Wait for the current task to finish, or stop it first.", true);
+      return;
+    }
+    if (historyBlocked()) {
+      // Same: keep the typed text until history loads.
+      warnHistoryBlocked();
       return;
     }
     if (editingMsg) {
@@ -3603,7 +3783,10 @@
   function loadActivity() {
     activityList.innerHTML = '<p class="steps-empty">Loading activity…</p>';
     apiFetch("/tasks/history?limit=50")
-      .then(function (r) { return r.json(); })
+      .then(function (r) {
+        if (!r.ok) throw new Error("activity " + r.status);
+        return r.json();
+      })
       .then(function (d) { renderActivity((d && d.tasks) || []); })
       .catch(function () {
         activityList.innerHTML = '<p class="steps-empty">Couldn\'t load activity — is the server running?</p>';
