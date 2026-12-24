@@ -74,12 +74,9 @@ class _ChatScreenState extends State<ChatScreen> {
   // piling up requests. A skipped tick is covered by the next one.
   bool _polling = false;
   int _pollFailures = 0; // consecutive failed polls (see _pollOnce)
-  String _lastUserText = ''; // for the Retry button on error replies
   List<TaskStep> _steps = [];
   PendingApproval? _pendingApproval;
   bool _sending = false;
-  // Messages typed while a task runs, sent one by one as tasks end.
-  final List<String> _queuedTexts = [];
 
   // Side chats: the conversation currently open + all conversations
   // (most recently active first), mirroring the PWA's Chats list.
@@ -89,6 +86,17 @@ class _ChatScreenState extends State<ChatScreen> {
   // Editing an earlier message: the history index being replaced
   // (null when composing a fresh message).
   int? _editingHistoryIndex;
+
+  // The composer's unsent draft from before editing started, kept
+  // aside so editing never clobbers it: cancel (or sending the
+  // edit) puts it back. Null when not editing.
+  String? _preEditDraft;
+
+  // The open chat's history failed to load: the transcript on
+  // screen is not the server's, so sending/editing would act on
+  // unseen history (wrong conversation contents / edit index).
+  // Blocked until a history load succeeds or a fresh chat opens.
+  bool _historyLoadFailed = false;
 
   // Composer draft: saved per open chat (debounced) as the user types.
   Timer? _draftTimer;
@@ -153,6 +161,8 @@ class _ChatScreenState extends State<ChatScreen> {
     setState(() {
       _conversationId = null;
       _editingHistoryIndex = null;
+      _preEditDraft = null;
+      _historyLoadFailed = false;
       _steps = [];
       _pendingApproval = null;
       _messages
@@ -197,8 +207,10 @@ class _ChatScreenState extends State<ChatScreen> {
       if (!mounted || gen != _historyLoadGen) return;
       // Do not leave the previous chat's transcript on screen under
       // this chat's id — sending/editing would act on the wrong
-      // conversation. Show an honest empty chat + why.
+      // conversation. Show an honest empty chat + why, and block
+      // send/edit until this chat's history actually loads.
       setState(() {
+        _historyLoadFailed = true;
         _messages
           ..clear()
           ..add(_welcome());
@@ -211,13 +223,13 @@ class _ChatScreenState extends State<ChatScreen> {
     if (!mounted || gen != _historyLoadGen) return;
     final (history, resolvedId) = result;
     setState(() {
+      _historyLoadFailed = false;
       if (resolvedId != null) _conversationId = resolvedId;
       _messages
         ..clear()
         ..add(_welcome());
       for (final m in history) {
         if (m.role != 'user' && m.role != 'agent') continue;
-        if (m.role == 'user') _lastUserText = m.text;
         _messages.add(
           _ChatMsg(
             role: m.role,
@@ -246,6 +258,9 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   void _saveDraftNow() {
+    // While editing, the composer holds the old message's text —
+    // auto-saving it would overwrite the real unsent draft.
+    if (_editingHistoryIndex != null) return;
     unawaited(DraftPrefs.saveDraft(_conversationId, _input.text));
   }
 
@@ -262,10 +277,18 @@ class _ChatScreenState extends State<ChatScreen> {
   /// Blocked while a task runs — the reply always lands in the chat
   /// it was sent from.
   void _startEdit(int listIndex) {
-    if (_taskId != null || _sending) return;
+    if (_taskId != null || _sending || _historyLoadFailed) return;
     // _messages[0] is the welcome bubble, not history.
     final historyIndex = listIndex - 1;
     if (historyIndex < 0) return;
+    if (_editingHistoryIndex == null) {
+      // Keep the unsent draft aside (and persist it now, before the
+      // composer is overwritten) so editing never clobbers it.
+      // Switching straight to editing another message keeps the
+      // original pre-edit draft.
+      _preEditDraft = _input.text;
+      _flushDraft();
+    }
     setState(() {
       _editingHistoryIndex = historyIndex;
       _input.text = _messages[listIndex].text;
@@ -276,7 +299,9 @@ class _ChatScreenState extends State<ChatScreen> {
   void _cancelEdit() {
     setState(() {
       _editingHistoryIndex = null;
-      _input.clear();
+      // Put back the draft from before editing, not an empty box.
+      _input.text = _preEditDraft ?? '';
+      _preEditDraft = null;
     });
   }
 
@@ -297,7 +322,12 @@ class _ChatScreenState extends State<ChatScreen> {
     // new chat (its own draft is restored by _loadChatHistory).
     _flushDraft();
     _input.clear();
-    if (mounted) setState(() => _editingHistoryIndex = null);
+    if (mounted) {
+      setState(() {
+        _editingHistoryIndex = null;
+        _preEditDraft = null;
+      });
+    }
     _conversationId = id;
     _steps = [];
     _pendingApproval = null;
@@ -488,30 +518,19 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   /// Send the composer text — or, with [retryText], re-send the
-  /// last user message from an error reply's Retry button (the
-  /// composer and any draft/edit in progress stay untouched).
-  Future<void> _send({String? retryText, bool fromQueue = false}) async {
+  /// user message an error reply belongs to, from its Retry button
+  /// (the composer and any draft/edit in progress stay untouched).
+  Future<void> _send({String? retryText}) async {
     final text = (retryText ?? _input.text).trim();
-    if (text.isEmpty) return;
-    if ((_taskId != null || _sending) && retryText == null &&
-        _editingHistoryIndex == null) {
-      // Busy: queue it instead of dropping it. Stop still stops the
-      // running task; this message then starts right away.
-      _input.clear();
-      unawaited(DraftPrefs.clearDraft(_conversationId));
-      setState(() {
-        _queuedTexts.add(text);
-        _messages.add(_ChatMsg(role: 'user', text: text));
-        _messages.add(_ChatMsg(
-          role: 'agent',
-          text: 'Queued — this will start when the current task ends. '
-              'Tap Stop to end the current task now.',
-        ));
-      });
-      _scrollToBottom();
+    if (text.isEmpty || _taskId != null || _sending) return;
+    if (_historyLoadFailed) {
+      // The transcript on screen isn't the server's — sending now
+      // would append to a chat whose history never loaded.
+      _showError("This chat didn't load — open it again before sending.");
       return;
     }
-    if (_taskId != null || _sending) return;
+    // Draft to put back if this send is an edit (see below).
+    String? restoreDraft;
     setState(() => _sending = true);
     // Editing an earlier message: first cut the transcript back to
     // just before it, so the edited text takes its place. If the
@@ -535,21 +554,28 @@ class _ChatScreenState extends State<ChatScreen> {
         return;
       }
       if (!mounted) return;
+      restoreDraft = _preEditDraft;
       setState(() {
         _messages.removeRange(keep + 1, _messages.length);
         _editingHistoryIndex = null;
+        _preEditDraft = null;
       });
     }
     await _voice.stopSpeaking(); // a new message silences the old reply
     if (!mounted) return;
     setState(() => _speakingIndex = -1);
     if (retryText == null) {
-      _input.clear();
-      unawaited(DraftPrefs.clearDraft(_conversationId));
+      if (restoreDraft != null) {
+        // The edit is sent; the draft from before editing goes
+        // back into the composer instead of being cleared away.
+        _input.text = restoreDraft;
+      } else {
+        _input.clear();
+        unawaited(DraftPrefs.clearDraft(_conversationId));
+      }
     }
-    _lastUserText = text;
     setState(() {
-      if (!fromQueue) _messages.add(_ChatMsg(role: 'user', text: text));
+      _messages.add(_ChatMsg(role: 'user', text: text));
       _messages.add(_ChatMsg(role: 'agent', text: 'Working…', isWorking: true));
       _steps = [];
       _pendingApproval = null;
@@ -687,22 +713,24 @@ class _ChatScreenState extends State<ChatScreen> {
       }
     });
     _scrollToBottom();
-    _drainQueue();
   }
 
-  void _drainQueue() {
-    if (_taskId != null || _sending || _queuedTexts.isEmpty) return;
-    final next = _queuedTexts.removeAt(0);
-    final idx = _messages.indexWhere(
-      (m) => m.role == 'agent' && m.text.startsWith('Queued —'),
-    );
-    if (idx >= 0) setState(() => _messages.removeAt(idx));
-    unawaited(_send(retryText: next, fromQueue: true));
+  /// The user message an error reply at [errorIndex] belongs to:
+  /// the nearest user bubble above it. Retrying an OLD error must
+  /// re-send that message, not the newest one in the chat.
+  String? _retryTextFor(int errorIndex) {
+    for (var i = errorIndex - 1; i > 0; i--) {
+      final m = _messages[i];
+      if (m.role == 'user' && m.text.trim().isNotEmpty) return m.text;
+    }
+    return null;
   }
 
-  void _retryLast() {
-    if (_taskId != null || _sending || _lastUserText.isEmpty) return;
-    unawaited(_send(retryText: _lastUserText));
+  void _retryFor(int errorIndex) {
+    if (_taskId != null || _sending) return;
+    final text = _retryTextFor(errorIndex);
+    if (text == null) return;
+    unawaited(_send(retryText: text));
   }
 
   void _finishTask(LindaTask task) {
@@ -715,34 +743,44 @@ class _ChatScreenState extends State<ChatScreen> {
         : task.status == 'stopped'
         ? (task.result ?? 'Task stopped.')
         : 'Error: ${task.error ?? 'something went wrong.'}';
+    // Capture the finished message + its conversation now, before
+    // any await: auto-speak must read THIS reply, and only if the
+    // user is still in this chat when the preference loads.
+    _ChatMsg? finished;
+    final finishedConversationId = _conversationId;
     setState(() {
       final idx = _messages.lastIndexWhere(
         (m) => m.role == 'agent' && m.isWorking,
       );
       if (idx >= 0) {
-        _messages[idx] = _ChatMsg(
+        finished = _ChatMsg(
           role: 'agent',
           text: text,
           isError: task.status == 'error',
         );
+        _messages[idx] = finished!;
       }
     });
     _scrollToBottom();
-    if (task.status == 'done') unawaited(_maybeAutoSpeak());
+    if (task.status == 'done' && finished != null) {
+      unawaited(_maybeAutoSpeak(finished!, finishedConversationId));
+    }
     // If this task asked for messaging credentials, show the secure box.
     unawaited(_checkMessagingPending());
     // The chat's title/order may have changed — refresh the list.
     unawaited(_loadConversations());
-    _drainQueue();
   }
 
-  /// Auto-speak (Settings, default OFF): read a finished reply aloud.
-  Future<void> _maybeAutoSpeak() async {
+  /// Auto-speak (Settings, default OFF): read a finished reply
+  /// aloud. [finished] and [conversationId] are captured by the
+  /// caller before this await — if the chat changed meanwhile
+  /// (the finished bubble is no longer on screen), stay silent
+  /// instead of reading some other chat's last message.
+  Future<void> _maybeAutoSpeak(_ChatMsg finished, int? conversationId) async {
     final autoSpeak = await VoicePrefs.loadAutoSpeak();
     if (!mounted || !autoSpeak) return;
-    final idx = _messages.lastIndexWhere(
-      (m) => m.role == 'agent' && !m.isWorking,
-    );
+    if (_conversationId != conversationId) return;
+    final idx = _messages.indexWhere((m) => identical(m, finished));
     if (idx >= 0) await _speakMessage(idx);
   }
 
@@ -1205,16 +1243,27 @@ class _ChatScreenState extends State<ChatScreen> {
                 msg: m,
                 speaking: _speakingIndex == i,
                 onSpeak: () => _speakMessage(i),
-                // Failed replies get Retry (re-sends the last user
-                // message), like the PWA — hidden while busy.
-                onRetry: m.isError && _taskId == null && !_sending && i > 0
-                    ? _retryLast
+                // Failed replies get Retry (re-sends the user
+                // message that reply belongs to), like the PWA —
+                // hidden while busy or when history didn't load.
+                onRetry:
+                    m.isError &&
+                        _taskId == null &&
+                        !_sending &&
+                        !_historyLoadFailed &&
+                        _retryTextFor(i) != null
+                    ? () => _retryFor(i)
                     : null,
                 fontSize: widget.fontSize,
                 // My own saved messages (not the welcome bubble) get an
-                // edit action while no task is running.
+                // edit action while no task is running and the chat's
+                // history actually loaded.
                 onEdit:
-                    m.role == 'user' && _taskId == null && !_sending && i > 0
+                    m.role == 'user' &&
+                        _taskId == null &&
+                        !_sending &&
+                        !_historyLoadFailed &&
+                        i > 0
                     ? () => _startEdit(i)
                     : null,
               );
@@ -1301,9 +1350,15 @@ class _ChatScreenState extends State<ChatScreen> {
                       style: TextStyle(fontSize: 13),
                     ),
                   ),
-                  InkWell(
-                    onTap: _cancelEdit,
-                    child: const LindaIcon('close', size: 18),
+                  IconButton(
+                    onPressed: _cancelEdit,
+                    tooltip: 'Cancel editing',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints.tightFor(
+                      width: 44,
+                      height: 44,
+                    ),
+                    icon: const LindaIcon('close', size: 18),
                   ),
                 ],
               ),
@@ -1313,6 +1368,7 @@ class _ChatScreenState extends State<ChatScreen> {
           controller: _input,
           running: running,
           sending: _sending,
+          sendBlocked: _historyLoadFailed,
           listening: _listening,
           onSend: _send,
           onStop: _stop,
@@ -1451,6 +1507,45 @@ class _StepsSheetState extends State<_StepsSheet> {
             ),
           );
         },
+      ),
+    );
+  }
+}
+
+/// A message-corner badge (speaker / retry / edit): the visible
+/// circle stays 30px, but the tap target is 44px and it carries a
+/// tooltip, so screen readers announce it as a labelled button
+/// instead of an unlabelled ink well.
+class _BadgeButton extends StatelessWidget {
+  const _BadgeButton({
+    required this.tooltip,
+    required this.onPressed,
+    required this.decoration,
+    required this.icon,
+  });
+
+  final String tooltip;
+  final VoidCallback onPressed;
+  final BoxDecoration decoration;
+  final Widget icon;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 44,
+      height: 44,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          Container(width: 30, height: 30, decoration: decoration),
+          IconButton(
+            onPressed: onPressed,
+            tooltip: tooltip,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 44, height: 44),
+            icon: icon,
+          ),
+        ],
       ),
     );
   }
@@ -1596,11 +1691,13 @@ class _MessageBubble extends StatelessWidget {
                   // reads as part of the message, not a floating circle.
                   if (!isUser && !msg.isWorking)
                     Positioned(
-                      right: -8,
-                      bottom: 2,
-                      child: Container(
-                        width: 30,
-                        height: 30,
+                      right: -15,
+                      bottom: -5,
+                      child: _BadgeButton(
+                        tooltip: speaking
+                            ? 'Stop speaking'
+                            : 'Listen to message',
+                        onPressed: onSpeak,
                         decoration: BoxDecoration(
                           gradient: speaking ? LindaTheme.accentGradient : null,
                           color: speaking
@@ -1619,30 +1716,24 @@ class _MessageBubble extends StatelessWidget {
                             ),
                           ],
                         ),
-                        child: InkWell(
-                          onTap: onSpeak,
-                          customBorder: const CircleBorder(),
-                          child: Center(
-                            child: speaking
-                                ? const LindaIcon(
-                                    'speaker',
-                                    size: 17,
-                                    color: Colors.white,
-                                  )
-                                : const LindaIcon('speaker', size: 17),
-                          ),
-                        ),
+                        icon: speaking
+                            ? const LindaIcon(
+                                'speaker',
+                                size: 17,
+                                color: Colors.white,
+                              )
+                            : const LindaIcon('speaker', size: 17),
                       ),
                     ),
                   // Retry badge on a failed reply — same badge
                   // family, bottom-left corner.
                   if (!isUser && onRetry != null)
                     Positioned(
-                      left: -8,
-                      bottom: 2,
-                      child: Container(
-                        width: 30,
-                        height: 30,
+                      left: -15,
+                      bottom: -5,
+                      child: _BadgeButton(
+                        tooltip: 'Retry',
+                        onPressed: onRetry!,
                         decoration: BoxDecoration(
                           gradient: LindaTheme.accentGradient,
                           shape: BoxShape.circle,
@@ -1658,19 +1749,10 @@ class _MessageBubble extends StatelessWidget {
                             ),
                           ],
                         ),
-                        child: InkWell(
-                          onTap: onRetry,
-                          customBorder: const CircleBorder(),
-                          child: Tooltip(
-                            message: 'Retry',
-                            child: const Center(
-                              child: LindaIcon(
-                                'refresh',
-                                size: 16,
-                                color: Colors.white,
-                              ),
-                            ),
-                          ),
+                        icon: const LindaIcon(
+                          'refresh',
+                          size: 16,
+                          color: Colors.white,
                         ),
                       ),
                     ),
@@ -1680,11 +1762,11 @@ class _MessageBubble extends StatelessWidget {
                   // on the bubble's bottom-left corner.
                   if (isUser && onEdit != null)
                     Positioned(
-                      left: -8,
-                      bottom: 2,
-                      child: Container(
-                        width: 30,
-                        height: 30,
+                      left: -15,
+                      bottom: -5,
+                      child: _BadgeButton(
+                        tooltip: 'Edit message',
+                        onPressed: onEdit!,
                         decoration: BoxDecoration(
                           color: LindaTheme.glassStrongFor(context),
                           shape: BoxShape.circle,
@@ -1700,13 +1782,7 @@ class _MessageBubble extends StatelessWidget {
                             ),
                           ],
                         ),
-                        child: InkWell(
-                          onTap: onEdit,
-                          customBorder: const CircleBorder(),
-                          child: const Center(
-                            child: LindaIcon('edit', size: 16),
-                          ),
-                        ),
+                        icon: const LindaIcon('edit', size: 16),
                       ),
                     ),
                 ],
@@ -2043,6 +2119,7 @@ class _Composer extends StatelessWidget {
     required this.controller,
     required this.running,
     required this.sending,
+    required this.sendBlocked,
     required this.listening,
     required this.onSend,
     required this.onStop,
@@ -2052,6 +2129,9 @@ class _Composer extends StatelessWidget {
   final TextEditingController controller;
   final bool running;
   final bool sending;
+
+  /// History failed to load — Send stays disabled until it loads.
+  final bool sendBlocked;
   final bool listening;
   final VoidCallback onSend;
   final VoidCallback onStop;
@@ -2079,9 +2159,7 @@ class _Composer extends StatelessWidget {
               textInputAction: TextInputAction.send,
               onSubmitted: (_) => onSend(),
               decoration: InputDecoration(
-                hintText: running
-                    ? 'New message queues while she works…'
-                    : 'Tell Linda what to do…',
+                hintText: 'Tell Linda what to do…',
                 hintStyle: const TextStyle(color: Color(0xFF94A3C8)),
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(28),
@@ -2140,9 +2218,10 @@ class _Composer extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           if (running)
-            FloatingActionButton.small(
+            FloatingActionButton(
               heroTag: 'stop',
               onPressed: onStop,
+              tooltip: 'Stop task',
               backgroundColor: LindaTheme.danger,
               child: const LindaIcon('stop', size: 20, color: Colors.white),
             ),
@@ -2165,7 +2244,11 @@ class _Composer extends StatelessWidget {
               ],
             ),
             child: IconButton(
-              onPressed: sending ? null : onSend, // while running, send queues
+              onPressed: (running || sending || sendBlocked) ? null : onSend,
+              tooltip: sendBlocked
+                  ? "Send unavailable — this chat didn't load"
+                  : 'Send message',
+              constraints: const BoxConstraints.tightFor(width: 48, height: 48),
               icon: const LindaIcon('send', size: 21, color: Colors.white),
             ),
           ),
