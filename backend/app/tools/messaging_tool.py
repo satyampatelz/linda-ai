@@ -39,6 +39,26 @@ _REQUIRED_ENV = {
     "whatsapp": ["WHATSAPP_TOKEN", "WHATSAPP_PHONE_NUMBER_ID"],
     "instagram": ["INSTAGRAM_TOKEN", "INSTAGRAM_PAGE_ID"],
 }
+# ALL .env keys a working auto-reply needs (field name -> env key).
+# Readiness/status must include verify_token + app_secret, not just
+# the send pair: without the verify token Meta never delivers, and
+# without the app secret deliveries are refused — a status that
+# only checked token+id said "ON, replying" / "setup is ready"
+# while no reply could ever go out.
+_ENV_KEYS = {
+    "whatsapp": {
+        "token": "WHATSAPP_TOKEN",
+        "target_id": "WHATSAPP_PHONE_NUMBER_ID",
+        "verify_token": "WHATSAPP_VERIFY_TOKEN",
+        "app_secret": "WHATSAPP_APP_SECRET",
+    },
+    "instagram": {
+        "token": "INSTAGRAM_TOKEN",
+        "target_id": "INSTAGRAM_PAGE_ID",
+        "verify_token": "INSTAGRAM_VERIFY_TOKEN",
+        "app_secret": "INSTAGRAM_APP_SECRET",
+    },
+}
 # All credential fields per platform (UI field name -> settings attr).
 # token + target_id are needed to SEND; verify_token is needed for the
 # webhook (without it Meta never delivers messages); app_secret is
@@ -205,12 +225,15 @@ def complete_setup(platform: str) -> dict:
 
 def get_messaging_status() -> str:
     """Short status of both platforms: ON/OFF + configured or not.
-    Used when the user asks ('Is WhatsApp reply on?')."""
+    Used when the user asks ('Is WhatsApp reply on?'). "Configured"
+    means ALL FOUR fields (token, target id, verify token, app
+    secret) — see _ENV_KEYS."""
     lines = []
     for platform in PLATFORMS:
         name = _DISPLAY[platform]
         enabled = store.get_platform_enabled(platform)
-        missing = _missing_keys(platform)
+        missing = [_ENV_KEYS[platform][f]
+                   for f in missing_fields(platform)]
         if enabled and not missing:
             lines.append(
                 f"{name}: ON — I'm replying to incoming messages myself.")

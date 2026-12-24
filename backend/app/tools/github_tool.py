@@ -10,8 +10,9 @@ Typical flow the agent follows:
 """
 import os
 import re
+import signal
 import subprocess
-import tempfile
+import threading
 from pathlib import Path
 
 
@@ -28,39 +29,63 @@ def _git_env():
 
 def _run_capture(args, cwd, timeout):
     """Run a command, returning (returncode, tail-of-output).
-    Output goes to a temp file and only the tail is read back —
-    capture_output buffered unbounded output in memory (a clone of a
-    huge repo, a commit touching 100k files). Timeout / missing git /
-    missing folder become one plain RuntimeError instead of raw
-    TimeoutExpired / FileNotFoundError reprs in the step log."""
-    with tempfile.TemporaryFile() as out_f:
-        try:
-            result = subprocess.run(
-                args,
-                cwd=str(cwd),
-                stdin=subprocess.DEVNULL,
-                stdout=out_f,
-                stderr=subprocess.STDOUT,
-                timeout=timeout,
-                env=_git_env(),
-            )
-        except subprocess.TimeoutExpired:
+    Output is drained incrementally into a bounded tail buffer
+    (shared with code_run): capture_output buffered unbounded
+    output in memory, and the temp-file version bounded memory but
+    not DISK — a clone/commit printing in a loop filled the disk
+    until the timeout. A hook/credential-helper grandchild holding
+    the pipe open can't delay or lose git's own output either.
+    Timeout / missing git / missing folder become one plain
+    RuntimeError instead of raw TimeoutExpired / FileNotFoundError
+    reprs in the step log."""
+    from .code_run import _TailSink, _drain_tail, _finish_readers
+
+    popen_kwargs = {}
+    if os.name == "posix":
+        # Own process group so a timeout kills git's children too.
+        popen_kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(
+            args,
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=_git_env(),
+            **popen_kwargs,
+        )
+    except FileNotFoundError:
+        if not Path(str(cwd)).exists():
             raise RuntimeError(
-                f"'{' '.join(args[:2])}' took too long "
-                f"({timeout}s) and was stopped.")
-        except FileNotFoundError:
-            if not Path(str(cwd)).exists():
-                raise RuntimeError(
-                    f"That folder doesn't exist: {cwd}")
-            raise RuntimeError(
-                "Git is not installed — install it from git-scm.com.")
-        except OSError as e:
-            raise RuntimeError(f"Couldn't run git: {e}")
-        out_f.seek(0, 2)
-        size = out_f.tell()
-        out_f.seek(max(0, size - 65536))
-        out = out_f.read().decode("utf-8", errors="replace").strip()
-    return result.returncode, out[-4000:]
+                f"That folder doesn't exist: {cwd}")
+        raise RuntimeError(
+            "Git is not installed — install it from git-scm.com.")
+    except OSError as e:
+        raise RuntimeError(f"Couldn't run git: {e}")
+    sink = _TailSink()
+    stop = threading.Event()
+    reader = threading.Thread(target=_drain_tail,
+                              args=(proc.stdout, sink, stop),
+                              daemon=True)
+    reader.start()
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.kill()
+        else:
+            proc.kill()
+        proc.wait()
+        _finish_readers([reader], (proc.stdout,), stop)
+        raise RuntimeError(
+            f"'{' '.join(args[:2])}' took too long "
+            f"({timeout}s) and was stopped.")
+    _finish_readers([reader], (proc.stdout,), stop)
+    out = sink.bytes().decode("utf-8", errors="replace").strip()
+    return returncode, out[-4000:]
 
 
 _SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")

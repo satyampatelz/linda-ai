@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 from ..config import settings
 
@@ -34,23 +35,82 @@ def child_env() -> dict:
             if k not in _SECRET_ENV_KEYS}
 
 
-def _drain_tail(stream, sink: list):
+class _TailSink:
+    """Thread-safe bounded tail buffer. The reader thread feeds it
+    INCREMENTALLY, so whatever arrived is available the moment the
+    parent process exits — even if a grandchild inherited the pipe
+    and keeps it open (no EOF) long after."""
+
+    def __init__(self, limit=_MAX_OUTPUT_BYTES):
+        self._limit = limit
+        self._tail = bytearray()
+        self._lock = threading.Lock()
+
+    def add(self, chunk: bytes):
+        with self._lock:
+            self._tail += chunk
+            if len(self._tail) > self._limit:
+                del self._tail[:len(self._tail) - self._limit]
+
+    def bytes(self) -> bytes:
+        with self._lock:
+            return bytes(self._tail)
+
+
+def _drain_tail(stream, sink: _TailSink, stop: threading.Event):
     """Read a pipe to EOF keeping only the last _MAX_OUTPUT_BYTES.
     Capturing to a temp file (the old way) bounded memory but not
     disk: a script printing in a loop filled the disk until the
-    timeout. Here excess output is discarded as it arrives."""
-    tail = bytearray()
+    timeout. Here excess output is discarded as it arrives, and
+    each chunk lands in the sink immediately (the old version only
+    appended at EOF, so a grandchild holding the pipe open both
+    delayed the result AND lost the parent's output). Reads via
+    os.read on the raw fd — bypassing the buffered reader, so the
+    main thread can detach+close the pipe (see _close_pipe) without
+    fighting the buffer lock."""
     try:
-        while True:
-            chunk = stream.read(65536)
+        fd = stream.fileno()
+    except (OSError, ValueError):
+        return
+    try:
+        while not stop.is_set():
+            chunk = os.read(fd, 65536)
             if not chunk:
                 break
-            tail += chunk
-            if len(tail) > _MAX_OUTPUT_BYTES:
-                del tail[:len(tail) - _MAX_OUTPUT_BYTES]
+            sink.add(chunk)
     except (OSError, ValueError):
         pass
-    sink.append(bytes(tail))
+
+
+def _close_pipe(stream):
+    """Close our read end of a child pipe exactly once. detach()
+    hands back the raw file object (marked closed by close(), so
+    its finalizer can't later close a REUSED fd number); a reader
+    thread still blocked in os.read on the old fd wakes at EOF or
+    on the grandchild's next write and exits via the stop flag
+    without reading again."""
+    try:
+        stream.detach().close()
+    except (OSError, ValueError):
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+
+
+def _finish_readers(readers, streams, stop, budget=0.5):
+    """After the child exits: give readers a SHORT shared budget to
+    reach EOF (normal case: instant), then stop + close the pipes.
+    A grandchild that inherited stdout/stderr must not delay the
+    result — its output is not the parent's, and the parent's is
+    already in the sinks."""
+    deadline = time.monotonic() + budget
+    for reader in readers:
+        reader.join(timeout=max(0.0, deadline - time.monotonic()))
+    stop.set()
+    for stream in streams:
+        if stream is not None:
+            _close_pipe(stream)
 
 
 def run_python(path: str, timeout: int = DEFAULT_TIMEOUT) -> str:
@@ -90,11 +150,14 @@ def run_python(path: str, timeout: int = DEFAULT_TIMEOUT) -> str:
         env=child_env(),
         **popen_kwargs,
     )
-    out_sink, err_sink = [], []
+    out_sink, err_sink = _TailSink(), _TailSink()
+    stop = threading.Event()
     readers = [
-        threading.Thread(target=_drain_tail, args=(proc.stdout, out_sink),
+        threading.Thread(target=_drain_tail,
+                         args=(proc.stdout, out_sink, stop),
                          daemon=True),
-        threading.Thread(target=_drain_tail, args=(proc.stderr, err_sink),
+        threading.Thread(target=_drain_tail,
+                         args=(proc.stderr, err_sink, stop),
                          daemon=True),
     ]
     for reader in readers:
@@ -110,15 +173,13 @@ def run_python(path: str, timeout: int = DEFAULT_TIMEOUT) -> str:
         else:
             proc.kill()
         proc.wait()
+        _finish_readers(readers, (proc.stdout, proc.stderr), stop)
         raise TimeoutError(
             f"The script did not finish in {timeout} seconds "
             "and was stopped.")
-    for reader in readers:
-        reader.join(timeout=5)
-    out = (out_sink[0] if out_sink else b"").decode(
-        "utf-8", errors="replace").strip()
-    err = (err_sink[0] if err_sink else b"").decode(
-        "utf-8", errors="replace").strip()
+    _finish_readers(readers, (proc.stdout, proc.stderr), stop)
+    out = out_sink.bytes().decode("utf-8", errors="replace").strip()
+    err = err_sink.bytes().decode("utf-8", errors="replace").strip()
     report = f"Exit code: {returncode}\n"
     if out:
         report += f"--- stdout ---\n{out[-4000:]}\n"

@@ -6,6 +6,7 @@ refused. This keeps the agent's file work in one place you can inspect.
 """
 import os
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 
@@ -85,6 +86,13 @@ def files_write(path: str, content: str) -> str:
     if len(content) > MAX_WRITE_CHARS:
         raise ValueError("That content is too large to write in one go.")
     target.parent.mkdir(parents=True, exist_ok=True)
+    # Preserve an existing file's permission bits: mkstemp creates
+    # 0o600, so rewriting an executable script (or a group-readable
+    # file) used to silently strip its mode on every write.
+    try:
+        existing_mode = stat.S_IMODE(target.stat().st_mode)
+    except OSError:
+        existing_mode = None
     # Atomic write (temp file in the same dir + rename): a crash or
     # server kill mid-write used to leave a half-written file behind —
     # for a script the agent then runs, that meant a confusing syntax
@@ -95,6 +103,8 @@ def files_write(path: str, content: str) -> str:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
+        if existing_mode is not None:
+            os.chmod(tmp, existing_mode)
         os.replace(tmp, target)
     except BaseException:
         try:

@@ -19,24 +19,30 @@ from pathlib import Path
 # timeout the agent gets a clean error and the stray thread is left to
 # finish alone (daemon) instead of blocking the task.
 _KAGGLE_CALL_TIMEOUT = 120
+# Downloads are the exception: a multi-GB competition/dataset on a
+# slow connection legitimately takes far longer than a list/submit
+# call, and the 120s cap killed those mid-transfer every time.
+_KAGGLE_DOWNLOAD_TIMEOUT = 1800
 
 
-def _timed(call, what: str):
+def _timed(call, what: str, timeout=None):
     """Run one Kaggle API call with a timeout. Returns its result, or
     raises a plain RuntimeError on timeout (the agent loop turns that
     into an observation, not a hang)."""
+    if timeout is None:
+        timeout = _KAGGLE_CALL_TIMEOUT
     ex = concurrent.futures.ThreadPoolExecutor(
         max_workers=1, thread_name_prefix="linda-kaggle")
     fut = ex.submit(call)
     try:
-        return fut.result(timeout=_KAGGLE_CALL_TIMEOUT)
+        return fut.result(timeout=timeout)
     except concurrent.futures.TimeoutError:
         ex.shutdown(wait=False, cancel_futures=True)
         # The stray thread may still finish the call — for a submit
         # that means it can land AFTER this error. Say so plainly so
         # the agent checks before retrying instead of double-submitting.
         raise RuntimeError(
-            f"Kaggle took too long ({_KAGGLE_CALL_TIMEOUT}s) while "
+            f"Kaggle took too long ({timeout}s) while "
             f"{what}. The call may still complete in the background — "
             f"check Kaggle before retrying (especially a submission).")
     except BaseException as e:
@@ -173,7 +179,9 @@ def kaggle_download_competition(competition: str, path: str = "kaggle_data") -> 
     dest = _dest(path, competition)
     api = _api()
     _timed(lambda: api.competition_download_files(
-        competition, path=str(dest), quiet=False), "downloading competition data")
+        competition, path=str(dest), quiet=False),
+        "downloading competition data",
+        timeout=_KAGGLE_DOWNLOAD_TIMEOUT)
     return f"Downloaded: {competition} -> {dest}\nFiles: {_file_list(dest)}"
 
 
@@ -184,7 +192,7 @@ def kaggle_download_dataset(dataset: str, path: str = "kaggle_data") -> str:
     api = _api()
     _timed(lambda: api.dataset_download_files(
         dataset, path=str(dest), unzip=True, quiet=False),
-        "downloading dataset")
+        "downloading dataset", timeout=_KAGGLE_DOWNLOAD_TIMEOUT)
     return f"Downloaded: {dataset} -> {dest}\nFiles: {_file_list(dest)}"
 
 
