@@ -116,32 +116,58 @@ def _dispatch(platform: str, message: dict):
 _MAX_CONCURRENT_REPLIES = 8
 _REPLY_SEMAPHORE = threading.Semaphore(_MAX_CONCURRENT_REPLIES)
 
-# Global flood guard, per platform: at most this many webhook POSTs per
-# minute, across ALL senders. The per-contact loop guard (30 replies/hour)
-# stops one contact flooding; this stops a flood of forged senders from
-# burning brain quota when no app secret is configured (unsigned webhooks
-# are accepted then, by design, with a warning). Real Meta traffic for a
-# personal account is a handful of messages a minute — 120 is generous,
-# and Meta retries a 429 later, so a real burst is delayed, never lost.
+# Flood guards, per platform, across ALL senders. Two tiers:
+#  * Dispatchable inbound TEXT messages: at most 120/minute. This is
+#    the brain-quota guard (the per-contact loop guard, 30
+#    replies/hour, stops one contact; this stops a flood of forged
+#    senders). It counts parsed messages that would actually be
+#    dispatched — NOT deliveries: Meta sends a status receipt
+#    (sent/delivered/read) for every reply, and counting those
+#    against the same budget let routine receipts crowd real
+#    messages into 429s.
+#  * Raw POSTs: a much higher cap so a flood of status/forged/
+#    unsigned deliveries still can't burn unbounded CPU on
+#    signature checks and JSON parsing. Bad-signature deliveries
+#    are rejected before counting, so a forged flood against a
+#    configured secret can't crowd out real Meta traffic either.
+# Real Meta traffic for a personal account is a handful of messages
+# a minute — both caps are generous, and Meta retries a 429 later,
+# so a real burst is delayed, never lost.
 _WEBHOOK_RATE_LIMIT_PER_MINUTE = 120
+_WEBHOOK_RAW_LIMIT_PER_MINUTE = 600
 _WEBHOOK_RATE_WINDOW_S = 60.0
 _rate_lock = threading.Lock()
 _rate_hits = {"whatsapp": deque(), "instagram": deque()}
+_raw_hits = {"whatsapp": deque(), "instagram": deque()}
 
 
-def _webhook_rate_limited(platform: str) -> bool:
-    """True when this platform already saw too many webhook POSTs in
-    the last minute. Counts the delivery, so a caller must check the
-    return before doing any work for it."""
+def _rate_limited(hits_by_platform: dict, platform: str,
+                  limit: int) -> bool:
+    """True when this platform already hit `limit` in the last
+    minute. Counts the hit, so a caller must check the return
+    before doing any work for it."""
     now = time.monotonic()
     with _rate_lock:
-        hits = _rate_hits[platform]
+        hits = hits_by_platform[platform]
         while hits and hits[0] <= now - _WEBHOOK_RATE_WINDOW_S:
             hits.popleft()
-        if len(hits) >= _WEBHOOK_RATE_LIMIT_PER_MINUTE:
+        if len(hits) >= limit:
             return True
         hits.append(now)
         return False
+
+
+def _webhook_rate_limited(platform: str) -> bool:
+    """One dispatchable inbound text message against the 120/min
+    brain-quota budget."""
+    return _rate_limited(_rate_hits, platform,
+                         _WEBHOOK_RATE_LIMIT_PER_MINUTE)
+
+
+def _webhook_raw_limited(platform: str) -> bool:
+    """One raw webhook POST against the generous flood cap."""
+    return _rate_limited(_raw_hits, platform,
+                         _WEBHOOK_RAW_LIMIT_PER_MINUTE)
 
 
 async def _verify(request: Request, platform: str):
@@ -176,12 +202,13 @@ async def _receive(request: Request, platform: str):
             return JSONResponse(status_code=403,
                                 content={"detail": "Bad webhook signature."})
     unsigned = not secret
-    # Flood guard AFTER the signature check: a forged flood against a
-    # configured secret is rejected 403 above and never touches the
-    # budget, so it can't crowd out real Meta deliveries.
-    if _webhook_rate_limited(platform):
-        logger.warning("%s webhook: rate limit hit, dropping delivery "
-                       "(Meta will retry it)", platform)
+    # Raw flood cap AFTER the signature check: a forged flood
+    # against a configured secret is rejected 403 above and never
+    # touches the budget, so it can't crowd out real Meta
+    # deliveries. Unsigned floods still hit this cap.
+    if _webhook_raw_limited(platform):
+        logger.warning("%s webhook: raw flood cap hit, dropping "
+                       "delivery (Meta will retry it)", platform)
         return JSONResponse(
             status_code=429,
             content={"detail": "Too many webhook deliveries — "
@@ -191,8 +218,7 @@ async def _receive(request: Request, platform: str):
         # anyone who finds this public URL could forge an inbound
         # message and make Linda reply from the owner's account.
         # While the platform is OFF there is nothing to forge, so ack
-        # quietly (Meta setup/test deliveries still work). Checked
-        # after the flood guard so unsigned floods still hit the cap.
+        # quietly (Meta setup/test deliveries still work).
         if autoreply.is_active(platform):
             logger.warning(
                 "%s webhook: auto-reply is ON but no app secret is "
@@ -225,9 +251,26 @@ async def _receive(request: Request, platform: str):
     # (the message was never marked seen) and logged once per payload
     # instead of once per message.
     dropped = 0
+    rate_dropped = 0
     for message in messages:
+        # Count only dispatchable inbound text (the parser already
+        # dropped statuses/echoes/non-text): each message that
+        # would be dispatched takes one slot of the 120/min budget.
+        # Past the budget the message is NOT dispatched and NOT
+        # marked seen, so Meta's redelivery after the 429 below
+        # brings it back once the window clears.
+        if _webhook_rate_limited(platform):
+            rate_dropped += 1
+            continue
         if _dispatch(platform, message) is False:
             dropped += 1
+    if rate_dropped:
+        logger.warning(
+            "%s webhook: %d message(s) over the per-minute limit "
+            "(asking Meta to redeliver)", platform, rate_dropped)
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Too many messages — redeliver shortly."})
     if dropped:
         logger.warning(
             "%s webhook: %d message(s) dropped, reply workers saturated "

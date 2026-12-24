@@ -150,10 +150,16 @@ def _handle(platform, message_id, contact_id, text, timestamp,
                        platform, message_id, contact_id)
         return {"action": "skipped", "reason": "rate_limited"}
 
-    store.record_message(platform, contact_id, "user",
-                         str(text or "")[:10000])
+    # Do NOT record the inbound turn yet: on a brain/send failure the
+    # seen-mark is removed so Meta's redelivery retries — and a turn
+    # recorded up front was recorded AGAIN on that redelivery,
+    # duplicating it in the contact history (and feeding the brain
+    # the same message twice). The brain still sees it, appended
+    # in-memory; both turns are recorded only once the reply is sent.
+    inbound = str(text or "")[:10000]
     history = store.get_history(platform, contact_id)
-    messages = [{"role": "system", "content": PERSONA_PROMPT}] + history
+    messages = ([{"role": "system", "content": PERSONA_PROMPT}] + history
+                + [{"role": "user", "content": inbound}])
     try:
         raw_reply = chat_fn(messages, temperature=0.7)
     except brain.BrainError as e:
@@ -177,6 +183,7 @@ def _handle(platform, message_id, contact_id, text, timestamp,
                        platform, message_id, e)
         store.unmark_message_seen(platform, message_id)
         return {"action": "skipped", "reason": "send_failed"}
+    store.record_message(platform, contact_id, "user", inbound)
     store.record_message(platform, contact_id, "assistant", reply)
     logger.info("Replied to %s %s (inbound %s, sent %s)",
                 platform, contact_id, message_id, sent_id)
